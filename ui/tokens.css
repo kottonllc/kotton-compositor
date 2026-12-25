@@ -1,0 +1,1851 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* ============================================================================
+   Kotton Design Tokens — three-tier architecture
+   ----------------------------------------------------------------------------
+   TIER 1 · PRIMITIVES   Raw values: color ramps, the type scale, spacing, etc.
+                         Never referenced directly by a component. The "options."
+   TIER 2 · SEMANTIC     Role-named tokens that reference primitives. THE SWAP
+                         LAYER. Components only ever use these. The "decisions."
+   TIER 3 · COMPONENT    Component-scoped tokens that reference semantic tokens.
+                         Lets you retheme one component without touching globals.
+
+   WHERE THIS FILE LIVES, AND WHY IT IS NOT IN THE SKILL
+     `ui/` is a sibling of `core/` and `guest/` because these are values the
+     product SHIPS, not documentation about the product. The shell compiles this
+     file in; a guest app will too. A shipped asset does not belong in a tooling
+     directory, and the skill that explains the system does not get to be a
+     build dependency of it.
+       The rules ......... .claude/skills/kotton-design/   (prose, physics)
+       The values ........ this file                       (shipped, one home)
+       The direction ..... ui/README.md                    (what was chosen, and why)
+     Nobody else defines a colour, a radius, a font stack, or a spacing value.
+     If a second one appears, that is the drift this arrangement exists to stop.
+
+   IDENTITY (v3 — monochrome, on the portal's bones)
+     Monochrome first is the colour policy, on the portal's bones, which still hold.
+
+     The portal's five commitments all still hold — the light is still on the
+     boundary, emission is still never text, the signature is still an opening.
+     What changed is the hue: emission and accent are neutral, so the product is
+     black and white until it has earned a second colour. Owner:
+     "Really liking the simplicity of the black and white for now. We can add
+     complexity later."
+
+     THE SEAM IS THE SPECTRUM NOW. It used to be two kept
+     ramps — teal, "the seam back to a coloured identity", and iris, reserved for
+     the trust surface — each a hue picked by hand and pointed at by nothing.
+     Tier 1 carries the derived seven-hue set instead, one ladder, both themes
+     measured; teal and iris are retired because blue, indigo and violet are the
+     same offer with a derivation behind them.
+     Re-pointing --color-accent and --color-emission at one of the seven is still
+     four tokens per theme and no component rule, which is what monochrome first built
+     the tiers to be.
+
+     --color-system-* IS flattened too.
+     The product is black and white with no exception: the trust
+     surface is carried by structure, not hue — a full-bleed mist a confined
+     guest cannot paint, and a reserved mark that is host chrome. Colour a guest
+     cannot forge was always the weaker half of the guarantee; the stronger half
+     is that the guest cannot draw on the trust surface at all.
+     What these values look like applied correctly:
+       ./portal-reference.html   (keep it in the same commit as this file)
+
+     The shell IS a threshold — the boundary between the system and a guest,
+     between what an app can see and what it cannot. So the light goes ON the
+     boundary and everything past it stays calm. One alive moment, not a
+     glowing product. Distinctiveness is spent in ONE signature (the portal);
+     everywhere else is quiet so that one moment lands.
+
+     DARK IS THE DEFAULT WORLD. Emission only reads as light on a dark ground,
+     so the bare :root carries dark and [data-theme="light"] re-maps the
+     semantic layer. Both themes are first-class; the light one trades glow for
+     saturation and is deliberately the quieter twin, not an identical one.
+
+     The trust surface is made unmistakable by structure now, not hue: the
+     system draws a full-bleed mist and a reserved mark, and a confined guest
+     has no surface there to imitate either.
+
+   THE HALATION RULE, which this file cannot enforce for you
+     --color-emission is LIGHT. It belongs on rims, edges, a selected dot, a
+     focus ring, a glow. It is NEVER text, never a label, never a data colour.
+     Saturated bright text on a near-black ground halates — it smears visibly
+     for astigmatic readers, a large share of people. In the light theme
+     emission measures 2.95 against the canvas: it would fail as text, and that
+     is correct rather than a bug to fix. Reading text is --color-text*.
+
+   NAMING
+     Primitives:  --<family>-<step>      e.g. --neutral-900, --violet-400
+     Semantic:    --color-<role>         e.g. --color-text, --color-accent
+     Component:   --<component>-<part>   e.g. --btn-primary-bg, --consent-edge
+
+   HOW TO SWAP
+     Rebrand .......... re-point --color-accent/--color-emission at a ramp.
+                        They point at --neutral-* today; the seven derived hues
+                        below are the options, both themes already measured.
+     New theme ........ add a [data-theme="x"] block re-mapping SEMANTIC tokens.
+     More contrast .... already here: `data-contrast="more"` beside data-theme,
+                        one Tier 2 block per theme, held to a higher floor.
+     Retheme one part . override its TIER 3 tokens locally.
+     Guest-app theme .. scope semantic overrides to the app's frame element.
+                        The reserved --color-system-* tokens are NOT exposed to
+                        guests (anti-spoofing) — see capability-and-consent.md.
+
+   USAGE (Dioxus Native / Blitz)
+     rsx! { style { {include_str!("../../../../ui/tokens.css")} }
+            div { class: "kotton-root", "data-theme": "{theme}" } } // your app
+     (Depth of the `../` prefix depends on where the crate sits. The shell's
+     real line is in apps/kotton-shell/logic/src/lib.rs.)
+     Theme via data-theme (not prefers-color-scheme): renders identically on
+     native/desktop/web and allows a manual switch. The theme selectors match
+     both `:root[data-theme=...]` and a plain `[data-theme=...]` element,
+     because the shell hangs the attribute on its own root div, not on <html>.
+   ========================================================================== */
+
+/* ========================================================================== */
+/* TIER 1 · PRIMITIVES — raw values. Do not use directly in components.        */
+/* ========================================================================== */
+:root {
+  /* ---- Neutral ramp — WARM NEAR-BLACK -> linen. The ground everything sits on.
+     Warm. It was blue-black because emission needs a
+     cool ground to read as light, and monochrome first turned emission off — so the
+     constraint that made warmth impossible had already been lifted by a later
+     ruling, and nobody had re-pointed the ramp.
+
+     **Constructed, then corrected.** The first version was the old ramp's exact
+     hue mirror: red and blue exchanged, rescaled to the original luminance. That
+     was arithmetically clean — no free parameter, every stop exactly as warm as it
+     had been cool — and perceptually wrong, which is a distinction worth keeping
+     because the arithmetic is what made it convincing.
+
+     **Warm and cool are not symmetric at equal chroma.** Hue 220 at 20%
+     saturation reads as *grey*: it is the canonical neutral, the colour of shadow
+     in daylight and of every screen anyone has looked at. Hue 20 at 20% reads as
+     *brown*, which is a colour. The mirror held saturation exactly — 21.3 to 21.4
+     at `--neutral-800`, 19.6 to 20.0 at `--neutral-750` — and so produced
+     something that looked *more* coloured than what it replaced while measuring
+     the same. The owner's report was "I don't know how to explain it", which is
+     what a perceptual mismatch sounds like from outside.
+
+     Chroma is halved here, hue and luminance held, chosen by looking at the three
+     candidates side by side in the gallery's Warmth page. Warm enough to read as
+     warm; not enough to read as brown.
+
+     Held honest by `cargo xtask contrast-check`, which was written the same day
+     for this change: the ratios below used to live in comments with nothing
+     computing them. ---------------------------------------------------- */
+  --neutral-0:    #FFFFFF;
+  --neutral-25:   #F9F7F6;  /* light canvas */
+  --neutral-50:   #F3F0EE;
+  --neutral-75:   #EFECEA;  /* dark primary text — linen (was "ice", and was) */
+  --neutral-100:  #EDEAE7;  /* light separator */
+  --neutral-200:  #E6E2DF;
+  --neutral-300:  #DED9D5;  /* light border */
+  --neutral-400:  #B7B0AC;
+  --neutral-450:  #A9A19D;  /* dark secondary text */
+  --neutral-500:  #928984;  /* dark tertiary text */
+  --neutral-550:  #6E6763;  /* light tertiary text */
+  --neutral-600:  #59524E;  /* light secondary text */
+  --neutral-700:  #47403C;  /* dark border */
+  --neutral-750:  #37302D;
+  --neutral-800:  #2E2825;  /* dark raised surface */
+  --neutral-820:  #2A2421;  /* dark separator */
+  --neutral-850:  #211D1B;  /* dark system-quiet fill */
+  --neutral-900:  #181513;  /* dark surface */
+  --neutral-925:  #151210;  /* light ink — primary text on light */
+  --neutral-940:  #141110;  /* dark window sidebar — between the pane's 950 and the cards' 800 */
+  --neutral-950:  #0E0C0B;  /* dark ground, and its sunken; the dark window pane */
+  --neutral-975:  #090706;
+  --neutral-1000: #000000;
+  /* `--neutral-400`, `--neutral-750` and `--neutral-975` are referenced by
+     nothing. 400 and 750 were the desktop's secondary text and its separator
+     until the two dark mappings collapsed into one; 975 has been spare
+     since `--color-surface-sunken` stopped being a step below the ground. Kept
+     for the same reason as the spectrum below: Tier 1 is the options, and a
+     stop nothing points at is a stop the semantic layer can be re-pointed to
+     without touching a component. The role comments above say where each stop
+     is actually spent, which is the only thing that makes "unreferenced"
+     checkable by reading. */
+
+  /* ---- THE SPECTRUM — seven hues on one lightness ladder, derived rather than
+     picked. Generated by `ui/spectrum/derive.py` and pasted here verbatim; the picture is `ui/spectrum/preview.png`. Do not hand-tune a
+     stop. Change the script's two curves and re-run it, or this file and the
+     derivation stop agreeing and nothing says so.
+
+     The construction, and why it is not seven hand-picked colours:
+     seven OKLCH hue angles, one shared lightness ladder so that stop *n* is the
+     same weight in every hue, and one chroma curve peaking at each hue's own sRGB
+     gamut cusp, gamut-mapped by reducing chroma only — hue and lightness are
+     never moved to buy saturation, which is the drift that makes a derived
+     palette look off. Measured against the warm grounds.
+
+     WHICH STOP DOES WHAT — the pairing rules Radix and Carbon publish, and which
+     this file used to leave in a preview's numbers. Both themes, measured
+     against the real semantic grounds, not against the script's
+     approximations of them.
+
+       role             dark theme                   light theme
+       ------------------------------------------------------------------------
+       text on ground   100–500 on --color-bg and    700–900 on all three light
+                        --color-surface; 100–400 on  surfaces
+                        --color-surface-raised,
+                        where 500 drops to 4.05
+       solid fill       the stop nearest the hue's   the same stop — a solid is
+                        cusp (table below)           a fill, not text, so the
+                                                     ground does not move it
+       ink on a solid   red, orange, yellow, green   the same
+                        and blue carry --neutral-950;
+                        indigo and violet carry
+                        --neutral-0
+       quiet fill       900                          100
+
+     The cusp per hue, the solid stop it picks and the ink that wins on it, as
+     `derive.py` prints them:
+
+       hue      cusp L   solid   ink            WCAG
+       ---------------------------------------------
+       red       0.63     500    --neutral-950   5.45
+       orange    0.74     400    --neutral-950   8.06
+       yellow    0.88     300    --neutral-950  11.62
+       green     0.87     300    --neutral-950  12.44
+       blue      0.66     500    --neutral-950   6.05
+       indigo    0.48     600    --neutral-0     4.93
+       violet    0.57     600    --neutral-0     5.36
+
+     THE THREE STATE TOKENS DO NOT TAKE THE SOLID ROW, and this is the one place
+     the table is overruled rather than applied. --color-success, --color-warning
+     and --color-danger are read as *words* — "too short", "incorrect
+     passphrase" — so `contrast-check` holds them at AA on the ground, which the
+     cusp stops cannot do in the light theme at all (green 300 measures 1.38 on
+     --color-bg). And the cusp stops are three different lightnesses — green 300,
+     orange 400, red 500 — which is exactly what a shared ladder exists to prevent
+     on a title bar wearing all three at once. They take one ladder stop per
+     theme instead: 400 on dark, 700 on light. Tier 2 measures both.
+
+     YELLOW HAD NO SEMANTIC JOB AT FIRST, and this paragraph used to say
+     so: *"Orange is warning, as amber was. Yellow is in the set as a colour a
+     thing can wear; no screen here shows a yellow carrying text on a light
+     ground, and sRGB cannot give one."* The second half was the load-bearing
+     claim and it was about the CUSP stop — --yellow-300 at L 0.831, which is
+     indeed unusable as text on linen. The state trio does not take cusp stops
+     (the paragraph above), and at the ladder stops it takes, yellow measures
+     like its three neighbours: --yellow-400 is 6.33 on --yellow-900 and
+     --yellow-700 is 5.90 on --yellow-100, against orange's 6.10 / 5.99.
+
+     So yellow has a job now: INFO — a fact about this view, which is neither
+     good nor bad. It is the fourth state token and it takes the same two ladder
+     stops the other three take, for the same reason they take them. Tier 2 measures it.
+     ------------------------------------------------------------------------ */
+  /* derived: OKLCH, shared lightness ladder, shared chroma curve, chroma-only gamut map */
+  --red-100: #F7EBEA; --red-200: #F2D7D4; --red-300: #EEB8B3; --red-400: #EE8B83; --red-500: #F34949; --red-600: #CB3637; --red-700: #993331; --red-800: #6C2B28; --red-900: #401D1A;
+  --orange-100: #F9EBE3; --orange-200: #F6D7C3; --orange-300: #F4B991; --orange-400: #F88A31; --orange-500: #CA783A; --orange-600: #9F643A; --orange-700: #795034; --orange-800: #563C2A; --orange-900: #362418;
+  --yellow-100: #FCEFBD; --yellow-200: #FBDD69; --yellow-300: #E5C64A; --yellow-400: #C1AA51; --yellow-500: #9F8F51; --yellow-600: #80744A; --yellow-700: #635B3C; --yellow-800: #49422A; --yellow-900: #2D2918;
+  --green-100: #D1FCD1; --green-200: #91FB96; --green-300: #4FEB61; --green-400: #57C760; --green-500: #56A45A; --green-600: #4F8351; --green-700: #406641; --green-800: #2D4B2E; --green-900: #1B2F1B;
+  --blue-100: #E8EFF8; --blue-200: #CFE0F3; --blue-300: #A9CBEF; --blue-400: #72B0EF; --blue-500: #2C93EE; --blue-600: #3278BA; --blue-700: #2F5E8B; --blue-800: #274562; --blue-900: #192A3C;
+  --indigo-100: #ECEEF7; --indigo-200: #D9DDEE; --indigo-300: #BFC6E3; --indigo-400: #9CA7DE; --indigo-500: #7887DF; --indigo-600: #5861E5; --indigo-700: #4129E9; --indigo-800: #2E28A3; --indigo-900: #1C1D61;
+  --violet-100: #F1ECF7; --violet-200: #E3D9EF; --violet-300: #D1BDE9; --violet-400: #BC97E7; --violet-500: #AB6AEA; --violet-600: #992DEA; --violet-700: #752FAE; --violet-800: #53297A; --violet-900: #321C49;
+
+  /* ---- WHAT RETIRED WITH THE SPECTRUM. The four-stop --emerald-*,
+     --amber-* and --red-* state ramps are green, orange and red above: the same
+     three semantic tokens, the same consumers, derived stops. The --teal-* and
+     --iris-* ramps, kept under monochrome first as the seam back to a coloured identity,
+     are gone — the set is the seam, and blue, indigo and violet are measured
+     where teal and iris were tuned by hand on a ground that has since changed.
+
+     ONE REMAINDER, named here so that it is not invisible. --system-glow and four
+     --mist-* values in Tier 2 are rgba(174, 147, 255, …) and rgba(83, 52, 206, …)
+     — --iris-300 and --iris-700 written as literals. Deleting the ramp does not
+     break them, and a search for `--iris-` does not find them, which is the exact
+     defect the warm ladder met in --tile-rim-lit and teal. Re-pointing the
+     consent material is a change to the highest-stakes surface in the product and
+     is its own judgement, not a rename. ------------------------------------ */
+
+  /* ---- Type scale primitives (px). Roles below reference these. ---------- */
+  --fs-100: 12px;  --fs-150: 13px;  --fs-200: 15px;  --fs-250: 16px;
+  --fs-300: 20px;  --fs-400: 28px;  --fs-450: 34px;  --fs-500: 40px;
+
+  /* Geist and Geist Mono are carried by the build (`ui/fonts/`, OFL-1.1) and
+     registered in every document the compositor makes, so the shell is set in
+     the same face on every machine. The system stack stays behind each: it is
+     where a glyph Geist lacks falls back to. */
+  --font-sans: "Geist", system-ui, -apple-system, "Segoe UI", Roboto, "Inter", sans-serif;
+  --font-mono-stack: "Geist Mono", "JetBrains Mono", "SF Mono", ui-monospace, "Cascadia Code", monospace;
+
+  /* ---- Spacing — 4px grid. Never use a value off this scale. ------------- */
+  --space-0: 0;    --space-1: 4px;  --space-2: 8px;  --space-3: 12px;
+  --space-4: 16px; --space-5: 20px; --space-6: 24px; --space-8: 32px;
+  --space-10: 40px; --space-12: 48px; --space-16: 64px;
+
+  /* ---- Radius ----------------------------------------------------------- */
+  --radius-sm: 6px; --radius-md: 10px; --radius-lg: 14px; --radius-xl: 20px; --radius-full: 9999px;
+
+  /* ---- Border widths ---------------------------------------------------- */
+  --border-hairline: 1px; --border-thin: 1px; --border-thick: 2px;
+
+  /* ---- Motion — it orients, or it does not ship. ------------------------- */
+  --dur-fast: 120ms; --dur-base: 180ms; --dur-slow: 260ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.5, 1); /* a gentle settle for reveals */
+
+  /* ---- Z-index scale — also encodes the trust stack; system sits on top. - */
+  --z-base: 0; --z-raised: 10; --z-sticky: 100; --z-overlay: 1000;
+  --z-modal: 2000; --z-system: 3000; --z-toast: 4000;
+
+  --opacity-disabled: 0.4;
+
+}
+
+/* ========================================================================== */
+/* TIER 2 · SEMANTIC — DARK, the default world. The swap layer.               */
+/* Ratios in comments are measured against the worst surface in-theme.        */
+/*                                                                            */
+/* Why `[data-theme="dark"]` is here as well as bare `:root`: a theme can be   */
+/* applied to a nested element, not just the document root — the shell hangs   */
+/* data-theme on its own root div. Without this selector a dark scope inside   */
+/* a light one would keep the light semantics.                                 */
+/* ========================================================================== */
+:root, [data-theme="dark"] {
+  /* Surfaces — the stack the eye reads as depth. **One dark mapping, both form
+     factors**.
+
+     This block used to hold a second mapping: ground `--neutral-850`, surface
+     `800`, raised `750`, sunken `925` — two steps lighter than the phone's,
+     matched to macOS dark (ground L=0.0128 against its 0.0130, steps of
+     1.12/1.15/1.12 against its 1.13/1.15) because a window in a lit room among
+     other windows should not read as a hole. The owner looked at the
+     two side by side and reversed it: at L=0.0128 the warm hue has enough light to
+     be read, and what it reads as is leather. What was traded for it is in the
+     history of this file; this is the
+     mapping `ui/ink` ruled and the phone has shipped.
+
+     What it measures now. Ground L=0.0038, surface L=0.0078, raised L=0.0223 —
+     steps of 1.07 (surface above the ground) and 1.25 (raised above the surface; 1.34 above the ground), against the 1.15/1.12 given up. The
+     ground is near-black again, so the room above it is bought at the top of the
+     stack rather than the bottom, and primary text sits at 16.59 on it. That is
+     the *"contrast doing depth's job"* the warm ladder moved away from, and
+     it is being accepted here on sight rather than re-derived.
+
+     `--color-surface-sunken` is the ground, not a step below it — the phone's
+     mapping has nowhere left to go down. A well is drawn by `--well-inset`, and
+     `--row-bg-hover` on a row that sits directly on `--color-bg` draws nothing.
+
+     Tier 2 only — the ramp is untouched, these point at different stops of it.
+
+     **`--color-bg` moved 950 -> 900** and the reason is the desk
+     below: the desktop's ground is drawn now rather than flat, on a base the
+     owner ruled on sight from the two artboards, and the flat token is the same
+     base so the fallback and the drawing cannot disagree. Two consequences, stated rather than found later.
+     `--color-surface` is the same stop, so a window face and the desk's base are
+     one colour — which is exactly what the artboard draws: a window is separated
+     by its shadow, its hairline and the horizon band behind it, not by a step.
+     And `--color-surface-sunken` is now genuinely a step *below* the ground
+     rather than equal to it, which is what "sunken" says. */
+  --color-bg:             var(--neutral-900);
+  --color-surface-sunken: var(--neutral-950);
+  --color-surface:        var(--neutral-900);
+  --color-surface-raised: var(--neutral-800);
+
+  /* A WINDOW'S LAYERING, taken from the mock-up (*Devices, Reach & Cloud*) on the
+     owner's word, and for windows only: a list-then-detail
+     window's pane is the ground its cards sit on, and its sidebar is one step
+     lighter than that pane, between it and the cards. `--color-surface-pane` is
+     the ground of `.settings-detail`, `.files-main` and `.cal-main`;
+     `--color-surface-side` is the ground of `.settings-side`, `.files-side` and
+     `.cal-side`. Two tokens of their own rather than `--color-bg` moved, because
+     `--desk-ground` is `--color-bg` and the desk's base is the owner's to look
+     at under its own record — moving the ground would move the wallpaper. Like
+     every ground, neither moves under `[data-contrast="more"]`.
+     */
+  --color-surface-pane:   var(--neutral-950);
+  --color-surface-side:   var(--neutral-940);
+
+  /* DESK — the ground the desktop draws, as four stops rather than one fill.
+     `ui/ink/Desktop.dc.html` is the picture: a base, a faint horizon band
+     across the middle of a vertical gradient, a warm glow rising from the lower
+     left and a cool one at the upper right. The shell draws it as `#desk`'s CSS
+     background layers — one linear and three radial gradients, every colour a
+     live `var()` on these four — and NOT as an inline `<svg>`: blitz letterboxes
+     an inline SVG into its box whatever it is asked.
+     So every colour here is a stop that composition names and nothing else reads.
+
+     **Tier 2 and not Tier 3, and that is forced rather than chosen.** A Tier 3
+     alias is one expression that recomputes per scope; these need a *different*
+     expression per theme, because the horizon moves away from the text in both
+     directions — one stop lighter than the base on dark, one stop darker on
+     light. No semantic token means "the step away from the ground", so there is
+     nothing for a Tier 3 alias to reference and the stops are named here, in the
+     layer whose whole job is saying what a role means in this theme.
+
+     `--desk-ground` is `--color-bg` rather than the stop repeated, so the flat
+     fallback and the drawing agree by construction instead of by inspection.
+
+     The glows are the orange and violet ramps' deepest stop on dark and palest
+     on light — low chroma, a few stops from the base, and full-opacity only at
+     their focal point. `contrast-check` measures the desk's text against all
+     four, which is how the lightest point on dark and the darkest on light get a
+     floor rather than the base standing in for them.
+
+     The grain the artboards draw is NOT a stop and is not drawn by the shell:
+     it is an `feTurbulence` filter, `anyrender_svg` paints nodes rather than
+     filter primitives, and the place for it is the compositor. What lives
+     here is its one number — `--desk-grain`, the amount, which `core/kuid`
+     reads out of this file the way it reads `--frame-control-mark`, and which
+     both the shader and the software executor scale the same hash by.
+
+     **It is a peak-to-peak amount in the 0..1 channel space the compositor
+     composites in**, so two neighbouring desk pixels differ by at most this
+     much and the grain itself is zero-mean — the ground's average colour is the
+     four stops above and nothing here moves it. `contrast-check` measures the
+     desk pairs at the stop *plus half of this*, which is the grain's peak, so
+     the amount has a ceiling the gate holds rather than a number someone
+     raises until the text goes.
+
+     **Where 0.02 comes from, and the mistake it replaces.**
+     `ui/ink/Desktop.dc.html` line 29 is a full-size `<rect>` filled with
+     `feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2"`,
+     desaturated by `feColorMatrix saturate 0`, drawn over the ground at
+     `opacity="0.07"`. **That 0.07 is an opacity, not an amplitude, and must
+     never be read as one again** — it is how much of a *mid-grey noise layer*
+     reaches the pixel, not how far the pixel moves. The first draft of this
+     token carried the SVG's 0.07 straight across, and the compositor drew a
+     grain three and a half times the artboard's, uniformly distributed —
+     sandpaper where the artboard is linen.
+
+     The layer composites source-over, so a pixel of ground `g` comes out at
+
+         g + 0.07·α·(c − g)
+
+     where `c` is the layer's desaturated colour and `α` its alpha. **Both are
+     noise**: `feTurbulence` emits all four channels and `feColorMatrix
+     saturate 0` greys the colour and leaves the alpha alone. Each clusters
+     near 0.5 with a spread of about ±0.1, read here as one standard deviation
+     — σ(c) = σ(α) ≈ 0.1.
+
+     **The two quantities that layer produces are different and neither is the
+     other.** Keeping them apart is the whole of this paragraph, because the
+     draft that got this wrong had one number doing both jobs:
+
+     - **The spread** — what this token is. Differentiate the term at the means:
+       ∂/∂c = 0.07·ᾱ = 0.035, and ∂/∂α = 0.07·(c̄ − g), which is 0.028 on the
+       dark ground (g ≈ 0.094, `#181513`) and −0.030 on the light one
+       (g ≈ 0.929, `#EDEAE7`). With σ ≈ 0.1 on each and the two independent,
+       σ(term) = √((0.035·0.1)² + (0.028·0.1)²) ≈ 0.0045 — and ≈ 0.0046 on
+       light. A gaussian has no peak, so "peak to peak" against a bell means the
+       ±2σ band it keeps 95% of its values inside: **4σ ≈ 0.018**, on either
+       ground.
+     - **The lift** — what this token is *not*. The layer is mid-grey, so its
+       mean moves the ground as well as roughening it: 0.07·ᾱ·(c̄ − g) =
+       **+0.014** on the dark ground and **−0.015** on the light one. That is a
+       question for the four stops above, which were transcribed from the SVG's
+       gradient colours rather than from the rendered artboard. It is not the
+       grain's, and this token does not carry it.
+
+     **The rounding, admitted.** The working gives ≈ 0.018 on both grounds, from
+     inputs (that ±0.1, that reading of peak-to-peak) good to about one
+     significant figure — so the honest answer is *about 0.015 to 0.02*, and the
+     split inside that range is a judgement rather than a calculation: **0.02
+     dark and 0.015 light**, because a dark speck on linen reads louder than a
+     light one on walnut, which is also why the arithmetic coming out even
+     across the two themes does not mean the token should. The owner's look
+     decides between them; if it moves, it moves inside that range and this
+     paragraph is what says where the range came from.
+
+     The compositor's term is **triangular** — two hash draws averaged — so the
+     peak-to-peak here is reached rarely rather than half the time, which is the
+     artboard's bell-shaped spread as well as its size. */
+  --desk-ground:    var(--color-bg);      /* #181513 */
+  --desk-horizon:   var(--neutral-850);   /* #211D1B — one stop up, mid-screen */
+  --desk-glow-warm: var(--orange-900);    /* #362418 — lower left */
+  --desk-glow-cool: var(--violet-900);    /* #321C49 — upper right */
+  --desk-grain:     0.02;                 /* peak-to-peak, added by the compositor */
+
+  /* Text — four stops, measured against the worst ground in-theme,
+     which is `--color-surface-raised`: 12.35 AAA / 10.36 AAA / 5.72 AA / 4.24.
+     On `--color-bg` the same four are 16.59 / 13.93 / 7.69 / 5.70.
+
+     **The tertiary stop does not clear AA on a raised surface** — 4.24 against a
+     4.5 floor, on a popover or a dialog. That is a property of the mapping
+     `ui/ink` ruled, not of this move: the phone has carried it all along
+     and `contrast-check` does not declare the pair, so nothing said
+     so. It is written here rather than rounded off, and it is an open defect. */
+  --color-text:           var(--neutral-75);
+  /* Emphasised, but not primary. A real step now rather than an alias: this
+     mapping's primary is the brightest stop in the ramp, so there is room for one
+     between it and secondary — a lit holder, an active chip, which `ink.css` was
+     drawing with a raw primitive until the role was named. It was
+     `var(--color-text)` on the desktop for as long as the desktop had its own
+     ground; one mapping means one answer. */
+  --color-text-emphasis:  var(--neutral-300);
+  --color-text-secondary: var(--neutral-450);
+  --color-text-tertiary:  var(--neutral-500);
+  --color-text-on-accent: var(--neutral-950); /* 16.59 on --color-accent */
+  --color-text-on-system: var(--neutral-950); /* 16.59 on --color-system-fill (dark ink on the light fill) */
+
+  /* Lines. */
+  --color-separator: var(--neutral-820);  /* hairline between rows */
+  --color-border:    var(--neutral-700);  /* real edge on inputs/cards */
+  /* A hairline that defines an edge without drawing one. Translucent rather
+     than a neutral step, so it works over any surface it happens to sit on —
+     which a window does, since it floats over the desk rather than sitting in
+     a known stack. On dark it is light; on light it is dark. */
+  --color-hairline:        rgba(255, 255, 255, 0.09);
+  --color-hairline-strong: rgba(255, 255, 255, 0.16);
+
+  /* LIFT — a control on a coloured surface is a lift of that surface, not a
+     thing placed on it. The notice card's action is the first consumer.
+
+     The first draft drew that button as --color-surface-raised on the severity's
+     quiet ground. On light that is white on a pastel and reads as a lift; on
+     dark it is a warm grey rectangle on a coloured ground, and the owner's words
+     were *"in dark mode you have like gray on color which looks
+     terrible"*. Two grounds that do not know about each other.
+
+     None of the platforms puts a fixed neutral on a coloured ground. macOS's
+     alert and notification buttons are a material — white at low alpha over
+     whatever is beneath, with a hairline of the same. Fluent's "subtle" fill is
+     the same move at 6–10%. Material 3's "tonal" button takes its fill from its
+     container's hue family. One idea, three spellings.
+
+     So this pair is a MATERIAL and is independent of the ground: the same button
+     is right on a yellow card, an orange card, a red card and a plain surface,
+     because it is always a lighter version of whatever is under it. It is also
+     the seam toward the backdrop blur (PANEL, at the foot of this file): a
+     material that blends with the colour beneath it today is the same material
+     that blends with a blurred copy of those pixels once the pass can supply
+     one. Translucent, so `contrast-check` skips it by its own rule — the text on
+     it is --color-text, which that gate holds against every quiet fill a lift
+     can sit on.
+
+     TWO TOKENS AND NOT THREE. The redraw also carried a one-pixel inner
+     highlight at 0.06 on dark. It is not here, and the light arm is why:
+     --highlight-top is already that shadow and flips to 0.95 white on light, so
+     a lift cannot share it, and a third alpha declared for a one-pixel edge that
+     exists in one theme only is "if two tokens are within a hair of each other,
+     you have one token" broken on purpose. The fill and its edge are what make
+     the lift read; the highlight was the smallest part of the drawing and the
+     most expensive to keep honest across a theme swap. */
+  --fill-lift:      rgba(255, 255, 255, 0.08);
+  --fill-lift-edge: rgba(255, 255, 255, 0.12);
+
+  /* THE HEADER BAND — the tint a card that IS a thing opens with, one step off
+     the card (a relay, a device, a network, a vault). The design skill rules it
+     by value: 0.04 white on dark, 0.03 of the
+     warm near-black on light. It is closed by the card's own edge, which is
+     --fill-lift-edge on a settings card, and it carries no text colour of its
+     own, so the text on it is the card's text on a ground that differs from
+     the card by less than any pair contrast-check reads. */
+  --fill-band:      rgba(255, 255, 255, 0.04);
+
+  /* EMISSION — light, never text. Rims, edges, the selected dot, focus.
+     Monochrome: white light on a near-black ground, 19.52 on --color-bg.
+     The halation rule is not suspended by it being white — this still never sets
+     text; it sets rims, and white text on this ground is --color-text, which is
+     --neutral-75 rather than paper white for exactly that reason. */
+  --color-emission: var(--neutral-0);
+
+  /* Accent — a fill that carries text. One accent moment per view.
+     16.59 against --color-text-on-accent, and 16.59 on the ground. */
+  --color-accent:       var(--neutral-75);
+  --color-accent-hover: var(--neutral-0);
+  --color-accent-quiet: var(--neutral-800);
+
+  /* Feedback — the derived set at the dark theme's ladder stop, 400. Measured:
+     on --color-bg 9.05 / 8.06 / 8.04, on --color-surface
+     8.43 / 7.50 / 7.49, and on --color-surface-raised 6.74 / 5.99 / 5.98, so the
+     three clear AA on every dark surface including the one the neutral ramp's
+     tertiary text does not. They were --emerald-400 / --amber-400 / --red-400 at
+     11.20 / 11.69 / 7.25 on the ground: the numbers come down because the ladder
+     holds all three at one lightness instead of three, which is the point for
+     words on a ground.
+
+     THE STOPLIGHTS LEFT THIS SET. They wore it, side by side, on
+     the argument that one ladder stop is what makes three colours read as a set
+     — and the owner looked at the result and said red was "super flat compared
+     to the other two". It was: at L 0.74 the ladder has eased red's chroma to
+     0.122 while orange sits at 0.165 and green at 0.175, because red's sRGB cusp
+     is down at L 0.63. Equal lightness is not equal perceived brightness. These
+     three stay as they are, because they are read as words; the frame block at
+     the foot of this file says what the lights take instead.
+
+     INFO JOINED THE SET and made it four. The trio was success,
+     warning, danger, so a fact that is neither good nor bad had no token and
+     borrowed one: the shell coloured a folder it could not list, an app whose
+     reach it could not read and two refused fields all --color-warning, none of
+     which is *something you may want to change before going on*. Orange was
+     picked because it was the least alarming of three, which is habit, not
+     meaning. Yellow takes the same two ladder stops the other three take — 400
+     here, 700 on light — for the reason the Tier 1 note now gives: the state
+     tokens are read as words, so they are held at AA on the ground, and at these
+     stops yellow measures like its neighbours (6.33 on its own quiet fill here,
+     5.90 on light). `contrast-check` holds all four, and holds each one's glyph
+     and --color-text on its quiet fill, which is what a notice card is made of. */
+  --color-info:    var(--yellow-400); --color-info-quiet:    var(--yellow-900);
+  --color-success: var(--green-400);  --color-success-quiet: var(--green-900);
+  --color-warning: var(--orange-400); --color-warning-quiet: var(--orange-900);
+  --color-danger:  var(--red-400);    --color-danger-quiet:  var(--red-900);
+  /* The ink each of those carries when it is a FILL — the stoplights, the danger
+     button, a badge. Written as a token rather than left to a component to guess,
+     which is how --ht-badge-attn came to put --color-text on a red fill at 2.0.
+     Chosen by contrast, not by rule: --neutral-950 wins on all three here
+     (9.05 / 8.06 / 8.04 against --neutral-0's 2.16 / 2.42 / 2.43), and on info
+     as well — yellow is the hue the table at the head of this file already puts
+     in the --neutral-950 row. */
+  --color-info-ink:    var(--neutral-950);
+  --color-success-ink: var(--neutral-950);
+  --color-warning-ink: var(--neutral-950);
+  --color-danger-ink:  var(--neutral-950);
+  /* The ink a solid at its own hue's cusp carries, in BOTH themes — the row the
+     table above already states ("ink on a solid: red, orange, yellow, green and
+     blue carry --neutral-950 … the same"). The three above flip with the theme
+     because the fills they sit on do; a cusp stop does not move, so its ink does
+     not either, and a token that flipped underneath one would be a near-white
+     mark on a yellow dot at 1.68. Named here rather than left as
+     --neutral-950 in a component: a primitive in a component is the one thing
+     the tier rule forbids. */
+  --color-ink-on-solid: var(--neutral-950);
+
+  /* ---- THE SPECTRUM AT THE STOP THIS GROUND CAN READ.
+
+     Five hues, one role: *this hue, at the stop that is legible on this theme's
+     ground*. 400 here, 600-700 on linen — the ladder the state trio already
+     takes, for the reason the Tier 1 note gives, and the stops the owner's
+     sheet draws (`ui/ink/Icons.dc.html`, "Dock, quiet tint", and its light
+     twin).
+
+     It is a SEMANTIC token and not a component one because the stop depends on
+     the theme, and Tier 3 is one block for every theme by construction — the
+     selector note above Tier 3 says why it has to be. A component token that
+     had to flip with the theme would have to be declared twice in two blocks
+     with the same name, which is the drift this file's tiers exist to stop.
+     Tier 3's --dock-tint-* point at these, so the dock names a ROLE and this
+     layer decides which stop the ground can carry.
+
+     --tint-quiet is the sixth and it is not a hue: the sheet draws the settings
+     tile in the secondary ink, because settings is chrome and chrome does not
+     get a colour. It is a token rather than nothing so that every system app
+     has exactly one tint, measured with the others, and so the day somebody
+     gives settings a hue it is one value and not a new code path. */
+  --tint-red:    var(--red-400);
+  --tint-orange: var(--orange-400);
+  --tint-green:  var(--green-400);
+  --tint-blue:   var(--blue-400);
+  --tint-violet: var(--violet-400);
+  --tint-quiet:  var(--color-text-secondary);
+
+  /* ---- THE SAME FIVE HUES AS A FILL.
+
+     A calendar's events are drawn as blocks in that calendar's colour, and a
+     hue at the stop above is a MARK's stop — it carries a glyph or a rule, not
+     a ground under words. So the fill is the hue at the quiet stop, exactly the
+     ladder the state four already take (900 here, 100 on linen), and the text on
+     it is `--color-text` — which is what a notice card is made of, one role
+     over.
+
+     A ROLE and not a component token for the reason `--tint-*` above is one: the
+     stop depends on the theme, and Tier 3 is one block for every theme by
+     construction. `contrast-check` holds `--color-text` and the hue itself on
+     each of these, so a fill re-pointed at a stop nearer the ink fails the gate
+     rather than the reader.
+
+     Not re-declared in either increased-contrast block, and that is deliberate:
+     the hues move one stop AWAY from these fills in both scopes (400 -> 300 on
+     the dark ground, 700 -> 800 on linen), so every pair measured here only
+     widens there. The fills are the ground; it is the ink that this axis
+     moves. That headroom is why the rule on a block is one of the eleven
+     `Rung::Mark` pairs `contrast-check` LIFTS in those two scopes rather than
+     one it exempts: at 4.5 and Lc 60 the five read 8.57-9.11 on dark and
+     8.58-9.20 on linen. */
+  --tint-red-quiet:    var(--red-900);
+  --tint-orange-quiet: var(--orange-900);
+  --tint-green-quiet:  var(--green-900);
+  --tint-blue-quiet:   var(--blue-900);
+  --tint-violet-quiet: var(--violet-900);
+
+  /* RESERVED system/trust — system & consent surfaces only, never given to
+     guest apps. Monochrome: the trust surface is
+     marked by structure — a full-bleed mist and a host-drawn mark — not by hue.
+     The enforced half is unchanged: a guest renders inside a bounded frame and
+     cannot sample or paint what is outside it. The iris ramp that was the seam back retired; the derived spectrum is the set now. */
+  --color-system:            var(--neutral-450); /* the "Kotton is asking" label */
+  --color-system-fill:       var(--neutral-75);  /* the primary action, as accent */
+  --color-system-fill-hover: var(--neutral-0);
+  --color-system-edge:       var(--neutral-700); /* the sheet's top edge */
+  --color-system-quiet:      var(--neutral-850);
+  --color-scrim:             rgba(11, 7, 5, 0.62);
+
+  /* Elevation. On dark, shadow barely shows — surface contrast and the top
+     hairline carry the stack, and glow marks the one signature surface. */
+  --elevation-1: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --elevation-2: 0 2px 10px rgba(0, 0, 0, 0.55);
+  --elevation-3: 0 24px 60px -12px rgba(0, 0, 0, 0.55);
+  /* Two more stops, for the one thing the ladder above cannot say. 1..3 is a
+     ladder for CARDS: each rung is taller than the last, and `--elevation-3`,
+     at the same alpha spread over six times the blur, is FAINTER right under
+     the edge than `--elevation-2` is. A window's focused shadow has to be
+     larger AND darker than an unfocused one — that is how macOS says which
+     window you are in — so the pair is written here, where a reader looking
+     for a shadow looks, rather than borrowed from rungs that mean something
+     else. Drawn by the compositor, never by a stylesheet. */
+  --elevation-window: 0 8px 22px rgba(0, 0, 0, 0.50);
+  --elevation-window-focused: 0 22px 54px rgba(0, 0, 0, 0.62);
+  /* A THIRD STOP, for the one object on the desk that is not a window: the
+     dock's pill. macOS's
+     asymmetry and the reason this is a stop rather than a rung: the Dock is an
+     object RESTING on the desk and casts a faint shadow, the menu bar IS the
+     screen's edge and casts none — so the shadow is read off the panel's edge
+     (`PanelDecor::shadow_for`), the way the corner already is. Half the window
+     stop's offset and blur and four fifths of its alpha: SOFTER AND SMALLER
+     than a window's, which is the whole of what the record asks for, and the
+     ratio `ui/ink/Desktop.dc.html` draws (0 10px 28px 0.45 against the
+     artboard's 0 18px 48px 0.55 window). Drawn by the compositor, never by a
+     stylesheet. */
+  --elevation-dock: 0 4px 12px rgba(0, 0, 0, 0.40);
+  --highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  /* A sunken field — an input, a plate the eye reads *into*. Themed, because a
+     black inset on a white surface is a smudge, not a well. */
+  --well-inset: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+
+  /* GLOW — emission spent as light. Each is one soft field, never an outline. */
+  --emission-glow: rgba(255, 255, 255, 0.30);
+  --system-glow:   rgba(174, 147, 255, 0.44);
+
+  /* MIST — the consent material. Not glass: glass is a pane, it has an edge,
+     it stops somewhere, and it belongs to somebody else's design language.
+     Vapour has no edge — only density, thinning outward until it is gone. You
+     pass THROUGH mist, which is the same verb as the portal, so the product
+     speaks once instead of twice. There is no 1px line on a consent panel; the
+     halo does that work in three stages.
+     Diffusion is enhancement only: backdrop-filter is on the verify-before-
+     relying list for Blitz, so every one of these must still read with blur
+     off. See dioxus-blitz.md. */
+  --mist-top:       rgba(42, 31, 26, 0.80);
+  --mist-bottom:    rgba(27, 19, 17, 0.92);
+  --mist-hairline:  rgba(205, 192, 255, 0.16);
+  --mist-halo:      rgba(174, 147, 255, 0.15);
+  --mist-bloom:     rgba(174, 147, 255, 0.24);
+  --mist-well:      rgba(16, 11, 9, 0.42);
+  --mist-btn:       rgba(255, 255, 255, 0.07);
+  --mist-btn-hover: rgba(255, 255, 255, 0.12);
+  --mist-blur:      blur(26px) saturate(135%);
+
+  /* Type roles — pick a role, not a size. */
+  --text-caption:  var(--fs-100); --leading-caption: 1.4;
+  --text-footnote: var(--fs-150); --leading-footnote: 1.45;
+  --text-body:     var(--fs-200); --leading-body: 1.5;
+  --text-callout:  var(--fs-250); --leading-callout: 1.5;
+  --text-heading:  var(--fs-300); --leading-heading: 1.3;
+  --text-title:    var(--fs-400); --leading-title: 1.2;
+  /* A code read out loud — a SAS, a pairing digit, a short string somebody says
+     across a table. Not a size looking for a role: `--fs-400` crowds a tile the
+     glyph has to breathe in and `--fs-500` fills it edge to edge, which is what
+     28 and 40 were measured doing before this step existed.
+
+     It also makes the scale *more* even rather than less. 28 -> 40 was a 1.43
+     jump, the widest adjacent pair in the whole scale; 28 -> 34 -> 40 is 1.21 and
+     1.18, which is the resolution the rest of the top end already has. */
+  --text-readout:  var(--fs-450); --leading-readout: 1.1;
+  --text-display:  var(--fs-500); --leading-display: 1.1;
+
+  --weight-regular: 400; --weight-medium: 500; --weight-semibold: 600; --weight-bold: 700;
+  --tracking-tight: -0.02em; --tracking-normal: 0; --tracking-wide: 0.08em;
+
+  --font-ui:      var(--font-sans);
+  --font-mono:    var(--font-mono-stack);
+  --font-display: var(--font-sans); /* swap only for a deliberate brand moment */
+
+  /* The smallest a thing may be and still be reachable by a finger. A decision,
+     not a measurement — it is why several controls in the shell are taller than
+     they look, and naming it is what stops the next one being 36px because that
+     looked right. Not themed; it is ergonomics, and ergonomics do not have a
+     dark variant.
+
+     They do not have a form factor either, as it turns out: 44px is the
+     pointer-less floor and it is the floor on both. Checked while adding the
+     form-factor axis, because "a phone needs bigger targets" is the
+     kind of thing that sounds true and would have put an invented number in a
+     block reserved for ruled ones. */
+  --hit-target: 44px;
+
+  /* ---- The two horizontal edges a person actually reads from ------------- */
+  /*
+     A screen has one gutter and a filled surface has one inset, and between
+     them they are the only two left edges text is allowed to start at.
+     Measured before these existed: the phone had five — 20 from the
+     gutter, 24 from rows that added 4px, 34 from a folder that added 14, 36 from
+     cards that added 16, and 45 from fine print that added its own 16 on top of
+     being centred. Each was defensible where it was written and together they
+     read as sections beginning in arbitrary places, which is what a person sees
+     before they see anything else.
+
+     A row on a hairline sits *on* the gutter — no horizontal padding — so its
+     text and its separator share an edge. A card is a surface, so its content is
+     inset from its own edge by `--card-inset`, and every card uses the same one.
+  */
+  --screen-gutter: var(--space-6);
+  --card-inset:    var(--space-4);
+
+  /* The one focus ring, and a correct use of emission: it is light, not text. */
+  --focus-ring: 0 0 0 2px var(--color-bg), 0 0 0 4px var(--color-emission);
+}
+
+/* ========================================================================== */
+/* TIER 2 · SEMANTIC — LIGHT. Re-maps the semantic layer only.                */
+/* Keeps the hue, trades glow for saturation. The quieter twin, on purpose.   */
+/* ========================================================================== */
+[data-theme="light"] {
+  /* Light had a worse version of the same problem: `--color-surface` and
+     `--color-surface-raised` were **both `--neutral-0`**, so a raised panel and a
+     flat one were the same colour and the step between them was exactly 1.000.
+     Four levels now, each about 1.06 apart — shallower than dark because the top
+     of the range is compressed, which is true of every light theme including
+     macOS's. Text moves 17.54 -> 13.50, near macOS's ~14. */
+  --color-bg:             var(--neutral-100);
+  --color-surface-sunken: var(--neutral-100);
+  --color-surface:        var(--neutral-25);
+  --color-surface-raised: var(--neutral-0);
+  /* The window's pane is the canvas and its sidebar one step lighter; the dark
+     block has the argument. */
+  --color-surface-pane:   var(--neutral-100);
+  --color-surface-side:   var(--neutral-50);
+
+  /* DESK, on paper. The dark block has the argument; the stops flip the way
+     every other pair in this block flips. `--color-bg` moved 50 -> 100 with it, so the light ground is the artboard's linen rather than a
+     shade above it, and the horizon band deepens instead of lightening —
+     a band that moves *away* from the text is what makes "the darkest point on
+     light" a real worst case for `contrast-check` to hold. */
+  --desk-ground:    var(--color-bg);      /* #EDEAE7 */
+  --desk-horizon:   var(--neutral-200);   /* #E6E2DF — one stop down, mid-screen */
+  --desk-glow-warm: var(--orange-100);    /* #F9EBE3 — lower left */
+  --desk-glow-cool: var(--violet-100);    /* #F1ECF7 — upper right */
+  --desk-grain:     0.015;                /* less than dark: a dark speck on linen reads louder */
+
+  /* 17.64 AAA / 7.19 AAA / 5.21 AA. */
+  --color-text:           var(--neutral-820);
+  --color-text-emphasis:  var(--color-text);
+  --color-text-secondary: var(--neutral-600);
+  --color-text-tertiary:  var(--neutral-550);
+  --color-text-on-accent: var(--neutral-0);   /* 18.76 on --color-accent */
+  --color-text-on-system: var(--neutral-0);   /* 18.76 on --color-system-fill (white on the near-black fill) */
+
+  --color-separator: var(--neutral-200);
+  --color-border:    var(--neutral-300);
+  --color-hairline:        rgba(23, 17, 13, 0.10);
+  --color-hairline-strong: rgba(23, 17, 13, 0.18);
+
+  /* LIFT, on paper. The dark block has the argument. The direction flips with
+     the theme the way the hairlines above it do — white at 0.6 is a lift on a
+     pastel card, and its edge has to be the dark one, because a white edge on a
+     near-white fill draws nothing. The edge is the warm near-black every other
+     dark value in this block is written in, at the 0.10 the redraw named —
+     rgba(0,0,0,0.10) would be the one neutral in the light theme that is not on
+     the warm axis, which is the drift the warm ladder already paid for once. */
+  --fill-lift:      rgba(255, 255, 255, 0.6);
+  --fill-lift-edge: rgba(23, 17, 13, 0.10);
+
+  /* The band on paper: the warm near-black, as the edge beside it is. */
+  --fill-band:      rgba(23, 17, 13, 0.03);
+
+  /* 9.53 on the light canvas. Emission on light was always the quieter twin —
+     it trades glow for weight, and in monochrome that means ink, not glow. Still
+     light, still never text. */
+  --color-emission: var(--neutral-700);
+
+  --color-accent:       var(--neutral-925);  /* 17.64 on --color-bg */
+  --color-accent-hover: var(--neutral-1000);
+  --color-accent-quiet: var(--neutral-100);
+
+  /* Feedback — 700, not the 600 the ladder's shape suggests, and the reason is
+     measured rather than felt. At 600 the three are 3.94 / 4.25 / 4.49 on
+     --color-bg (--neutral-50) — all under AA, danger by a hundredth — and green
+     is still under it on --color-surface at 4.19. The ladder is not re-tuned to
+     rescue a stop; the adjacent stop that passes is taken, which is what a ladder
+     is for. At 700: on --color-bg 5.79 / 6.15 / 6.44, on --color-surface
+     6.15 / 6.53 / 6.85, on --color-surface-raised 6.57 / 6.98 / 7.31.
+
+     Info joined the set and takes 700 here for the same reason,
+     measured with them — see the dark block above for why yellow has a job at
+     all now. */
+  --color-info:    var(--yellow-700); --color-info-quiet:    var(--yellow-100);
+  --color-success: var(--green-700);  --color-success-quiet: var(--green-100);
+  --color-warning: var(--orange-700); --color-warning-quiet: var(--orange-100);
+  --color-danger:  var(--red-700);    --color-danger-quiet:  var(--red-100);
+  /* White wins on all three at this stop: 6.57 / 6.98 / 7.31 against
+     --neutral-950's 2.97 / 2.80 / 2.67, and on --yellow-700 as well. */
+  --color-info-ink:    var(--neutral-0);
+  --color-success-ink: var(--neutral-0);
+  --color-warning-ink: var(--neutral-0);
+  --color-danger-ink:  var(--neutral-0);
+
+  /* The same five roles at the stops linen can read — 700, except orange, which
+     takes 600 on the sheet and 700 here. The sheet's artboard is measured
+     against the dock's own ground; `contrast-check` measures these against the
+     panel's material over the two backdrops that bound every ground there is,
+     and --orange-600 reads 2.93 over the darker of them against a 3.0 floor
+     while --orange-700 reads 4.25. One ladder stop, and the gate is the reason
+     it is written down here rather than argued about. */
+  --tint-red:    var(--red-700);
+  --tint-orange: var(--orange-700);
+  --tint-green:  var(--green-700);
+  --tint-blue:   var(--blue-700);
+  --tint-violet: var(--violet-700);
+  --tint-quiet:  var(--color-text-secondary);
+
+  /* The five fills on linen — 100, the stop the state four take here. The dark
+     arm's note has the reasoning; this is the same ladder from the other side. */
+  --tint-red-quiet:    var(--red-100);
+  --tint-orange-quiet: var(--orange-100);
+  --tint-green-quiet:  var(--green-100);
+  --tint-blue-quiet:   var(--blue-100);
+  --tint-violet-quiet: var(--violet-100);
+
+  /* Monochrome trust surface. The iris seam retired with the derived spectrum. */
+  --color-system:            var(--neutral-550);
+  --color-system-fill:       var(--neutral-925);
+  --color-system-fill-hover: var(--neutral-1000);
+  --color-system-edge:       var(--neutral-300);
+  --color-system-quiet:      var(--neutral-100);
+  --color-scrim:             rgba(23, 17, 13, 0.34);
+
+  --elevation-1: 0 1px 2px rgba(23, 17, 13, 0.07), 0 1px 3px rgba(23, 17, 13, 0.05);
+  --elevation-2: 0 2px 8px rgba(23, 17, 13, 0.09), 0 1px 3px rgba(23, 17, 13, 0.06);
+  --elevation-3: 0 22px 50px -14px rgba(23, 17, 13, 0.20);
+  /* The window pair, on paper. Same shape as the dark arm and much lower
+     alpha: on a linen ground a black window shadow is a smudge. */
+  --elevation-window: 0 8px 22px rgba(23, 17, 13, 0.14);
+  --elevation-window-focused: 0 22px 54px rgba(23, 17, 13, 0.26);
+  /* The dock's stop on paper, same shape as the dark arm at the alpha a linen
+     ground can carry — the same ratio to the window stop above it. */
+  --elevation-dock: 0 4px 12px rgba(23, 17, 13, 0.11);
+  --highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --well-inset: inset 0 1px 2px rgba(23, 17, 13, 0.06);
+
+  --emission-glow: rgba(23, 17, 13, 0.18);
+  --system-glow:   rgba(83, 52, 206, 0.28);
+
+  --mist-top:       rgba(255, 255, 255, 0.94);
+  --mist-bottom:    rgba(250, 246, 245, 0.88);
+  --mist-hairline:  rgba(83, 52, 206, 0.15);
+  --mist-halo:      rgba(83, 52, 206, 0.11);
+  --mist-bloom:     rgba(83, 52, 206, 0.16);
+  --mist-well:      rgba(23, 17, 13, 0.04);
+  --mist-btn:       rgba(255, 255, 255, 0.70);
+  --mist-btn-hover: rgba(255, 255, 255, 0.95);
+}
+
+/* ========================================================================== */
+/* TIER 2 · SEMANTIC — INCREASED CONTRAST. The third axis.         */
+/*                                                                            */
+/* Independent of theme and of form factor, and composable with both:         */
+/*                                                                            */
+/*     <div data-theme="light" data-contrast="more">                          */
+/*                                                                            */
+/* Apple ships an increased-contrast variant of every system colour, selected  */
+/* in Accessibility; Windows has high contrast and so does Android. On a ramp  */
+/* where every stop is a fixed perceptual lightness, that appearance is not a  */
+/* second palette — it is the same ramp with the reading roles moved further   */
+/* from the ground. So it is two blocks in Tier 2 and NO new primitive, which  */
+/* is the argument made for the form-factor axis and the reason              */
+/* this is a third attribute rather than a third theme: a person in the light  */
+/* theme who needs more contrast is still in the light theme, and              */
+/* `data-theme="light-more"` would have made four theme values out of two      */
+/* facts (and would have made `core/kuid`'s `theme_of` answer a question it is */
+/* not asking).                                                               */
+/*                                                                            */
+/* WHAT IT IS NOT. Not a theme of its own: the ground does not move, and no    */
+/* hue changes. Every value below is a different stop of the same ramp or the  */
+/* same derived hue, and `--color-bg`, `--color-surface`,                      */
+/* `--color-surface-raised` and `--color-surface-sunken` are deliberately      */
+/* absent from both blocks.                                                    */
+/*                                                                            */
+/* THE FLOOR IS DIFFERENT HERE, AND IT IS ENFORCED. `contrast-check` holds the */
+/* default scopes at WCAG 2 AA with APCA advisory beside it; it holds these    */
+/* two at **WCAG AAA (7:1) and APCA |Lc| 60** — a failure, not a finding.      */
+/* That is the flip contrast-check's APCA reading named: "an                 */
+/* increased-contrast block is exactly the surface that should be held to Lc   */
+/* 60 or 75 while the default block keeps WCAG AA". Every number below was     */
+/* chosen by measuring against those two floors, and nothing here  */
+/* is a preference.                                                           */
+/*                                                                            */
+/* WHY THE QUIET TIERS MOVE MORE THAN ONE STOP, on dark especially. APCA is    */
+/* polarity-aware and light-on-dark is where WCAG 2 over-rates: the default    */
+/* secondary reads 7.69 and Lc -51.9 on the ground. One stop up               */
+/* (`--neutral-400`) reaches Lc -60.0 on the ground and -59.4 on the surface,  */
+/* which misses by six hundredths — so the tiers land two and three stops up   */
+/* and the four of them stay four distinct stops. The light theme needed less  */
+/* and got less, which is the asymmetry the second column exists to show.      */
+/* ========================================================================== */
+/* THE SELECTOR IS BARE, AND THAT IS NOT A SHORTCUT. It was
+   `:root[data-contrast="more"], [data-theme="dark"][data-contrast="more"]` for one hour on
+   the theme block's shape, copied — and it would have applied to nothing the
+   shell draws. The shell hangs its attributes on its own root `div`, not on `<html>` (it is
+   a Dioxus tree mounted into a body it does not own), and it writes `data-theme=""` for
+   dark. So `:root[…]` never matches its element and `[data-theme="dark"][…]` never matches
+   its value: the dark theme reaches that div by INHERITANCE from the bare `:root` block, not
+   by matching, and an axis whose only selectors are anchored has no inheritance to ride.
+   Caught by rendering the gallery, where every stage is a nested div — the same way
+   the frozen Tier 3 aliases once were, and silent in the same way.
+
+   Bare, this block is the increased-contrast mapping for *every* theme, and the light arm
+   below re-maps it the way `[data-theme="light"]` re-maps the dark block above. Equal
+   specificity, source order decides, and the light arm is later — which is why it must
+   re-declare every name this one declares, and why a test compares the two lists. */
+[data-contrast="more"] {
+  /* Text — the four reading tiers, each further from the ground. Measured on
+     the worst declared ground in-theme (`--color-surface`, since the tertiary
+     tier is not declared on a raised surface): 18.17 / 15.45 / 14.11 / 12.97,
+     at Lc -107.0 / -94.9 / -88.7 / -83.2. On `--color-bg` they are
+     19.52 / 16.59 / 15.16 / 13.93.
+
+     Primary goes to paper white here and the halation rule at the head of this
+     file is *why it does not elsewhere*: `--neutral-75` is the default primary
+     precisely because white text smears on a near-black ground for an
+     astigmatic reader. That is a trade between two readers, and this block is
+     the one place the trade is settled the other way — a person who has asked
+     the system for more contrast has answered it. */
+  --color-text:           var(--neutral-0);
+  --color-text-emphasis:  var(--neutral-75);
+  --color-text-secondary: var(--neutral-200);
+  --color-text-tertiary:  var(--neutral-300);
+
+  /* The reserved system label rides the secondary tier here as it does in the
+     default block (both are the ramp's secondary stop there), so the trust
+     surface does not become the one surface that got quieter. */
+  --color-system:         var(--neutral-200);
+
+  /* Lines. Each takes the next line's stop: a separator becomes what a border
+     was, and a border goes a stop beyond. These are the pairs `contrast-check`
+     deliberately does not measure — WCAG's 3:1 non-text rule is about interface
+     components and a hairline that declines to draw an edge is not one — so
+     they are a judgement, and the judgement is that an appearance chosen for
+     contrast is the appearance where a line draws. */
+  --color-separator: var(--neutral-700);
+  --color-border:    var(--neutral-550);
+  /* And the translucent edge that works over any surface: the frame's title bar
+     draws its bottom edge with this, which is how the host-drawn bar follows
+     this axis without `core/kuid` resolving a single colour itself. */
+  --color-hairline:        rgba(255, 255, 255, 0.24);
+  --color-hairline-strong: rgba(255, 255, 255, 0.40);
+
+  /* The lift — a control on a coloured surface. Same material, more of it, and
+     its edge is a border token by the paragraph above. */
+  --fill-lift:      rgba(255, 255, 255, 0.16);
+  --fill-lift-edge: rgba(255, 255, 255, 0.32);
+
+  /* The band, one step stronger, as the lift above it is: twice the tint, so
+     the band still reads against a card whose own edge has doubled. */
+  --fill-band:      rgba(255, 255, 255, 0.08);
+
+  /* The accent's quiet fill, one step stronger. */
+  --color-accent-quiet: var(--neutral-700);
+
+  /* The state trio and info, one ladder stop up — 300 rather than 400, still
+     one stop shared by all four, which is what the warm ladder is for on a
+     bar wearing more than one at once. Required rather than chosen: at 400 the
+     four read 6.10–6.63 on their own quiet fills, under the 7:1 this scope is
+     held to, and Lc -51 to -56 under the 60. At 300 they are 8.57–9.11 on the
+     quiet fills and 11.28–12.44 on the ground, Lc -68.0 to -77.4.
+
+     Their quiet fills do not move. A fill is a ground here, and the ground
+     staying still is the whole shape of this block; the ink each carries
+     (`--color-*-ink`, `--neutral-950`) reads 11.28–12.44 on the lifted stops,
+     which is better than it was. */
+  --color-info:    var(--yellow-300);
+  --color-success: var(--green-300);
+  --color-warning: var(--orange-300);
+  --color-danger:  var(--red-300);
+
+  /* The dock's five hues, one ladder stop up with them — 300 rather than 400.
+     A launcher mark is not words, so `contrast-check` holds it at the non-text
+     rung; in these two blocks it holds it a rung up from that, at 4.5 and at
+     APCA's body rung, because a scope whose promise is *more contrast* cannot
+     mean more on every word and none on the dock.
+
+     Required rather than chosen, and it is APCA that requires it: at 400 the
+     five read 4.97–5.59 on the pill over pure white — clearing 4.5 — at
+     Lc -47.8 to -53.4, all five under the 60. At 300 the same five read
+     6.97–7.68 there, at Lc -64.7 to -70.8. Pure white is the worst backdrop
+     for dark's marks; measured also over pure black and over all four desk
+     stops, which is what the dock actually sits on (10.79–11.89 and Lc -70.9
+     to -77.0 over black).
+
+     --tint-quiet is not re-declared, in either block, and that is the point of
+     it being a role: it is `var(--color-text-secondary)`, so it follows this
+     block's secondary tier without naming a stop. */
+  --tint-red:    var(--red-300);
+  --tint-orange: var(--orange-300);
+  --tint-green:  var(--green-300);
+  --tint-blue:   var(--blue-300);
+  --tint-violet: var(--violet-300);
+
+  /* WHAT IS NOT HERE, and it is the finding this block's measurement produced.
+     `--panel-material` is not re-mapped, and the first draft of this work
+     assumed it would have to be: a dock or a menubar is a material over
+     unknown pixels, so `contrast-check` measures its text over pure white and
+     pure black, and at the DEFAULT text tiers secondary reads 4.75 over white —
+     nowhere near 7:1. Every platform's increased-contrast setting also reduces
+     transparency, so going opaque here looked like the answer.
+
+     It is not, because the text moved. At the tiers above, over the same 86%
+     material, primary reads 12.05 / 18.65 and secondary 9.36 / 14.49 over the
+     two worst backdrops there are. Opacity would have been a guard added to
+     the thing the guard was protecting; what was short was the ink, and the
+     ink is what this block is for. */
+}
+
+/* The light arm. It must re-declare every name the block above declares, and
+   that is not tidiness: the block above is a bare `[data-contrast="more"]` and
+   matches an element in either theme, so in a light document carrying this
+   attribute BOTH blocks apply and this one wins on equal specificity and source
+   order, for what it re-maps and nothing else. A name left out here would render the
+   dark theme's value on linen. `contrast-check` stacks the two the same way a
+   browser does, and `the_light_arm_re_maps_every_name_the_dark_one_declares`
+   is what says the two lists have not drifted apart. */
+[data-theme="light"][data-contrast="more"] {
+  /* 17.46 / 12.11 / 9.52 on `--color-surface`, at Lc 100.6 / 94.6 / 89.0; on
+     `--color-bg` 16.44 / 11.40 / 8.96. Primary takes the ink the light theme
+     already spends on its accent, which is the same arrangement the dark
+     theme has always had (its text and its accent are both `--neutral-75`).
+
+     Three tiers and not four: the light block maps `--color-text-emphasis` to
+     `--color-text`, and that stays true here rather than inventing a stop for
+     this scope that the theme it belongs to does not have. */
+  --color-text:           var(--neutral-925);
+  --color-text-emphasis:  var(--color-text);
+  --color-text-secondary: var(--neutral-750);
+  --color-text-tertiary:  var(--neutral-700);
+
+  /* Light's system label rides the tertiary stop in the default block; it rides
+     this block's tertiary stop here, for the reason the dark arm gives. */
+  --color-system:         var(--neutral-700);
+
+  --color-separator: var(--neutral-300);
+  --color-border:    var(--neutral-400);
+  --color-hairline:        rgba(23, 17, 13, 0.28);
+  --color-hairline-strong: rgba(23, 17, 13, 0.45);
+
+  --fill-lift:      rgba(255, 255, 255, 0.85);
+  --fill-lift-edge: rgba(23, 17, 13, 0.28);
+  --fill-band:      rgba(23, 17, 13, 0.06);
+
+  --color-accent-quiet: var(--neutral-200);
+
+  /* 800 rather than 700, and required by the same two floors: at 700 the four
+     read 5.79–6.44 on `--color-bg`, under 7:1. At 800 they are 8.58–9.19 on the
+     ground and 8.60–8.95 on their own quiet fills, Lc 83.0–85.0. The white ink
+     they carry as fills reads 9.73–10.43 on the darker stops. */
+  --color-info:    var(--yellow-800);
+  --color-success: var(--green-800);
+  --color-warning: var(--orange-800);
+  --color-danger:  var(--red-800);
+
+  /* The dock's five hues, one stop down with them — 800 rather than 700, for
+     the reason the dark arm gives and by the same measurement from the other
+     side. At 700 four of the five read 3.99–4.44 on the pill over pure black,
+     under the 4.5 this scope holds a mark to (terminal 3.99, files 4.24,
+     contacts 4.12, calendar 4.44); ask clears the ratio at 4.60 and misses
+     APCA at Lc 54.59. At 800 the five read 5.91–6.49 over pure black at
+     Lc 61.6–63.4 — the tightest backdrop in this theme — and 8.34–9.15 at
+     Lc 82.0–83.8 over pure white. */
+  --tint-red:    var(--red-800);
+  --tint-orange: var(--orange-800);
+  --tint-green:  var(--green-800);
+  --tint-blue:   var(--blue-800);
+  --tint-violet: var(--violet-800);
+}
+
+/* ========================================================================== */
+/* TIER 2 · SEMANTIC — HANDHELD. The other axis.                  */
+/*                                                                            */
+/* Independent of theme, and composable with it:                              */
+/*                                                                            */
+/*     <div data-theme="dark" data-form-factor="handheld">                    */
+/*                                                                            */
+/* Not `data-surface`: *surface* already means the four kinds of Kotton UI in  */
+/* the design skill, and a colour role here (`--color-surface`). Not           */
+/* `data-device`: a device in this system is a paired node with a key.         */
+/*                                                                            */
+/* WHAT BELONGS HERE is what changes because the screen is held in a hand and  */
+/* is the only thing on it — never because a value looked better. Now         */
+/* that is ergonomics and nothing else: a pointer-less target is    */
+/* 44px and a thumb does not get a smaller one, and a phone has less width to  */
+/* give away than a window does.                                               */
+/*                                                                            */
+/* THE COLOUR MAPPING LEFT THIS BLOCK and did not move — the desktop came to   */
+/* it. `ui/ink`'s dark mapping is above, on the bare `:root`, so one dark  */
+/* mapping serves both form factors                                            */
+/*.  */
+/* The axis is still here and still Tier 2's to use: if a phone ever needs a   */
+/* colour the desktop must not have, this is the one place it may be said.     */
+/*                                                                            */
+/* THE RAMP DOES NOT BRANCH. Every value below is the same Tier 1 primitive    */
+/* the desktop reads, mapped to a different role.                              */
+/* ========================================================================== */
+/* WHAT IS NOT HERE, and why it was taken back out.
+   The first draft of this block re-mapped `--text-body` a step up and raised
+   `--hit-target` to 48px, on the reasoning that a phone is held further away.
+   Neither survived checking `ink.css`: its body text is 15px, which is
+   `--fs-200`, which is exactly what the desktop already maps `--text-body` to,
+   and it states no target size at all. The difference was invented, in the block
+   whose whole purpose is to hold only differences that were ruled. `--hit-target`
+   stays 44px for both, which is the pointer-less floor the quality bar names.
+
+   The colour mapping that used to sit below has since moved out too, so what is left is one gutter. The axis carries no colour and no
+   type step, and it is not to grow one back without a ruling to point at. */
+
+/* The selector still names the theme, because it was written when this block
+   carried a dark colour mapping and `[data-form-factor]` alone would have
+   darkened the light theme too. What is left is ergonomics, which holds in
+   either theme — and at the document root it reaches either theme anyway, since
+   `:root[data-form-factor="handheld"]` matches a root that also carries
+   `data-theme="light"`. Only a *nested* light handheld scope would miss it, and
+   there is none. Narrowing the selector to `[data-form-factor="handheld"]` is a
+   change to what renders, so it is an open defect rather than taken on the way past. */
+:root[data-form-factor="handheld"],
+[data-theme="dark"][data-form-factor="handheld"] {
+  /* A phone has less width to give away than a window does. */
+  --screen-gutter: var(--space-5);
+}
+
+/* There is deliberately no handheld *light* colour mapping, and
+   there is no handheld *dark* one either — `ui/ink`'s mapping is the dark
+   theme's, on the bare `:root`. What this block does not do is invent a light
+   phone palette: `ui/ink` is dark, so one would be designed here rather than
+   ruled. Handheld light keeps the light
+   theme's colours until somebody rules otherwise. */
+
+/* ========================================================================== */
+/* TIER 3 · COMPONENT — reference semantic tokens only. Add more as you build. */
+/*                                                                            */
+/* THE SELECTOR IS LOAD-BEARING — do not narrow it to bare `:root`.            */
+/* A custom property is substituted where it is DECLARED, not where it is      */
+/* used. Declared only on `:root`, every token here would freeze the root's    */
+/* semantics — so a `[data-theme="light"]` scope nested below root would get   */
+/* light text on a light surface with a dark accent, and the failure is        */
+/* silent: --color-accent still resolves correctly, so only the Tier 3         */
+/* aliases are wrong. Repeating the declarations at each theme boundary is     */
+/* what makes them recompute against that boundary's semantic layer.           */
+/* Caught by measuring computed styles,; the light theme was        */
+/* rendering the dark emission hue.                                            */
+/*                                                                            */
+/* `[data-form-factor]` is here for exactly the same reason.      */
+/* Without it every alias below would freeze the desktop's semantics on a      */
+/* phone, and — as in silently: the Tier 2 tokens would still     */
+/* resolve correctly and only these would be wrong.                            */
+/*                                                                            */
+/* `[data-contrast]` joined them with the increased-contrast     */
+/* blocks above, and for the third time for the same reason. A nested scope    */
+/* that asks for more contrast re-maps `--color-text` and `--color-border`;    */
+/* without this selector `--input-fg` and `--btn-secondary-border` would go on */
+/* resolving against the semantics of the scope outside it, and nothing would  */
+/* say so.                                                                     */
+/* ========================================================================== */
+:root, [data-theme], [data-form-factor], [data-contrast] {
+  /* Button */
+  --btn-radius: var(--radius-md);
+  --btn-pad-y: var(--space-2); --btn-pad-x: var(--space-4);
+  --btn-primary-bg: var(--color-accent);
+  --btn-primary-bg-hover: var(--color-accent-hover);
+  --btn-primary-fg: var(--color-text-on-accent);
+  --btn-secondary-bg: var(--color-surface);
+  --btn-secondary-fg: var(--color-text);
+  --btn-secondary-border: var(--color-border);
+  --btn-danger-bg: var(--color-danger);
+  /* Was --color-text-on-accent, which happened to be the same value in both
+     themes and said nothing about the fill it sits on. The pairing is a token
+     now: 8.04 on dark, 7.31 on light. */
+  --btn-danger-fg: var(--color-danger-ink);
+
+  /* Input */
+  --input-bg: var(--color-surface);
+  --input-fg: var(--color-text);
+  --input-placeholder: var(--color-text-tertiary);
+  --input-border: var(--color-border);
+  --input-radius: var(--radius-md);
+  --input-pad-y: var(--space-2); --input-pad-x: var(--space-3);
+
+  /* Card */
+  --card-bg: var(--color-surface);
+  --card-border: var(--color-separator);
+  --card-radius: var(--radius-lg);
+  --card-shadow: var(--elevation-1), var(--highlight-top);
+  --card-pad: var(--space-4);
+
+  /* List row */
+  --row-pad-y: var(--space-3); --row-pad-x: var(--space-4);
+  --row-bg-hover: var(--color-surface-sunken);
+  --row-bg-selected: var(--color-accent-quiet);
+  --row-separator: var(--color-separator);
+
+  /* Popover / menu */
+  --popover-bg: var(--color-surface-raised);
+  --popover-radius: var(--radius-md);
+  --popover-shadow: var(--elevation-2), var(--highlight-top);
+
+  /* Dialog / modal — an ordinary app dialog. A *system* dialog is consent. */
+  --dialog-bg: var(--color-surface-raised);
+  --dialog-radius: var(--radius-xl);
+  --dialog-shadow: var(--elevation-3), var(--highlight-top);
+
+  /* Window chrome. Both desktops Kotton borrows from separate a window from the
+     desk with a SHADOW and use the border only to define the edge; a solid
+     mid-neutral border with no shadow — which this was — reads as a drawn box
+     rather than something resting on a surface.
+     The dark theme cannot lean on shadow the way the light one does (see the
+     elevation note above: on dark it barely shows), so there the separation
+     comes from surface contrast plus a light hairline, and the shadow is a
+     bonus. Focus deepens the hairline and lifts the shadow — quietly, because
+     a glowing window edge would be a second signature and there is one. */
+  /* THE EDGE THE COMPOSITOR DRAWS. These two were `--win-edge`
+     and `--win-edge-focused` from the day the chrome was designed, and no
+     window ever wore them: the compositor drew a shadow and a corner and
+     nothing drew the line. Renamed to sit beside --window-radius, because the
+     same process now reads both out of this file and draws them round the same
+     quad. `kuid` parses these — the file, not a copy of its values — in all four
+     scopes (both themes, each with its increased-contrast block laid over it)
+     and draws a --border-hairline ring inside every `Window` layer's rounded
+     rect, on both executors, round the bar and the guest's document as one
+     outline. A guest cannot draw it: its document ends where the ring begins.
+     Focus takes the stronger hairline, as Windows 11 darkens the focused
+     window's edge and macOS lifts the hairline of the key window. A fading
+     window's edge fades with it and a ghost keeps its edge, because the ring is
+     a quad under the same tween as the rest of the window.
+     The dock's pill borrows the quiet one for its own 1px border (`#dock` in
+     the shell's style.css): a panel is a guest's document and draws its own. */
+  --window-edge: var(--color-hairline);
+  --window-edge-focused: var(--color-hairline-strong);
+  /* THE WINDOW SHADOW THE COMPOSITOR DRAWS. `kuid` reads these two
+     names out of this file — the file itself, not a copy of its values — and
+     draws a blurred rounded rect under every `Window` layer. Offset and blur
+     are the CSS ones; the compositor halves the blur to get a gaussian
+     std-dev, and a spread, if one is ever written, insets the rect. */
+  --win-shadow: var(--elevation-window);
+  --win-shadow-focused: var(--elevation-window-focused);
+  /* The faint light along a window's top edge, which both desktops draw. */
+  --win-highlight: var(--highlight-top);
+  /* ONE radius for the whole window — frame and guest content together — which
+     the compositor clips the layer to and the shadow follows. The owner asked
+     for rounder than the bar alone was; `--radius-lg` is where it
+     starts and this line is where it is tuned, which is not a code change. */
+  --window-radius: var(--radius-lg);
+
+  /* App tiles on the phone home.
+
+     A flat plate reads as a placeholder, and the fix is not colour-per-app --
+     that is a rainbow the rest of this palette spends its whole argument
+     avoiding. It is light, which is the one material this design already has a
+     rule for.
+
+     THE HALATION RULE, used the way it is written: emission belongs on "rims,
+     edges, a selected dot, a focus ring, a glow". So a tile that holds
+     something *emits* -- a rim that catches the light and a soft bloom beneath
+     it -- and a tile that holds nothing simply does not. "Lit" stops being a
+     border colour and becomes the literal thing the word means.
+
+     Never --mist-*: that material is the reserved system treatment, and an app
+     tile wearing it is the spoof the reserved tokens exist to prevent. */
+  --tile-face:      linear-gradient(180deg, var(--color-surface-raised), var(--color-surface));
+  --tile-edge:      var(--color-hairline);
+  --tile-rim:       var(--highlight-top);
+  --tile-lift:      var(--elevation-1);
+  /* Lit: the rim takes emission and a bloom sits under the tile. Kept low in
+     alpha on purpose -- a glow you notice individually is a glow that competes
+     with the user's data, and the chrome is supposed to recede.
+
+     **These were once `rgba(61, 232, 212, …)`** — `--teal-300`,
+     written as a literal. Two things wrong with that, and the second is the one
+     that matters. It is a component token naming a Tier 1 primitive by value,
+     which is the one direction the three tiers forbid. And monochrome first said the
+     teal ramp is *"kept, not deleted… referenced by nothing"* — these two
+     referenced it, so that sentence was false the day it was written, and the
+     product shipped a teal glow while its ruling said it was monochrome.
+
+     Nothing caught it because a literal is invisible to a search for `--teal-`.
+     They point at `--emission-glow` now, which is what every other glow in this
+     file uses and what carries the theme. */
+  --tile-rim-lit:   var(--emission-glow);
+  --tile-glow-lit:  var(--emission-glow);
+
+  /* Navigation */
+  --nav-bg: var(--color-bg);
+  --nav-fg: var(--color-text-secondary);
+  --nav-fg-active: var(--color-text);
+  --nav-bg-active: var(--color-accent-quiet);
+  --nav-marker: var(--color-emission);   /* the selected dot — emission, correctly */
+
+  /* THE PORTAL — the one signature surface, and an opening rather than an
+     ornament: the only luminous things are the user's own, nearest fully lit,
+     the rest dimming as they recede into the threshold. The single piece of
+     chrome is the rim. The first attempt put a glowing ring here, which was an
+     ornament in the exact spot the user's things belong.
+     Do not add a second glowing thing to this product. */
+  --portal-radius: var(--radius-lg);
+  --portal-bg: var(--color-surface);
+  --portal-rim: inset 0 0 0 1px color-mix(in srgb, var(--color-emission) 22%, transparent),
+                inset 0 1px 0 color-mix(in srgb, var(--color-emission) 26%, transparent);
+  --portal-floor: radial-gradient(140% 100% at 50% 128%,
+                    color-mix(in srgb, var(--color-emission) 18%, transparent) 0%, transparent 58%);
+  --portal-horizon: linear-gradient(to bottom, transparent,
+                      color-mix(in srgb, var(--color-emission) 13%, transparent) 62%,
+                      color-mix(in srgb, var(--color-emission) 20%, transparent) 100%);
+  --portal-thing-bg: var(--color-surface-raised);
+  /* Recession is carried by the LIGHT, never by dimming the row.
+     The mock dimmed whole rows to 0.44, and that works when the far rows say
+     "MacBook · asleep" — a label nobody needs to read. It stops working the
+     moment a receded row carries the sentence explaining *why* it is receded.
+     Measured: at 0.44 that sentence came out at 1.89:1, invisible.
+     So the mark loses its emission and the text stays fully legible, which is
+     also the halation rule's sibling: never spend legibility on a feeling. */
+  --portal-mark-lit: var(--color-emission);
+  --portal-mark-unlit: var(--color-text-tertiary);
+  --portal-name-unlit: var(--color-text-secondary);
+
+  /* CONSENT — the highest-stakes surface in Kotton, and the other threshold.
+     Mist, not glass: no border anywhere, only density thinning outward in
+     three stages. The primary action wears the reserved hue because inside a
+     system dialog the action is Kotton's own, not the app's — one voice, and
+     one more thing a guest cannot forge.
+     What goes IN it is governed by capability-and-consent.md, which outranks
+     anything here: least privilege is the calm default and deny is always
+     equally reachable. --consent-deny-fg is full-strength text for that
+     reason; dimming it would be a dark pattern wearing a token. */
+  --consent-radius: var(--radius-xl);
+  --consent-surface: linear-gradient(to bottom, var(--mist-top), var(--mist-bottom));
+  --consent-blur: var(--mist-blur);
+  --consent-scrim: var(--color-scrim);
+  --consent-edge: var(--color-system-edge);
+  --consent-shadow:
+    inset 0 1px 0 var(--mist-hairline),
+    0 0 0 1px var(--mist-halo),
+    0 0 22px 6px var(--mist-halo),
+    0 0 60px 18px var(--mist-bloom),
+    var(--elevation-3);
+  --consent-well: var(--mist-well);
+  --consent-btn-bg: var(--mist-btn);
+  --consent-btn-bg-hover: var(--mist-btn-hover);
+  --consent-allow-bg: var(--color-system-fill);
+  --consent-allow-bg-hover: var(--color-system-fill-hover);
+  --consent-allow-fg: var(--color-text-on-system);
+  --consent-deny-fg: var(--color-text);
+  --consent-danger: var(--color-danger);   /* only for genuinely dangerous grants */
+
+  /* FRAME — the host-drawn title bar on every `Window` surface.
+     Not the shell's chrome: the compositor draws this bar, outside every
+     guest's document, which is what makes the attribution in it unforgeable.
+     The tokens are here because that bar is a scene the compositor builds from
+     this file, and a colour written into `core/kuid` would be the one surface
+     in the product that could drift from the palette it claims to use.
+
+     Stoplights, per the owner's ruling: close, minimise and
+     maximise carry their colours **while the window is focused** and go to the
+     quiet tone when it is not, which is how macOS says which window you are in.
+     --frame-control-quiet is the unfocused state and the reason the set is four
+     tokens rather than three: the neutral is a property of this bar, not a text
+     colour that happens to be reused here.
+
+     THEY ARE FILLS, AND THEY ARE PRICED AS FILLS. They aliased
+     --color-danger / --color-warning / --color-success until then, on the
+     argument that close IS the destructive act so it should be the destructive
+     token. The owner looked at the bar: "the stoplight colors are all messed up.
+     orange takes the place of yellow. red is super flat compared to the other
+     two. it should be green, yellow, and red, and they should all have the same
+     amount of luminance."
+
+     Both faults come from the same place. The state trio is picked for TEXT, so
+     `contrast-check` holds it at AA on the ground and the table at the head of
+     this file puts all three at one ladder stop — 400 on dark. At L 0.74 red's
+     chroma has been eased to 0.122 (its sRGB cusp is down at L 0.63) while
+     orange sits at 0.165 and green at 0.175, and equal lightness is not equal
+     perceived brightness: a low-chroma red beside two high-chroma neighbours
+     reads flat, which is what the owner saw. And warning is orange by the state
+     ruling, which is correct for a word that says "check this" and wrong for the
+     middle light of a stoplight.
+
+     So the lights take the SOLID row of the table at the head of this file
+     instead — the stop nearest each hue's cusp, the same stop in both themes,
+     because a solid is a fill and the ground does not move it. Still the derived
+     ramps' own stops, not three new colours. Measured, against
+     macOS's own lights:
+
+       light      token        OKLCH L / C / h      macOS at 1x
+       -----------------------------------------------------------------
+       close      --red-500    0.649 0.207  25    #FF5F57  0.694 0.196  26
+       minimise   --yellow-300 0.831 0.143  95    #FEBC2E  0.835 0.161  81
+       maximise   --green-400  0.741 0.175 145    #28C840  0.728 0.217 145
+
+     GREEN TAKES 400 AND NOT THE CUSP STOP 300, which is the one place this
+     departs from the table, and it is a judgement about the SET rather than
+     about green. --green-300 is L 0.830 C 0.223 — nearer red's chroma, and the
+     coordinate that matters here is the other one: yellow-300 is L 0.831, so
+     green-300 would land on yellow's exact lightness, at the adjacent hue, on
+     the one surface that shows all three side by side. macOS does not do that
+     either — its green is the darker of the two by 0.107, and --green-400 is
+     0.090 below --yellow-300. The chroma this costs is 0.048, against a red that
+     is now the most saturated of the three at 0.207; the flatness the owner named
+     was red's, and red-500 is what fixes it.
+
+     If a later reader wants green-300 back, the thing to look at is whether the
+     two upper lights can still be told apart at 12px. */
+  --frame-close:         var(--red-500);
+  --frame-minimise:      var(--yellow-300);
+  --frame-maximise:      var(--green-400);
+  --frame-control-quiet: var(--color-text-tertiary);
+  /* The mark inside a lit stoplight, shown only while the pointer is on the
+     group, and it has to read at 12px. It flipped with the theme until
+     --color-danger-ink, near-black on dark and near-white on light
+     — because the fills flipped with the theme too. The fills are cusp stops
+     now and a cusp stop is the same colour in both themes, so the ink is one
+     colour in both themes as well: a token that flipped underneath a
+     theme-invariant fill would put a near-white mark on --yellow-300 at 1.68.
+     --neutral-950 on all three, measured: 5.45 on --red-500, 11.62 on
+     --yellow-300, 9.05 on --green-400, and `contrast-check` holds those three
+     pairs at 4.5 from now on. */
+  --frame-control-mark:  var(--color-ink-on-solid);
+
+  /* THE DOCK'S TILES — one hue per system app, and the measures the sheet draws. The dock is the ONE place colour is spent, which is monochrome first
+     applied rather than relaxed: everything else is black and white, and the
+     launcher a person reaches for by shape before they read it is the place a
+     hue earns its keep. It is also a SETTING — *Monochrome*, *Tinted*, *With
+     names* — because the owner asked for one on the sheet, so the spend is a
+     choice and not a house rule.
+
+     Each points at a --tint-* role, which each theme maps to the stop its
+     ground can carry (400 on dark, 600-700 on linen). So this block says WHICH
+     APP WEARS WHICH HUE and nothing about how light it is, which is the one-way
+     dependency the tiers are for. `contrast-check` measures all six on
+     --panel-material over every ground there is, at the non-text rung: a glyph
+     is a component, not a word.
+
+     Settings takes --tint-quiet and that is the sheet's own drawing: settings
+     is chrome. A GUEST GETS NONE OF THESE — not by a rule it is asked to obey
+     but because its tile is a different variant of a Rust enum with no field to
+     put one in (`components/dock.rs`). */
+  --dock-tint-ask:      var(--tint-violet);
+  --dock-tint-terminal: var(--tint-green);
+  --dock-tint-files:    var(--tint-orange);
+  --dock-tint-contacts: var(--tint-blue);
+  --dock-tint-calendar: var(--tint-red);
+  --dock-tint-settings: var(--tint-quiet);
+
+  /* The face, and the column when it carries a name. The face is the sheet's
+     40px square at --radius-md, which is the sheet's radius. The named column
+     holds the longest label the shell ships — eight characters at
+     --text-caption — plus its own gutter; past that a name ellipsizes rather
+     than widening a pill whose width the dock has already told the host.
+     `components/dock.rs` computes that width from these two numbers and says
+     so. */
+  --dock-tile: 40px;
+  --dock-tile-named: 64px;
+
+  /* The local-network door's timer, in minutes: how long *10 minutes* on the row
+     *Open to your devices here* keeps the door open before it shuts itself.
+     Apple's number (AirDrop's *Everyone for 10 Minutes*) until the
+     owner names another. The daemon reads it as `kotton_peer::local_door::
+     DOOR_OPEN_FOR`, and xtask's `the_door_timer_is_the_token_files_number`
+     holds the two together. */
+  --door-open-minutes: 10;
+
+  /* The badge: what is new, in the corner of the tile it belongs to. It is the
+     notice's INFO pairing and not a red dot, and that is the whole argument —
+     a count of today's events is a fact about the app, not something that went
+     wrong. `contrast-check` already holds --color-info-ink on --color-info at
+     4.5 in every scope, so the pair is measured before it is a badge. */
+  --dock-badge-bg: var(--color-info);
+  --dock-badge-ink: var(--color-info-ink);
+
+  /* The stoplights' measure, macOS's own, per the owner: 12px
+     dots, 8px apart edge to edge, the first 8px from the frame's leading edge,
+     all three centred in the bar. They sat in three square cells the height of
+     the bar until then, which put their centres 36px apart where macOS's are
+     20px — the owner's words were "too far away from one another".
+
+     Every one of them lands on the 4px spacing grid, so they are the spacing
+     scale rather than four new lengths: a diameter is a length like any other
+     and `--btn-pad-y` reaches for the same ladder.
+
+     --frame-control-slack is the only one that is not a drawn measure. It is
+     how far past the dot a press still counts, and it is here rather than in
+     `core/kuid` because the hit rectangle and the dot are one design decision
+     read twice: the compositor parses these four out of this file and lays the
+     bar out from the same numbers it hit-tests with. At 4px each dot answers a
+     20px square — the pitch of the group — so the three tile without a seam
+     and nothing to the right of the third is a control. That is below the
+     standard's 44px touch floor, as the 36px cells were: this bar is a
+     pointer's, and a pointer-less screen needs a different affordance rather
+     than a bigger dot. */
+  --frame-control-size:  var(--space-3);
+  --frame-control-gap:   var(--space-2);
+  --frame-control-inset: var(--space-2);
+  --frame-control-slack: var(--space-1);
+
+  /* PANEL — the material a menubar or a dock is made of, and the blur the
+     compositor draws beneath it.
+
+     A panel is the one surface in the product that sits ON something rather
+     than beside it, so it is not a colour, it is a MATERIAL: a translucent
+     fill over a blurred copy of whatever the compositor already drew under its
+     rect. `kuid` reads these names out of this file — the file itself, not a
+     copy of its values — on both builds: the GPU pass blurs the region under
+     the quad and samples it, the software executor composes the same strip from
+     the layers' pixmaps and box-blurs it.
+
+     THE COMPOSITOR DRESSES THE PANEL. Until then the panel's own document painted
+     --panel-material as its background and the compositor only blurred under
+     it — which meant one alpha for every ground there is, and at the floor
+     that alpha needs over pure white, 14% of a blur is nothing anyone sees.
+     The owner's "no blur" was a true reading. Which alpha a panel may wear is a
+     fact about what is BENEATH it, and only the compositor knows that, frame by
+     frame. So the material is a term on the panel's quad now: blur the ground,
+     lay the material over it at the alpha this frame earns, then the panel's
+     document — which paints its mark, its DID, its tiles, over transparency and
+     no ground at all (`#menubar`, `#dock` in the shell's style.css). A window's
+     title bar is host chrome and wears the same material the same way, and its
+     document paints no ground either (`chrome_html`). `PanelDecor` parses both
+     materials; `layer_backdrop` picks; both executors composite them.
+
+     TWO ALPHAS, ONE RULE — the alpha is a proof against what is beneath:
+
+       --panel-material       the FLOOR. Wherever the backdrop is unknown — a
+                              title bar (over other windows, over the desk, over
+                              anything), a panel a window has slid under. Proved
+                              over pure white and pure black, below.
+       --panel-material-desk  LOWER. Only where the compositor knows the desk's
+                              own ground is the only thing its blur can read —
+                              no other layer's pixels and no other layer's
+                              SHADOW (a window's, a ghost's, or another panel's;
+                              nothing holds one panel per edge) within the
+                              blur's reach of the panel's rect this frame
+                              (`anything_under`: the panel's rect grown by the
+                              blur's reach, three standard deviations and a
+                              pixel — `gaussian_reach` — against each other
+                              layer's `layer_footprint`: its shown rect unioned
+                              with its shadow's extent).
+                              Proved over the desk's own four stops (its darkest
+                              and lightest pixel in each theme), and under the
+                              dock's own shadow, which is then the one thing the
+                              compositor puts under a panel besides the desk.
+                              The derivation is at the foot of this block.
+
+     A window dragged near the dock makes the dock visibly firmer for as long
+     as it is there — near, not under: the blur reads past the rect and a
+     focused window's shadow falls a hundred pixels past the window on dark,
+     so the dock firms up with a window within about that of it, and the
+     menubar wears the floor whenever a maximised window sits flush beneath
+     it. macOS does not do that, and the record's open question names the
+     alternative — one alpha with the floor waived under a window, which is a
+     contrast claim with an exception and the owner's to allow. The per-frame
+     pick is the recommended default and it keeps the claim exact; the reach
+     is what "exact" cost, found at assessment.
+
+     WHICH ELEMENT PAINTS IT, amended. It was the
+     panel's root box, `.surface-panel`, for the few hours a bottom panel was
+     still a full-width BAND with the pill drawn inside it — the band had to
+     carry it, or the blur would have shown through beside the pill with no
+     material over it. A bottom panel is the width it asked for now, so the
+     dock's surface IS its pill. Neither `#menubar` nor
+     `#dock` paints the material at all — the compositor lays it on the quad
+     (THE COMPOSITOR DRESSES THE PANEL, above) — so what stops the fill where
+     the pill stops is the quad's rounded clip from --panel-radius, below, and
+     no longer the rounded element.
+
+     --panel-radius IS THE PILL'S CORNER, and the compositor clips to it. The
+     backdrop's extent is the panel's rect, and a rect has no corner — so for
+     the few hours between the dock becoming its pill and this token existing,
+     the pill's four corners carried blurred ground with no material over them.
+     This is not a new mechanism: a window has had a rounded clip in its quad
+     from --window-radius since the decoration path was built, and a panel takes
+     the same clip from this token. `PanelDecor` reads it, `layer_clip` hands it
+     to the quad, and the panel's own texture and the blurred ground beneath it
+     are cut to the same shape on both builds.
+
+     WHICH PANEL GETS IT: the edge decides, and one token serves both. A BOTTOM
+     panel is the dock, it is an object sitting on the desk, and it takes this
+     radius. A TOP panel is the menubar, it IS the screen's edge, and it takes
+     zero — a rounded menubar would put a notch of nothing in two corners of the
+     output. That is the same asymmetry `panel_rect_of` already draws (the dock
+     is the width it asked for, the menubar spans the desk) and the same one the
+     dock's shadow will take, so it is read off the edge rather than split into
+     a second token nobody could keep in step with this one.
+
+     --panel-blur-radius is CSS's blur radius, as --win-shadow's third length
+     is; the compositor halves it to get the gaussian's standard deviation, the
+     same conversion and for the same reason — the token stays in the units a
+     person tuning it in a browser would type. There is no `backdrop-filter`
+     declaration to go with it: no renderer we ship reads one, and a
+     declaration that renders nowhere would read as the thing doing the work.
+
+     THE ALPHA IS A FLOOR, NOT A TASTE. A panel can be over anything — a white
+     document, a black photograph, a wallpaper nobody chose yet — so the honest
+     contrast claim is the worst case, and the worst cases are pure white and
+     pure black beneath. `contrast-check` measures the panel's text against both
+     composites in both themes and `core/kuid` pins the parsed alpha against the
+     same floor, so lowering this number fails two gates from opposite sides.
+     Measured at 86%, --color-bg over pure white (dark theme) and
+     over pure black (light theme):
+
+       text                    over white        over black
+       ------------------------------------------------------
+       --color-text            10.24  /  —         —  /  9.30
+       --color-text-secondary   4.75  /  —         —  /  4.65
+
+     --color-bg and not --color-surface, and that is the contrast headroom
+     rather than a preference: a panel is a strip of the ground, and the ground
+     is the darker of the two on dark and the lighter on light, which is the
+     direction that helps on the backdrop that binds. At --color-surface the
+     same floor lands at 0.88 for a picture nobody would call different.
+
+     --color-text-tertiary is NOT on this list and cannot be: at 5.31 on the
+     flat ground it has no headroom at all, so any translucency at all puts it
+     under AA and the floor that would save it is 0.98 — a panel with no blur
+     visible through it. The menubar's DID moved to --color-text-secondary for
+     that reason. A panel carries primary and secondary text; the
+     quietest tier belongs on a ground that does not move.
+
+     **84% -> 86%, and the alpha moved because the ground did.**
+     The percentage was never a taste — it is the least opacity at which
+     `--color-text-secondary` clears AA over the two worst backdrops there are —
+     and that number is a function of `--color-bg`, which moved a stop in both
+     themes when the desk became a drawn ground. At the new grounds 84% reads 4.42 over pure white in dark and
+     4.43 over pure black in light — both under 4.5, and `contrast-check` failed
+     the build on exactly those two pairs. At 86% they are 4.75 and 4.65. The
+     floor `core/kuid` pins from the other side (`PANEL_MATERIAL_ALPHA_FLOOR`)
+     moved with it, because a floor that no longer matches the computation it
+     was derived from is a number, not a floor. */
+  --panel-blur-radius: 24px;
+  --panel-material: color-mix(in srgb, var(--color-bg) 86%, transparent);
+  /* THE DESK ALPHA. See TWO ALPHAS above. The number is the least
+     opacity at which --color-text-secondary clears AA over the desk's own
+     stops in both themes AND under the dock's shadow, rounded up to headroom;
+     `contrast-check` measures those composites (DESK_COMPOSITE_PAIRS) and
+     `core/kuid` pins the parsed alpha against PANEL_MATERIAL_DESK_ALPHA_FLOOR
+     from the other side, as --panel-material is held at 86%. The measurement
+     is in the record's Implementation status and repeated here:
+
+       measured, the tightest composite per rung and theme (WCAG 2
+       ratio; every one of the 8 pairs x 4 stops x bare/shadowed x 6 scopes is
+       printed by the gate):
+
+                                         at 34% (the pin)     at 60% (this token)
+       dark   --color-text                  13.60                 14.37
+              --color-text-secondary         6.30                  6.66
+              the dock's tints (worst)       6.30                  6.66
+       light  --color-text                  10.54                 11.39
+              --color-text-secondary         5.28                  5.70
+              the dock's tints (worst)       4.53                  4.89
+
+       The binding pixel in both themes is the one this block predicted: on
+       dark, --desk-glow-warm bare (the desk's lightest point); on light,
+       --desk-horizon UNDER THE DOCK'S SHADOW (darker than any stop). The pin
+       is 34% and not the gate's own crossing (which is below 30%, because the
+       material's colour IS the desk's colour and the desk already clears AA
+       on its own): it is the lowest whole percent at which every composite
+       clears 4.5, the rung the increased-contrast scopes hold a mark to, in
+       every scope — a floor with the mark's own headroom built in. 60% is the
+       look: two fifths of the blurred desk showing through, which is what
+       makes the blur a thing anyone can see, and every reading text tier
+       clears AA by more than a point.
+
+     The blur radius is left at 24px on purpose: one variable moved for the
+     owner's sight, so what changes on screen is the alpha and nothing else.
+     `MAX_TAPS` in BLUR_WGSL bounds a 32px radius at 2x; past that the GPU blur
+     narrows quietly. These numbers are the owner's look and stay unticked in
+     the record until the owner has seen them on the GPU build. */
+  --panel-material-desk: color-mix(in srgb, var(--color-bg) 60%, transparent);
+  --panel-radius: var(--radius-lg);
+
+  /* THE DESK'S GROUND IS ONE COMPOSITION, DECLARED ONCE.
+
+     The four stops above are per theme; the picture they make — the artboard's
+     horizon band, the warm glow rising from the lower left, the cool one at the
+     upper right, and the wide low wash of the warm hue — is not, so it lives
+     here, once, and both drawers of it reach for this token: the shell's `#desk`
+     (`guest/apps/kotton-shell/logic/src/style.css`) and the compositor's own
+     ground, which `core/kuid` draws in the desktop window between one shell's
+     close and the next one's open. Until this line the composition lived in
+     the shell's rule alone and `core/kuid` had no way to draw it that was not a
+     second copy — which is the drift this file exists to stop. The numbers are
+     the artboard's (`ui/ink/Desktop.dc.html`), converted from
+     `objectBoundingBox` units; the grain is the compositor's and not here
+     (`--desk-grain`). One line, because two of this repository's token readers
+     are line-based. */
+  --desk-image: radial-gradient(ellipse 36% 20% at 78% 78%, color-mix(in srgb, var(--desk-glow-warm) 18%, transparent) 0%, transparent 100%), radial-gradient(ellipse 70% 70% at 85% 5%, var(--desk-glow-cool) 0%, transparent 100%), radial-gradient(ellipse 75% 75% at 18% 95%, var(--desk-glow-warm) 0%, transparent 100%), linear-gradient(to bottom, var(--desk-ground) 0%, var(--desk-horizon) 62%, var(--desk-ground) 100%);
+
+  /* THE DOCK FLOATS: ITS HEIGHT, ITS AIR, AND ITS SHADOW.
+
+     macOS's Dock is a rounded pill sitting a few pixels ABOVE the bottom edge —
+     air beneath it, air beside it — and the band it reserves from the work area
+     is taller than the pill, so a maximised window stops above the air rather
+     than at the pill. These three names are that picture, and the compositor is
+     the only reader of the last two: `kuid` parses --dock-gap and --dock-shadow
+     out of this file (`PanelDecor`) exactly as it parses --panel-radius.
+
+     --dock-height is the PILL, and it is the shell's to ask for: the surface a
+     bottom panel gets is the pill itself, so the guest's `create-panel` and its
+     `request-size` name this height (`DOCK_H` in the shell's lib.rs, which
+     names this token).
+
+     IT HAS TO HOLD THE PILL'S CONTENTS, and `#dock` is border-box, so what 60
+     commits is 1 + 4 + 48 + 4 + 1 = 58: a 1px border, --space-1 of padding, the
+     48px tile column, and the same back again. The column is the sheet's 40px
+     --dock-tile, --space-1 of air, and the 4px strip the running mark lives in.
+     At --space-2 it would be 66, six more than the surface — and `#dock`
+     carries overflow-x:auto, where a VERTICAL overflow computes to a scroll
+     region rather than a spill, so the dock would quietly become scrollable in
+     the one direction it must never need to be. That is why the shell's padding
+     is --space-1. The seam has three ends and each names the other two: this
+     token, `DOCK_H` in the shell's lib.rs, and `#dock`'s padding in its
+     style.css. Nothing mechanical checks them against each other — a WASM
+     guest cannot read this file — so moving one alone clips a launcher, which
+     is a window the person cannot get back.
+
+     IT WAS 52 WHILE THE LAUNCHERS WERE WORDS, where the column was one 36px
+     text button. Tiles are bigger than words,
+     and `work_area_of` reserves the band from the pill's OWN RECT, so the band
+     grew with it rather than leaving a maximised window under the dock.
+
+     --dock-height-named is the same pill in the WITH NAMES style, which is a
+     taller item and so a taller surface: the 48 above plus --space-1 of air and
+     one line of --text-caption at --leading-caption (12 x 1.4, rounded up to
+     17), which is 1 + 4 + 69 + 4 + 1 = 79 inside 80. `DOCK_NAMED_H` is its
+     other end.
+
+     --dock-gap is the AIR, above and below, and it is the compositor's: the
+     pill hangs this far off the bottom edge and the work area stops this far
+     above the pill. `work_area_of` computes that band from the pill's own rect
+     — 6 + this token + 6 — so it follows the pill when the pill changes
+     height, which is what let the tiles land without a second number moving.
+     `ui/ink/Desktop.dc.html` draws 12px of air under a pill with no work
+     area to reserve; widening the air here is one line and costs 12px of desk.
+
+     --dock-shadow is what makes it read as floating. The menubar has no token
+     of its own and casts nothing: the EDGE decides, as it already does for the
+     corner and the width, so a --menubar-shadow would be a second name for
+     none that a reader would have to keep in step with this one. */
+  --dock-height: 60px;
+  --dock-height-named: 80px;
+  --dock-gap: 6px;
+  --dock-shadow: var(--elevation-dock);
+}
+
+/* ========================================================================== */
+/* BASE ELEMENT DEFAULTS — so unstyled text already looks deliberate.          */
+/* ========================================================================== */
+* { box-sizing: border-box; }
+
+body, .kotton-root {
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}
+
+/* Data is monospace: DIDs, capability strings, hashes, paths, code. */
+.mono, code, kbd, .did, .cap { font-family: var(--font-mono); }

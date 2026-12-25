@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["kuid"]
+
+[workspace.dependencies]
+# Kotton's own crates, all at one commit of kottonllc/kotton main. The lines name the
+# same `rev`, and moving it is a pull request. `kotton-ipc` without its defaults is the
+# framing alone: kuid reads and writes pipes it was handed, and links no listener or client.
+kotton-ipc = { git = "https://github.com/kottonllc/kotton", rev = "7813640bc4feaf40c9b6fa1991489435cb2f9de9", default-features = false }
+kotton-wire = { git = "https://github.com/kottonllc/kotton", rev = "7813640bc4feaf40c9b6fa1991489435cb2f9de9" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+# Dependencies are optimised in debug builds too: the tests rasterise whole pages with
+# `vello_cpu`, and an unoptimised software rasteriser is 10 to 50 times slower.
+[profile.dev.package."*"]
+opt-level = 3
+
+# File and line numbers in backtraces, without the variable data a step debugger wants.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

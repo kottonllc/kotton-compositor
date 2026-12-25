@@ -1,0 +1,3 @@
+# The tests compare text the build embeds, so a Windows checkout keeps these line endings.
+* text=auto eol=lf
+*.ttf binary

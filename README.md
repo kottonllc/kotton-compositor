@@ -1,5 +1,86 @@
 # kotton-compositor
 
-Kotton's reference compositor: the program that owns the display, draws the frame around each app's window and the prompts an app must never draw, and routes input. Its first code arrives by pull request.
+Kotton's reference compositor: the program that owns the display, draws the frame around
+each app's window and the prompts an app must never draw, and routes input.
+[`docs/window.md`](https://github.com/kottonllc/kotton/blob/main/docs/window.md) in
+kottonllc/kotton is the page it is held to.
 
-AGPL-3.0-or-later. See [LICENSE](LICENSE).
+| Path | What it is |
+|---|---|
+| `kuid/` | the compositor, one program |
+| `ui/tokens.css` | the design tokens it draws with, built into the program |
+| `ui/fonts/` | Geist and Geist Mono, built into the program, with their own licence |
+| `scripts/` | the text checks, and the check that a window opens |
+
+## How it starts
+
+The daemon starts `kuid` and holds the other end of its standard input and output. Those two
+pipes are the whole conversation: `kuid` opens no socket to the daemon, and no path or token is handed to
+it. It opens a window when the daemon asks for the desktop surface, and logs to standard error.
+When the daemon closes its end, `kuid` closes the window if one is open and exits with status 0.
+
+## Build
+
+```sh
+cargo build --release -p kuid --features kuid-desktop,kuid-gpu
+```
+
+| Features | What it is |
+|---|---|
+| `kuid-desktop,kuid-gpu` | what ships. It draws on a graphics card. On a machine with none it says so and exits without opening a window |
+| `kuid-desktop` | draws on the processor. Only the checks use it |
+| none | exits at once, for a machine that shows no window |
+
+`rust-toolchain.toml` names the compiler. The build also needs Python 3, and on Linux the
+fontconfig headers (`libfontconfig1-dev`).
+
+## Checks
+
+`just lint` runs every check but the sign-off and the Windows build, which have their own
+workflows: the text rules in `scripts/hygiene.sh`, formatting, clippy for each row of the
+table above, the tests with and without the graphics-card renderer, and `just window`. Install
+`just` with `cargo install just --locked --version 1.60.0`.
+
+- `just window` opens an empty window on a virtual display, with no daemon, and holds that
+  `kuid` leaves when its input closes, with a window open and with none, and when an
+  answer cannot be written. It needs `xvfb`,
+  `x11-utils`, `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
+- No test in the gate needs a graphics card. The one that follows a frame from a document to
+  pixels is
+  `chrome_tests::a_translucent_panel_composites_over_the_base_rather_than_replacing_it`.
+- The tests marked `ignored` that need a graphics card run with
+  `cargo test -p kuid --features kuid-desktop,kuid-gpu -- --ignored`.
+  On Mesa's software Vulkan driver two of them fail, here and in the reference tree:
+  `a_title_bars_material_and_a_windows_edge_through_the_pass_match_the_executor` and
+  `the_prompts_dim_through_the_pass_matches_the_executor`.
+- The `windows` workflow builds what ships with Microsoft's toolchain, runs the tests, and
+  starts the program once on a machine with no graphics card.
+
+## The pin on kotton
+
+`kuid` uses two of Kotton's crates, `kotton-wire` and `kotton-ipc`, at one commit of
+kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request here.
+
+## Not built yet
+
+- No screen before a person is unlocked: no welcome, no way to make an identity, no unlock.
+- No desk and no dock.
+- No daemon that ships starts `kuid`: `display-server.enabled` is off in kotton.
+- Nothing in the window reopens a closed desk or stops the daemon. Closing the window leaves
+  the daemon running.
+- Only the desk's own setting reduces motion. The operating system's is not read.
+- It has not been run from this repository on a real Windows PC.
+
+Comments in `kuid/` name decisions and records by identifiers that begin DEC-, IDEA-, RFC- or
+TASK-. Those identifiers name pages of the reference tree this code came from.
+
+## Contributing
+
+Contributions follow kottonllc/kotton's
+[CONTRIBUTING.md](https://github.com/kottonllc/kotton/blob/main/CONTRIBUTING.md), and
+every commit is signed off by its author (`git commit -s`).
+
+## Licence
+
+AGPL-3.0-or-later. See [LICENSE](LICENSE). The fonts are under the SIL Open Font License 1.1;
+see [`ui/fonts/OFL.txt`](ui/fonts/OFL.txt).
