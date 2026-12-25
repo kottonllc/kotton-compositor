@@ -141,18 +141,30 @@ fn the_dock_is_as_wide_as_what_it_holds() {
         "Mary-Ann",
         "Zoë Ångström",
         "Amanda Woodhouse",
-        "明日香",
         &long,
     ];
     for name in names {
-        let person = Person::new(name);
-        let doc = laid_out(&person, Theme::Light);
-        let (x0, _, x1, _) = rect(&doc.inner(), "name");
-        let inner = (dock_size(&person).0 - tokens::HAIR - tokens::DOCK_PAD) as f32;
-        let spare = inner - x1;
+        let (spare, drawn) = spare_after(name);
         assert!(spare >= 0.0, "{name} runs {} past its place", -spare);
-        assert!(spare <= 4.0 + 0.2 * (x1 - x0), "{name} leaves {spare}");
+        assert!(spare <= 4.0 + 0.2 * drawn, "{name} leaves {spare}");
     }
+}
+
+/// A name in a script the fonts kuid ships do not hold is drawn with whatever the machine
+/// has, or with none, so only its fitting is held: how much is left over is the machine's.
+#[test]
+fn a_name_the_shipped_fonts_do_not_hold_still_fits() {
+    let (spare, _) = spare_after("明日香");
+    assert!(spare >= 0.0, "the name runs {} past its place", -spare);
+}
+
+/// What is left between a drawn name and the dock's inner edge, and the name's drawn width.
+fn spare_after(name: &str) -> (f32, f32) {
+    let person = Person::new(name);
+    let doc = laid_out(&person, Theme::Light);
+    let (x0, _, x1, _) = rect(&doc.inner(), "name");
+    let inner = (dock_size(&person).0 - tokens::HAIR - tokens::DOCK_PAD) as f32;
+    (inner - x1, x1 - x0)
 }
 
 /// The desk draws its dock's outline round the corner kuid cuts it to.
