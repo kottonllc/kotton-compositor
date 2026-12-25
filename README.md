@@ -54,11 +54,11 @@ the person's spot: their initial and the name this device has for them, or a pla
 it has none. The spot does nothing when it is clicked.
 
 `just desk` builds it to `desk/target/wasm32-wasip2/release/desk.wasm` and runs its checks. It
-needs the target, `rustup target add wasm32-wasip2`, and read access to kotton-sdk at the commit
-`desk/Cargo.toml` names. `desk/` is a workspace of its own, so building `kuid` fetches no kit.
+fetches kotton-sdk at the commit `desk/Cargo.toml` names; `rust-toolchain.toml` names the target. `desk/` is a workspace of its own, so building `kuid` fetches no kit.
 
-The daemon looks for `desk/app.wasm` and `desk/manifest.toml` beside its own executable. The
-first is that component under another name, and the second is `desk/manifest.toml` here.
+The daemon is to look for `desk/app.wasm` and `desk/manifest.toml` beside its own executable
+(kottonllc/kotton issue 1137; not built yet). The first is that component under another name,
+and the second is `desk/manifest.toml` here.
 
 Every colour, length and type size is named once, in `desk/src/tokens.rs`. Every start is light:
 the contract gives an app no place to keep a choice without a grant, and the desk asks for none.
