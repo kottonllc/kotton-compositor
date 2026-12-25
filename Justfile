@@ -8,8 +8,8 @@ lint: && window
     cargo test --locked --features kuid-desktop
     cargo test --locked --features kuid-desktop,kuid-gpu
 
-# Open an empty window on a virtual display, with no daemon and no graphics card, and leave
-# when the input closes.
+# Open an empty window on a virtual display, with no daemon and no graphics card, answer a
+# prompt in it by typing, and leave when the input closes.
 window:
     cargo build --locked -p kuid --features kuid-desktop
     scripts/window.sh target/debug/kuid

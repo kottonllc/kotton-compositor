@@ -56,8 +56,8 @@ jobs:
       - run: cargo test --locked -p kuid --features kuid-desktop,kuid-gpu ${{ github.event_name == 'push' && '--no-run' || '' }}
       # The runner has no graphics card. kuid asks for one before it does anything else, so
       # with nothing handed to it, it says so on one line and exits 0, which the daemon reads
-      # as "this machine shows no window". It also exits 0 when its input closes, so the line is
-      # what says which of the two this was.
+      # as "this machine shows no window". It exits 0 as well when a person closes its window, so
+      # the line is what says which of the two this was.
       - name: kuid refuses a machine with no graphics card
         if: github.event_name == 'pull_request'
         run: |
