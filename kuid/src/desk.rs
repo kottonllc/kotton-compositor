@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The desk's pages, drawn by the renderer that draws them on a screen.
+//!
+//! The desk is a guest in `desk/`, and kuid ships none of it: these tests read its two files
+//! of plain functions by path, so a page is held in pixels without a daemon or a component.
+
+#[path = "../../desk/src/tokens.rs"]
+#[allow(dead_code)]
+mod tokens;
+#[path = "../../desk/src/view.rs"]
+mod view;
+
+use blitz_dom::BaseDocument;
+use tokens::Theme;
+use view::{desk_html, dock_html, dock_size, half_rect, Motion, Person};
+
+const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
+
+fn laid_out(person: &Person, theme: Theme) -> Box<dyn blitz_dom::Document> {
+    let mut doc = crate::document_at(&dock_html(theme, person), dock_size(person), 1.0);
+    doc.inner_mut().resolve(0.0);
+    doc
+}
+
+/// Where element `id` is: left, top, right, bottom.
+fn rect(doc: &BaseDocument, id: &str) -> (f32, f32, f32, f32) {
+    let node = doc.query_selector(&format!("#{id}")).unwrap().unwrap();
+    let node = doc.get_node(node).unwrap();
+    let (at, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+    (at.x, at.y, at.x + size.width, at.y + size.height)
+}
+
+/// A page as pixels, and the size it was drawn at.
+struct Picture(Vec<u8>, (u32, u32));
+
+impl Picture {
+    fn of(html: &str, size: (u32, u32)) -> Self {
+        Self(crate::through_blitz::render_at(html, size.0, size.1), size)
+    }
+
+    fn at(&self, x: u32, y: u32) -> String {
+        let i = ((y * self.1 .0 + x) * 4) as usize;
+        let p = &self.0[i..i + 3];
+        format!("#{:02X}{:02X}{:02X}", p[0], p[1], p[2])
+    }
+
+    /// Whether a pixel is `colour`, to within a sixteenth of the way from black to white.
+    fn near(&self, x: u32, y: u32, colour: &str) -> bool {
+        let part = |s: &str, n: usize| u8::from_str_radix(&s[2 * n + 1..2 * n + 3], 16).unwrap();
+        let drawn = self.at(x, y);
+        (0..3).all(|n| part(&drawn, n).abs_diff(part(colour, n)) < 16)
+    }
+
+    /// How many pixels between two corners are exactly `colour`.
+    fn count(&self, colour: &str, (x0, y0, x1, y1): (f32, f32, f32, f32)) -> usize {
+        (y0 as u32..y1 as u32)
+            .flat_map(|y| (x0 as u32..x1 as u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| self.at(x, y) == colour)
+            .count()
+    }
+}
+
+/// **The ground is one colour from corner to corner, in each theme**, and the page says to
+/// kuid which theme and which motion that is.
+#[test]
+fn the_ground_is_drawn_in_each_theme() {
+    for (theme, read) in THEMES
+        .into_iter()
+        .zip([crate::Theme::Light, crate::Theme::Dark])
+    {
+        let html = desk_html(theme, Motion::Reduced);
+        let ground = Picture::of(&html, (320, 200));
+        for (x, y) in [(0, 0), (160, 100), (319, 199)] {
+            assert_eq!(ground.at(x, y), tokens::palette(theme).ground);
+        }
+        let doc = crate::document_at(&html, (320, 200), 1.0);
+        assert_eq!(crate::theme_of(&doc.inner()), read);
+        assert_eq!(crate::motion_of(&doc.inner()), crate::Motion::Reduced);
+    }
+}
+
+/// **The dock, the drawn theme's half of the switch, the ring and the initial are each in
+/// their own colour**, in both themes, for a person with a name and for one with none.
+#[test]
+fn the_dock_and_the_persons_spot_are_drawn_in_each_theme() {
+    for theme in THEMES {
+        let p = tokens::palette(theme);
+        for person in [Person::new("Marisol"), Person::default()] {
+            let doc = laid_out(&person, theme);
+            let dock = Picture::of(&dock_html(theme, &person), dock_size(&person));
+            let (w, h) = dock.1;
+            for (x, y) in [(w / 2, 4), (w - 6, h / 2), (6, h / 2)] {
+                assert_eq!(dock.at(x, y), p.dock, "{x}, {y}");
+            }
+            assert_eq!(dock.at(w / 2, 0), p.edge);
+            for half in THEMES {
+                let (x0, _, _, y1) = half_rect(half);
+                let on = if half == theme { p.chosen } else { p.dock };
+                assert_eq!(dock.at(x0 + tokens::HALF_WIDTH / 2, y1 - 4), on);
+            }
+            let spot = rect(&doc.inner(), "spot");
+            let middle = (spot.0 + tokens::SPOT as f32 / 2.0) as u32;
+            // The ring is a curve, so its pixels are mixed with a little of what is beside it.
+            assert!(dock.near(middle, spot.1 as u32, p.quiet), "the ring");
+            assert_eq!(dock.at(middle, spot.1 as u32 + 6), p.dock, "inside it");
+            let inside = (spot.0 + 8.0, spot.1 + 8.0, spot.2 - 8.0, spot.3 - 8.0);
+            let (initial, figure) = (dock.count(p.ink, inside), dock.count(p.quiet, inside));
+            if person == Person::default() {
+                assert!(initial == 0 && figure > 200, "{initial} {figure}");
+            } else {
+                assert!(initial > 20 && figure == 0, "{initial} {figure}");
+                assert!(dock.count(p.ink, rect(&doc.inner(), "name")) > 40);
+            }
+        }
+    }
+}
+
+/// **A press reaches the half a person sees**: the desk works out from its tokens where each
+/// half is, and that is where the renderer puts it.
+#[test]
+fn each_half_of_the_switch_is_where_the_desk_reads_a_press() {
+    let doc = laid_out(&Person::new("Marisol"), Theme::Light);
+    for theme in THEMES {
+        let (x0, y0, x1, y1) = half_rect(theme);
+        let drawn = rect(&doc.inner(), theme.attr());
+        assert_eq!(drawn, (x0 as f32, y0 as f32, x1 as f32, y1 as f32));
+    }
+}
+
+/// **The dock ends where its name ends.** It asks for its width before anything is measured,
+/// so every name fits with the padding kept, and with little more than it.
+#[test]
+fn the_dock_is_as_wide_as_what_it_holds() {
+    let long = "Wilhelmina ".repeat(6);
+    let names = [
+        "Jo",
+        "Sam",
+        "Lili",
+        "Marisol",
+        "WILLIAM",
+        "Mary-Ann",
+        "Zoë Ångström",
+        "Amanda Woodhouse",
+        "明日香",
+        &long,
+    ];
+    for name in names {
+        let person = Person::new(name);
+        let doc = laid_out(&person, Theme::Light);
+        let (x0, _, x1, _) = rect(&doc.inner(), "name");
+        let inner = (dock_size(&person).0 - tokens::HAIR - tokens::DOCK_PAD) as f32;
+        let spare = inner - x1;
+        assert!(spare >= 0.0, "{name} runs {} past its place", -spare);
+        assert!(spare <= 4.0 + 0.2 * (x1 - x0), "{name} leaves {spare}");
+    }
+}
+
+/// The desk draws its dock's outline round the corner kuid cuts it to.
+#[test]
+fn the_docks_corner_is_the_one_kuid_cuts() {
+    assert_eq!(crate::panel_decor().radius, f64::from(tokens::DOCK_RADIUS));
+}

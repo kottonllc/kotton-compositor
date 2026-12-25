@@ -17,3 +17,18 @@ window:
 # What ships: the GPU renderer, optimised.
 build:
     cargo build --release --locked -p kuid --features kuid-desktop,kuid-gpu
+
+# The desk: built to a component, held to the kit's check, and its pages drawn in both themes.
+desk:
+    cargo fmt --manifest-path desk/Cargo.toml --check
+    cargo clippy --manifest-path desk/Cargo.toml --target wasm32-wasip2 --locked -- -D warnings
+    cargo clippy --manifest-path desk/Cargo.toml --all-targets --locked -- -D warnings
+    cargo test --manifest-path desk/Cargo.toml --locked
+    cargo test -p kuid --features kuid-desktop --locked desk::
+    cargo build --manifest-path desk/Cargo.toml --target wasm32-wasip2 --release --locked
+    scripts/component.sh desk/target/wasm32-wasip2/release/desk.wasm
+
+# Two pictures of the desk in kuid, light and dark, saved in a folder.
+desk-pictures folder="target/desk":
+    cargo build --locked -p kuid --features kuid-desktop
+    scripts/desk.sh target/debug/kuid {{folder}}

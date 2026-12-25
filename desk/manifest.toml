@@ -1,0 +1,9 @@
+[app]
+# The id a new account has as its desk.
+id      = "sh.kotton.shell"
+name    = "Kotton"
+version = "0.1.0"
+# Kept running between calls, so it hears input.
+kind    = "long-lived"
+
+# What an app may reach is listed under [capabilities]. The desk asks for nothing.
