@@ -1,5 +1,6 @@
 [app]
-# The id a new account has as its desk.
+# An app's manifest names an id. The daemon runs what is in `desk/` beside it as the desk,
+# whatever its id.
 id      = "sh.kotton.shell"
 name    = "Kotton"
 version = "0.1.0"

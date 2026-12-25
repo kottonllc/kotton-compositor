@@ -875,9 +875,9 @@ struct KuidApp {
     shell_cursor: std::sync::Arc<ShellCursor>,
     /// What the shell's own document asks of the input method, recorded the same way.
     shell_ime: std::sync::Arc<ShellIme>,
-    /// The handle this process gave its own ground, when a question came with no desk open
-    /// ([`Self::open_own_ground`]). The daemon knows no such surface, so nothing that happens on
-    /// it is sent.
+    /// The handle this process gave its own ground, while no desk is open: one that has closed
+    /// ([`background_closes`]), or none yet when a question came ([`Self::open_own_ground`]).
+    /// The daemon knows no such surface, so nothing that happens on it is sent.
     own_ground: Option<SurfaceHandle>,
     /// The host's attribution slot: *which app am I in*, drawn by this process inside the
     /// top panel's band (RFC-0087 acceptance note 4).
@@ -1403,10 +1403,12 @@ fn first_screen_window(
 ) -> blitz_shell::View<WindowRenderer> {
     use blitz_shell::{View, WindowConfig};
 
+    let size = window_size(width, height);
     let attrs = winit::window::WindowAttributes::default()
         .with_title(name)
         .with_decorations(wants_client_decorations())
-        .with_surface_size(winit::dpi::LogicalSize::new(width as f64, height as f64));
+        .with_surface_size(size)
+        .with_min_surface_size(window_size(0, 0));
     let window_cfg = WindowConfig::with_attributes(doc, WindowRenderer::new(), attrs);
     // Create the View directly — this bypasses BlitzApplication's
     // pending_windows queue so we get the WindowId immediately for
@@ -1422,8 +1424,8 @@ fn first_screen_window(
         if vw == 0 || vh == 0 {
             let scale = view.window.scale_factor() as f32;
             view.doc.inner_mut().viewport_mut().window_size = (
-                (width as f32 * scale).round() as u32,
-                (height as f32 * scale).round() as u32,
+                (size.width as f32 * scale).round() as u32,
+                (size.height as f32 * scale).round() as u32,
             );
         }
     }
@@ -1918,6 +1920,10 @@ fn background_opens<W: ScreenWindow>(
 /// in kuserd and took this: a timer puts a clock in the display server and a slow relaunch
 /// would then show the very jump this removes, and kuserd's order is kuserd's.
 ///
+/// **The ground is bound to the window under a handle of its own**, minted here and returned
+/// with the window, so that the window is still the desktop's and a prompt has somewhere to be
+/// drawn and typed into ([`KuidApp::own_ground`]).
+///
 /// `None` when `handle` was bound to no window — a layer, or a `Background` another one
 /// took the window over from — and then nothing on screen changes here.
 #[cfg(feature = "kuid-desktop")]
@@ -1926,12 +1932,14 @@ fn background_closes<W: ScreenWindow>(
     windows: &mut std::collections::HashMap<winit::window::WindowId, W>,
     app_windows: &mut std::collections::HashMap<SurfaceHandle, winit::window::WindowId>,
     ground: impl FnOnce() -> Box<dyn blitz_dom::Document>,
-) -> Option<winit::window::WindowId> {
+) -> Option<(SurfaceHandle, winit::window::WindowId)> {
     let window_id = app_windows.remove(&handle)?;
     if let Some(window) = windows.get_mut(&window_id) {
         window.show(ground());
     }
-    Some(window_id)
+    let own = SurfaceHandle::mint();
+    app_windows.insert(own, window_id);
+    Some((own, window_id))
 }
 
 /// What a surface is drawn *with*: nothing on the CPU seam, a device and a vello renderer
@@ -9782,6 +9790,9 @@ impl Frame for PassFrame {
 /// frame clock's reading, each layer's [`Tween`] is evaluated at it, and the window's quads
 /// — shadow, bar and document — are drawn inside one [`Frame::begin_tween`]. `ghosts` are the
 /// windows that have left the stack and are still being seen to go, drawn where they stood.
+///
+/// `prompt` is the card's pixels, the rect they cover, and whether there is a desk under them to
+/// dim. Over kuid's own ground there is none: the ground is one flat colour, with no grain.
 #[cfg(feature = "kuid-desktop")]
 #[allow(clippy::too_many_arguments)]
 fn compose_frame<F: Frame>(
@@ -9791,7 +9802,7 @@ fn compose_frame<F: Frame>(
     ghosts: &[Ghost],
     attribution: &SurfaceBuffer,
     attribution_slot: Option<kurbo::Rect>,
-    prompt: Option<(&SurfaceBuffer, kurbo::Rect)>,
+    prompt: Option<(&SurfaceBuffer, kurbo::Rect, bool)>,
     theme: Theme,
     contrast: Contrast,
     scale: f64,
@@ -9802,7 +9813,9 @@ fn compose_frame<F: Frame>(
     // gradient is exactly the picture that bands without one and the shell's renderer draws
     // no filters (`TASK-the-grain-on-the-desk-is-the-compositors`). The amount follows the
     // theme, which is the desktop's and not a guest's.
-    f.desk(base, desk_grain(theme) as f32);
+    let over_a_desk = prompt.is_none_or(|(_, _, desk)| desk);
+    let grain = if over_a_desk { desk_grain(theme) } else { 0.0 };
+    f.desk(base, grain as f32);
     // **Frame first, then the guest inside it**, in vector order — so the last layer opened
     // or clicked is the one on top. Before 2026-09-17 there was no frame at all and nothing
     // ever reordered this, which is why the first guest opened sat permanently in front of
@@ -9985,8 +9998,8 @@ fn compose_frame<F: Frame>(
     //
     // Last of the stack, and after every panel — so [`anything_under`] never has to count
     // it: no panel's backdrop is ever drawn over it.
-    if let Some((buf, rect)) = prompt {
-        let dim = prompt_backdrop(theme, rect, scale);
+    if let Some((buf, rect, _)) = prompt {
+        let dim = prompt_backdrop(theme, rect, scale).filter(|_| over_a_desk);
         if let Some(b) = dim {
             f.begin_backdrop(b);
         }
@@ -14961,6 +14974,20 @@ fn prompt_backdrop_with(
 #[cfg(feature = "kuid-desktop")]
 const OWN_WINDOW: (u32, u32) = (1280, 800);
 
+/// The smallest the window can be made, in logical pixels: it holds the tallest card whole,
+/// which is the recovery words' (`door.rs`).
+#[cfg(feature = "kuid-desktop")]
+const MIN_WINDOW: (u32, u32) = (520, 660);
+
+/// A size for the window, no smaller than [`MIN_WINDOW`].
+#[cfg(feature = "kuid-desktop")]
+fn window_size(width: u32, height: u32) -> winit::dpi::LogicalSize<f64> {
+    winit::dpi::LogicalSize::new(
+        width.max(MIN_WINDOW.0).into(),
+        height.max(MIN_WINDOW.1).into(),
+    )
+}
+
 /// **What the menubar's host slot says while a prompt is up**: who is asking. The platform —
 /// the question is its own, not the app whose verb raised it — in the consent artboard's words
 /// (`ui/ink/Consent.dc.html`). Drawn in the slot no guest can write ([`attribution_for`]).
@@ -15103,23 +15130,29 @@ fn ime_requests(asked: Option<PromptIme>, wanted: PromptIme) -> Vec<winit::windo
 }
 
 /// **What was typed at a prompt that has ended is consumed**, and reaches neither the desk nor
-/// a guest nor the prompt that replaced it.
+/// a guest nor the prompt that replaced it. Nor is a key held as a prompt comes typed into it.
 ///
-/// A key that was down when the prompt ended is consumed until it is up, and no other key is. An input method's events are consumed until it next says that it is
-/// enabled or disabled, which it does before it composes anything new.
+/// A key that was down when a prompt came or ended, or when the window took the keyboard, is
+/// consumed until it is up, and no other key is. When a prompt ends, an input method's events are
+/// consumed until it next says that it is enabled or disabled, which it does before it composes
+/// anything new.
 #[cfg(feature = "kuid-desktop")]
 #[derive(Default)]
 struct Typing {
     down: std::collections::HashSet<winit::keyboard::PhysicalKey>,
-    /// Which of them were down when a prompt ended.
+    /// Which of them were down when a prompt came or ended, or the window took the keyboard.
     swallowed: std::collections::HashSet<winit::keyboard::PhysicalKey>,
     swallow_ime: bool,
 }
 
 #[cfg(feature = "kuid-desktop")]
 impl Typing {
-    fn prompt_ended(&mut self) {
+    fn swallow_held(&mut self) {
         self.swallowed.clone_from(&self.down);
+    }
+
+    fn prompt_ended(&mut self) {
+        self.swallow_held();
         self.swallow_ime = true;
     }
 
@@ -15132,7 +15165,19 @@ impl Typing {
     fn consumes(&mut self, event: &winit::event::WindowEvent) -> bool {
         use winit::event::{ElementState, Ime, WindowEvent};
         match event {
-            WindowEvent::KeyboardInput { event: ke, .. } => {
+            WindowEvent::KeyboardInput {
+                event: ke,
+                is_synthetic,
+                ..
+            } => {
+                // Down already as the window took the keyboard, which is how a window that opens
+                // for a prompt takes it: winit says so with a press of its own, and it was typed
+                // somewhere else.
+                if *is_synthetic && ke.state == ElementState::Pressed {
+                    self.down.insert(ke.physical_key);
+                    self.swallowed.insert(ke.physical_key);
+                    return true;
+                }
                 if ke.state == ElementState::Released {
                     self.down.remove(&ke.physical_key);
                     return self.swallowed.remove(&ke.physical_key);
@@ -15913,34 +15958,24 @@ fn split_top_level(value: &str, sep: char) -> Vec<String> {
     out
 }
 
-/// **The desk's ground, as the compositor draws it with no shell on the screen.**
+/// **kuid's own ground: what the window shows while no desk is open.**
 ///
-/// The desktop window's own document is the `Background` the designated shell commits
-/// (`KuidEvent::Open`), and the shell's desk draws the ground the owner ruled — the four
-/// `--desk-*` stops as `--desk-image`, one composition declared once in
-/// `ui/tokens.css`. Between one shell's `Close` and the next one's `Open` there is no
-/// shell document, and this is what the window shows in its place
-/// (`TASK-the-desktop-window-outlives-the-shell-that-first-drew-it`): the same token, so
-/// the picture under the closing welcome and under the arriving desk is one picture, as the
-/// login boards draw it (`ui/ink/Login-*.dc.html`: *"the ground never moves"*). Not a
-/// copy of the shell's rule — and not black, which is what the window renderer stands behind a document
-/// that paints nothing.
+/// The desktop window's own document is the `Background` the daemon opened, and before the first
+/// one and after each one closes there is none
+/// (`TASK-the-desktop-window-outlives-the-shell-that-first-drew-it`). This is what the window
+/// shows then, with a prompt over it or with nothing: one flat colour, `--own-ground` — and not
+/// black, which is what the window renderer stands behind a document that paints nothing.
 ///
 /// `theme` and `contrast` are the desk's last readings ([`KuidApp::theme`],
 /// [`KuidApp::contrast`]), carried on the root the way [`chrome_html`] carries them, so the
-/// ground between two shells is the ground the person was looking at. What this document
-/// does not carry is the grain: that is a term on the `Background`'s quad in the composited
-/// frame ([`compose_frame`]), and a window with no desktop bound to it is painted through
-/// the single-document path — the same path, and the same picture, a fresh desktop draws
-/// before its first panel opens.
+/// ground between two desks is in the theme the person was looking at.
 #[cfg(feature = "kuid-desktop")]
 fn ground_html(theme: Theme, contrast: Contrast) -> String {
     let tokens = TOKENS_CSS;
     format!(
         "<html data-theme=\"{theme}\" data-contrast=\"{contrast}\"><head><style>{tokens}\n\
          html, body {{ margin: 0; padding: 0; height: 100%; }}\n\
-         .ground {{ position: absolute; inset: 0;\n\
-           background-color: var(--desk-ground); background-image: var(--desk-image); }}\n\
+         .ground {{ position: absolute; inset: 0; background-color: var(--own-ground); }}\n\
          </style></head><body><div class=\"ground\"></div></body></html>",
         theme = theme.attr(),
         contrast = contrast.attr(),
@@ -16715,7 +16750,7 @@ impl KuidApp {
         };
         let (scale, now) = (self.desktop_scale(), self.clock());
         let (desk_w, desk_h) = self.desktop_size();
-        let rect = prompt_rect_of(&self.composited, desk_w, desk_h);
+        let rect = prompt_rect_of(self.shown_layers(), desk_w, desk_h);
         let Some(p) = self.prompt.as_mut() else {
             return;
         };
@@ -16730,19 +16765,24 @@ impl KuidApp {
         self.prompt_ime = Some(wanted);
     }
 
-    /// Open the window for a question that came with no desk open, as the front door's do: it
-    /// shows the ground, and the desk opens in it. Light the first time, as the desk is at every
-    /// start, and after that as the last desk was.
+    /// Open the window for a question that came before any desk, as the front door's do: it
+    /// shows the ground, and the desk opens in it. Light, as the desk is at every start.
     fn open_own_ground(&mut self, event_loop: &dyn winit::event_loop::ActiveEventLoop) {
-        let theme = match the_screen(&self.inner.windows) {
-            Some(_) => self.theme,
-            None => Theme::Light,
-        };
         let handle = SurfaceHandle::mint();
         self.own_ground = Some(handle);
-        let ground = ground_document(theme, self.contrast);
+        let ground = ground_document(Theme::Light, self.contrast);
         self.show_background(handle, ground, "Kotton", OWN_WINDOW, event_loop);
         self.refresh_appearance();
+    }
+
+    /// The layers that are on the screen. While this process shows its own ground there are
+    /// none: a window that outlives its desk is neither drawn nor given input until the next
+    /// desk opens.
+    fn shown_layers(&self) -> &[CompositedLayer] {
+        match self.own_ground {
+            Some(_) => &[],
+            None => &self.composited,
+        }
     }
 
     /// The prompt that was up has ended, however it ended: what is still arriving of what was
@@ -16836,7 +16876,7 @@ impl KuidApp {
             } => {
                 let scale = self.desktop_scale() as f64;
                 let (desk_w, desk_h) = self.desktop_size();
-                let rect = prompt_rect_of(&self.composited, desk_w, desk_h);
+                let rect = prompt_rect_of(self.shown_layers(), desk_w, desk_h);
                 let (x, y) = (position.x / scale - rect.x0, position.y / scale - rect.y0);
                 match self
                     .prompt
@@ -17657,7 +17697,7 @@ impl KuidApp {
             return;
         };
         // No layers, no frame: a cue left from before the last one closed is not an answer.
-        let frame = if self.composited.is_empty() {
+        let frame = if self.shown_layers().is_empty() {
             None
         } else {
             self.frame_cue
@@ -18109,7 +18149,9 @@ impl KuidApp {
         // desktop view for the duration so the render closure can also borrow
         // self.composited (otherwise both borrow self).
         if Some(window_id) == self.desktop_window()
-            && !(self.composited.is_empty() && self.ghosts.is_empty() && self.prompt.is_none())
+            && (self.prompt.is_some()
+                || self.own_ground.is_none()
+                    && !(self.composited.is_empty() && self.ghosts.is_empty()))
         {
             let began = std::time::Instant::now();
             // **An edge resize is applied here, once a frame**, from the last place the
@@ -18132,7 +18174,11 @@ impl KuidApp {
             // **The frame clock reaches the transitions**: a tween this frame is the first to
             // draw starts now, on the same reading every document below resolves against.
             start_tweens(&mut self.composited, &mut self.ghosts, now);
-            let attribution_slot = self.composited.iter().find_map(|l| l.attribution_rect());
+            let own_ground = self.own_ground.is_some();
+            let attribution_slot = self
+                .shown_layers()
+                .iter()
+                .find_map(|l| l.attribution_rect());
             let Some(mut view) = self.inner.windows.remove(&window_id) else {
                 return false;
             };
@@ -18180,7 +18226,7 @@ impl KuidApp {
             for layer in self.composited.iter_mut() {
                 // A minimising window is still drawn until it reaches the dock, so it is
                 // still rasterised — a commit that lands mid-minimise lands in the quad.
-                if !is_drawn(layer) {
+                if own_ground || !is_drawn(layer) {
                     continue;
                 }
                 if layer.guest_raster.is_stale() {
@@ -18262,7 +18308,12 @@ impl KuidApp {
             // **The platform's prompt, when one is up** (`DEC-0081`): its document is the
             // compositor's own, laid out over the desk below the menubar and rebuilt only when
             // that rect, the appearance or what has been typed changed.
-            let prompt_rect = prompt_rect_of(&self.composited, w as f64 / scale, h as f64 / scale);
+            let (layers, ghosts): (&[CompositedLayer], &[Ghost]) = if own_ground {
+                (&[], &[])
+            } else {
+                (&self.composited, &self.ghosts)
+            };
+            let prompt_rect = prompt_rect_of(layers, w as f64 / scale, h as f64 / scale);
             if let Some(p) = self.prompt.as_mut() {
                 let size = viewport_of(prompt_rect, scale as f32);
                 p.lay_out(size, scale as f32, theme, contrast, now);
@@ -18289,7 +18340,7 @@ impl KuidApp {
             // animation does not hold the frame loop open.
             let shell_animating = view.doc.inner().is_animating();
             let mut animating = shell_animating;
-            for layer in self.composited.iter() {
+            for layer in layers {
                 animating |= is_drawn(layer) && layer.doc.inner().is_animating();
             }
             // **The screen's base is a surface too**, and the biggest one. The desktop
@@ -18320,11 +18371,12 @@ impl KuidApp {
             let rasterised = std::time::Instant::now();
             let renderer = &mut view.renderer;
             // Disjoint fields of `self`, so the frame can hold all three at once.
-            let layers = &self.composited;
-            let ghosts = &self.ghosts;
             let attribution_buf = &self.attribution_raster;
             let base_buf = &self.base_raster;
-            let prompt_paint = self.prompt.as_ref().map(|p| (&p.raster, prompt_rect));
+            let prompt_paint = self
+                .prompt
+                .as_ref()
+                .map(|p| (&p.raster, prompt_rect, !own_ground));
 
             // **The frame, on the build that ships: a wgpu render pass kuid owns**
             // (`TASK-the-frame-is-a-compositor-pass-of-kottons-own`). The stacking loop is
@@ -18563,6 +18615,7 @@ impl KuidApp {
                 ));
                 let window_id =
                     self.show_background(handle, doc, &name, (width, height), event_loop);
+                self.own_ground = None;
                 tracing::info!(surface = %handle, "kuid: opened the desktop surface");
 
                 // Replay any patches that arrived before the window existed.
@@ -18721,12 +18774,12 @@ impl KuidApp {
                 // **The window stands; the surface goes.** A `Background` closing — the
                 // occupant's shell torn down by kuserd's `replace_the_screen`, a second
                 // before the person's own is launched — leaves the OS window up and shows
-                // the desk's ground in it, so the relaunch is one window redrawn rather than
+                // kuid's own ground in it, so the relaunch is one window redrawn rather than
                 // one closed and another opened. The work is `background_closes`; the
                 // ground is the desk's last theme and contrast, read here because they are
                 // this process's readings.
                 let (theme, contrast) = (self.theme, self.contrast);
-                if let Some(window_id) = background_closes(
+                if let Some((own, window_id)) = background_closes(
                     handle,
                     &mut self.inner.windows,
                     &mut self.app_windows,
@@ -18737,20 +18790,13 @@ impl KuidApp {
                         window = ?window_id,
                         "kuid: the desktop surface closed — its window stands and shows the ground"
                     );
-                }
-                // The desktop closing leaves no desktop, rather than leaving a
-                // handle that resolves to nothing. `desktop_window` would answer
-                // `None` either way; saying it here means the next system-tier
-                // open is what decides, not whatever is left behind.
-                //
-                // And the closed surface's buffers are released — the `Background`'s own
-                // above all, which must never be drawn again: the window's document is the
-                // ground now, and a base buffer that still read as drawn would put the closed
-                // surface's last frame over it. The device those buffers were allocated on is
-                // still here, since the window is; the release costs a new vello renderer
-                // and one re-attach on the next composited frame, and keeps [`Self::set_desktop`] one rule.
-                if self.desktop == Some(handle) {
-                    self.set_desktop(None);
+                    // The ground is the desktop until the next `Background` opens. The closed
+                    // surface's buffers are released — its own above all, which must never be
+                    // drawn again: a base buffer that still read as drawn would put its last
+                    // frame over the ground. A prompt that is up is drawn again on the ground.
+                    self.own_ground = Some(own);
+                    self.set_desktop(Some(own));
+                    self.request_desktop_redraw();
                 }
                 // A composited guest (compositor/05) has no window of its own — drop its
                 // layer and repaint the desktop so it actually disappears.
@@ -18784,9 +18830,9 @@ impl KuidApp {
             } => {
                 if let Some(&window_id) = self.app_windows.get(&handle) {
                     if let Some(view) = self.inner.windows.get_mut(&window_id) {
-                        let _ = view.window.request_surface_size(
-                            winit::dpi::LogicalSize::new(width as f64, height as f64).into(),
-                        );
+                        let _ = view
+                            .window
+                            .request_surface_size(window_size(width, height).into());
                     }
                 }
                 let (desk_w, desk_h) = self.desktop_size();
@@ -18860,6 +18906,7 @@ impl KuidApp {
                     self.open_own_ground(event_loop);
                 }
                 self.shell_ime.hold();
+                self.typing.swallow_held();
                 if let Some(old) = self.prompt.replace(PromptLayer::new(id, prompt)) {
                     self.release_prompt_ime();
                     self.answer_prompt(old.id, None);
@@ -19244,7 +19291,8 @@ impl winit::application::ApplicationHandler for KuidApp {
             return;
         }
 
-        // What was typed at a prompt that has ended goes nowhere else.
+        // What was typed at a prompt that has ended goes nowhere else, and a key held as one
+        // came is not typed into it.
         if Some(window_id) == self.desktop_window() && self.typing.consumes(&event) {
             return;
         }
@@ -19269,7 +19317,7 @@ impl winit::application::ApplicationHandler for KuidApp {
         // doc (Blitz hit-test/caret/focus on the layer), not the shell. Only the
         // desktop window hosts layers. A click that misses every layer falls through
         // to the shell and clears guest focus.
-        if Some(window_id) == self.desktop_window() && !self.composited.is_empty() {
+        if Some(window_id) == self.desktop_window() && !self.shown_layers().is_empty() {
             use winit::event::{ButtonSource, ElementState, MouseButton, WindowEvent};
             // **A move lights what it is over, in exactly one place.** The frame's controls
             // are the host's and are lit by `hover_over_frame`; the item under the pointer in
@@ -19463,6 +19511,10 @@ impl winit::application::ApplicationHandler for KuidApp {
             // so if it was the desktop, every retained buffer's device is gone with it.
             if self.desktop == Some(handle) {
                 self.set_desktop(None);
+            }
+            if self.own_ground == Some(handle) {
+                self.own_ground = None;
+                continue;
             }
             let _ = self.background_tx.send(BackgroundMsg::Closed { handle });
         }
@@ -22733,26 +22785,16 @@ pub(crate) mod through_blitz {
     }
 }
 
-/// **The desk is a drawn ground, and these are its pixels.**
-///
-/// `TASK-the-desk-is-a-drawn-ground-and-not-a-flat-colour` moved the desktop's
-/// ground from one flat `--color-bg` to the composition in
-/// `ui/ink/Desktop.dc.html` — a base, a horizon band, a warm glow rising
-/// from the lower left, a cool one at the upper right. Three things about that
-/// are only true if a renderer says so, and the renderer is this one.
-///
-/// **The page is [`ground_html`]**, the ground the compositor draws with no shell on the
-/// screen: the same `--desk-image` token a shell's desk draws, so the composition has one
-/// home, `ui/tokens.css`.
+/// **kuid's own ground is one flat colour, and these are its pixels** ([`ground_html`]).
 #[cfg(all(test, feature = "kuid-desktop"))]
-mod desk_ground {
-    use super::{ground_html, Contrast, Theme};
+mod own_ground {
+    use super::{ground_html, Contrast, Theme, TOKENS_CSS};
 
     const W: u32 = 400;
     const H: u32 = 250;
 
-    /// The desk at `W`x`H`, in one theme, with nothing on it.
-    pub(super) fn desk(theme: Theme) -> Vec<u8> {
+    /// The ground at `W`x`H`, in one theme, with nothing on it.
+    pub(super) fn drawn(theme: Theme) -> Vec<u8> {
         super::through_blitz::render_at(&ground_html(theme, Contrast::Standard), W, H)
     }
 
@@ -22761,82 +22803,24 @@ mod desk_ground {
         (buf[i], buf[i + 1], buf[i + 2], buf[i + 3])
     }
 
-    /// **It is not one colour, and the difference is where the artboard puts it.**
-    ///
-    /// The composition's warm glow is centred at 18%/95% and the cool one at
-    /// 85%/5%, so the lower-left and the upper-right of the desk are lit and the
-    /// upper-left is the base with the horizon over it. Three samples, in both
-    /// themes: a flat fill would make all three equal, which is the state this
-    /// record ended and the one a lost layer would quietly restore.
-    ///
-    /// Every pixel is also opaque. That is the assertion the *record's own*
-    /// mechanism would have failed: an inline `<svg>` is painted with
-    /// `ObjectFit::Contain` hardcoded (`blitz-paint`'s `draw_svg`), so a
-    /// full-bleed one in a desk that is not square is letterboxed and the bands
-    /// at its sides are whatever is behind it. See
-    /// `an_inline_svg_is_letterboxed_into_a_desk_that_is_not_square` below,
-    /// which is why the ground is drawn in CSS.
+    /// Every pixel is `--own-ground` and opaque: the theme's background in light, and the
+    /// desk's own ground in dark, which `desk.rs` holds.
     #[test]
-    fn the_desks_drawn_ground_is_not_one_colour() {
-        for theme in [Theme::Dark, Theme::Light] {
-            let buf = desk(theme);
-            let theme = theme.attr();
-            let base = px(&buf, W / 10, H / 10);
-            let warm = px(&buf, W / 10, H - H / 10);
-            let cool = px(&buf, W - W / 10, H / 10);
-            eprintln!("desk[{theme}] base {base:?} warm {warm:?} cool {cool:?}");
-            assert_ne!(
-                base, warm,
-                "[{theme}] the lower left is the same as the upper left"
-            );
-            assert_ne!(
-                base, cool,
-                "[{theme}] the upper right is the same as the upper left"
-            );
-            assert_ne!(
-                warm, cool,
-                "[{theme}] the two glows came out the same colour"
-            );
-            for (x, y) in [
-                (0, 0),
-                (W - 1, 0),
-                (0, H - 1),
-                (W - 1, H - 1),
-                (W / 2, H / 2),
-            ] {
-                assert_eq!(
-                    px(&buf, x, y).3,
-                    255,
-                    "[{theme}] the desk has a hole at {x},{y}"
-                );
-            }
+    fn the_ground_is_one_token_from_corner_to_corner() {
+        let light = super::light_tokens(TOKENS_CSS);
+        assert_eq!(
+            super::resolve_token(&light, "--own-ground"),
+            super::resolve_token(&light, "--color-bg")
+        );
+        for (theme, tokens) in [
+            (Theme::Light, light),
+            (Theme::Dark, super::root_tokens(TOKENS_CSS)),
+        ] {
+            let token = super::resolve_token(&tokens, "--own-ground").unwrap();
+            let token = super::parse_color(&token).unwrap().to_rgba8();
+            let token = [token.r, token.g, token.b, 255];
+            assert!(drawn(theme).chunks_exact(4).all(|p| p == token));
         }
-    }
-
-    /// **The two themes draw different grounds.**
-    ///
-    /// The four stops are declared in both Tier 2 blocks and flip direction with
-    /// the theme — the horizon is one step *lighter* than the base on dark and
-    /// one step *darker* on light. A Tier 3 alias could not have said that, which
-    /// is the argument `ui/tokens.css` makes above the DESK group; this is
-    /// the pixels agreeing with it.
-    #[test]
-    fn the_light_desk_is_not_the_dark_one() {
-        let dark = desk(Theme::Dark);
-        let light = desk(Theme::Light);
-        let at = |b: &[u8], x, y| px(b, x, y);
-        assert_ne!(
-            at(&dark, W / 2, H / 2),
-            at(&light, W / 2, H / 2),
-            "the two themes drew the same ground"
-        );
-        let (r, g, b, _) = at(&light, W / 2, H / 2);
-        let (dr, dg, db, _) = at(&dark, W / 2, H / 2);
-        assert!(
-            u32::from(r) + u32::from(g) + u32::from(b)
-                > u32::from(dr) + u32::from(dg) + u32::from(db),
-            "the light desk is not lighter than the dark one"
-        );
     }
 
     /// **Why the ground is not an inline `<svg>`, in pixels.**
@@ -28417,10 +28401,11 @@ mod one_window {
             let (theme, contrast) = (self.theme, self.contrast);
             let stood = background_closes(handle, &mut self.windows, &mut self.app_windows, || {
                 ground_document(theme, contrast)
+            })
+            .map(|(own, window)| {
+                self.set_desktop(Some(own));
+                window
             });
-            if self.desktop == Some(handle) {
-                self.set_desktop(None);
-            }
             let ghost = closing_ghost(&mut self.composited, handle, Motion::Full);
             self.ghosts.extend(ghost);
             self.composited.retain(|l| l.handle != handle);
@@ -28555,14 +28540,16 @@ mod one_window {
             window,
             "the window is still the one window"
         );
-        assert_eq!(
-            desk.desktop, None,
-            "a closed desktop is still named as the desktop"
-        );
         assert!(
-            desk.app_windows.is_empty(),
+            !desk.app_windows.contains_key(&occupant),
             "the closed handle still resolves to a window"
         );
+        let ground = desk.desktop.expect("the ground is the desktop");
+        assert_ne!(
+            ground, occupant,
+            "a closed desktop is still named as the desktop"
+        );
+        assert_eq!(desk.app_windows.get(&ground), Some(&window));
         assert!(
             desk.base_raster.is_stale(),
             "the closed Background's last frame is still held"
@@ -28583,8 +28570,8 @@ mod one_window {
             desk.gpu.needs_attach(),
             "the surface device was not given up"
         );
-        // The ground between, and it is the desk's own ground rather than black or the
-        // closed surface's picture.
+        // The ground between, and it is kuid's own rather than black or the closed surface's
+        // picture.
         assert!(
             is_ground(desk.showing()),
             "the window is not showing the ground"
@@ -28593,11 +28580,8 @@ mod one_window {
             let screen = desk.windows.get_mut(&window).unwrap();
             let shown = screen.shown.last_mut().unwrap();
             let between = pixels_of(shown.as_mut());
-            let desks = super::desk_ground::desk(Theme::Dark);
-            assert_eq!(
-                between, desks,
-                "the ground between shells is not the desk's own"
-            );
+            let own = super::own_ground::drawn(Theme::Dark);
+            assert_eq!(between, own, "the ground between shells is not kuid's own");
             let centre = ((H / 2 * W + W / 2) * 4) as usize;
             assert_ne!(
                 &between[centre..centre + 3],
@@ -28658,7 +28642,7 @@ mod one_window {
         let more = super::through_blitz::render_at(&ground_html(Theme::Dark, Contrast::More), W, H);
         assert_eq!(
             more,
-            super::desk_ground::desk(Theme::Dark),
+            super::own_ground::drawn(Theme::Dark),
             "more contrast moved the ground"
         );
     }
@@ -30093,21 +30077,41 @@ mod prompt_in_the_app {
             let (proxy, shell_events) =
                 blitz_shell::BlitzShellProxy::new(EventLoopProxy::new(std::sync::Arc::new(NoWake)));
             let (background_tx, said) = tokio::sync::mpsc::unbounded_channel();
-            let mut app = KuidApp::new(
+            let app = KuidApp::new(
                 proxy,
                 Default::default(),
                 background_tx,
                 shell_events,
                 Why::default(),
             );
-            let handle = SurfaceHandle::mint();
-            app.app_windows.insert(handle, WindowId::from_raw(1));
-            app.set_desktop(Some(handle));
-            Self {
+            let mut desk = Self {
                 app,
                 events: Loop::default(),
                 said,
-            }
+            };
+            desk.open();
+            desk
+        }
+
+        /// Bind a desktop to the window that is not there.
+        fn open(&mut self) -> SurfaceHandle {
+            let handle = SurfaceHandle::mint();
+            self.app.app_windows.clear();
+            self.app.app_windows.insert(handle, WindowId::from_raw(1));
+            self.app.set_desktop(Some(handle));
+            handle
+        }
+
+        fn close(&mut self) {
+            let handle = self.app.desktop.expect("a desktop is open");
+            self.app
+                .handle_kuid_event(KuidEvent::Close { handle }, &self.events);
+        }
+
+        /// Whether the card is laid out, in the window the app draws.
+        fn card_is_up(&self) -> bool {
+            self.app.desktop_window() == Some(WindowId::from_raw(1))
+                && self.app.prompt.as_ref().is_some_and(|p| p.doc.is_some())
         }
 
         fn raise(&mut self, id: u64, prompt: PlatformPrompt) {
@@ -30269,15 +30273,88 @@ mod prompt_in_the_app {
         assert_eq!(desk.app.why.get(), Some(&Leaving::Closed));
     }
 
-    /// Nothing typed on the ground this process opened for itself is sent: no app has it.
+    /// **A desk that closes under a prompt leaves the prompt up**: the window stands on kuid's
+    /// own ground, and the card there still takes what is typed.
     #[test]
-    fn what_is_typed_on_kuids_own_ground_is_sent_nowhere() {
+    fn a_prompt_outlives_the_desk_it_came_over() {
         let mut desk = Desk::new();
-        desk.app.own_ground = desk.app.desktop;
+        desk.raise(3, unlock());
+        desk.typed(&[KeyCode::KeyX]);
+        desk.close();
+        assert!(desk.card_is_up());
+        desk.typed(&[KeyCode::KeyX]);
+        desk.key(KeyCode::Enter, ElementState::Pressed, false);
+        let typed = PromptAnswer::Typed(SecretText::new("xx"));
+        assert_eq!(desk.answered(), Some((3, Some(typed))));
+        assert!(desk.says_nothing());
+    }
+
+    /// **A prompt that comes once the desk has closed is shown**, on the window that stands.
+    #[test]
+    fn a_prompt_that_comes_after_the_desk_closed_is_shown() {
+        let mut desk = Desk::new();
+        desk.close();
+        desk.raise(4, unlock());
+        assert!(desk.card_is_up());
+        desk.typed(&[KeyCode::KeyX, KeyCode::Enter]);
+        let typed = PromptAnswer::Typed(SecretText::new("x"));
+        assert_eq!(desk.answered(), Some((4, Some(typed))));
+    }
+
+    /// **Nothing that happens on kuid's own ground is sent**: not a key, and not the window
+    /// going. The app drops a window that is not there after any event it passes on.
+    #[test]
+    fn nothing_is_sent_for_kuids_own_ground() {
+        let mut desk = Desk::new();
+        desk.close();
         desk.key(KeyCode::KeyX, ElementState::Pressed, false);
-        let told = std::iter::from_fn(|| desk.said.try_recv().ok())
-            .any(|msg| matches!(msg, BackgroundMsg::Input { .. }));
-        assert!(!told);
+        assert_eq!(desk.app.desktop_window(), None, "the window went");
+        assert_eq!(desk.app.own_ground, None);
+        assert!(desk.says_nothing());
+
+        let mut desk = Desk::new();
+        let handle = desk.app.desktop;
+        desk.event(WindowEvent::Focused(true));
+        assert!(matches!(
+            desk.said.try_recv(),
+            Ok(BackgroundMsg::Closed { handle: gone }) if Some(gone) == handle
+        ));
+    }
+
+    /// **A window that outlives its desk is not shown on kuid's own ground.**
+    #[test]
+    fn a_window_left_by_a_closed_desk_is_not_shown() {
+        let mut desk = Desk::new();
+        let rect = kurbo::Rect::new(0.0, 0.0, 400.0, 300.0);
+        let layer = super::chrome_tests::layer_at("w", SurfaceRole::Window, None, rect, true);
+        desk.app.composited.push(layer);
+        assert_eq!(desk.app.shown_layers().len(), 1);
+        desk.close();
+        assert!(desk.app.shown_layers().is_empty());
+        assert_eq!(desk.app.composited.len(), 1, "it was not closed");
+    }
+
+    /// **A key held as a prompt comes is not typed into it** until it is up and pressed again.
+    #[test]
+    fn a_key_held_as_a_prompt_came_is_not_typed_into_it() {
+        use ElementState::{Pressed, Released};
+        let mut desk = Desk::new();
+        desk.key(KeyCode::KeyX, Pressed, false);
+        // That key was the desk's, and the app then dropped the window that is not there.
+        while !desk.says_nothing() {}
+        desk.open();
+        desk.raise(5, unlock());
+        let held = |desk: &Desk| {
+            let prompt = desk.app.prompt.as_ref().unwrap();
+            prompt.form.field(0).unwrap().value().as_str().len()
+        };
+        desk.key(KeyCode::KeyX, Pressed, true);
+        desk.key(KeyCode::KeyX, Pressed, true);
+        assert_eq!(held(&desk), 0);
+        desk.key(KeyCode::KeyX, Released, false);
+        assert_eq!(held(&desk), 0);
+        desk.typed(&[KeyCode::KeyX]);
+        assert_eq!(held(&desk), 1);
     }
 }
 
@@ -30480,7 +30557,7 @@ mod prompt_layer {
         );
 
         // And the frame: every surface's place in the draw, with the prompt up.
-        struct Draws(Vec<(f64, f64)>, Vec<kurbo::Rect>);
+        struct Draws(Vec<(f64, f64)>, Vec<kurbo::Rect>, f32);
         impl Frame for Draws {
             fn shadow(
                 &mut self,
@@ -30511,7 +30588,9 @@ mod prompt_layer {
             fn surface(&mut self, _: &SurfaceBuffer, x: f64, y: f64) {
                 self.0.push((x, y))
             }
-            fn desk(&mut self, _: &SurfaceBuffer, _: f32) {}
+            fn desk(&mut self, _: &SurfaceBuffer, grain: f32) {
+                self.2 = grain;
+            }
             fn begin_tween(&mut self, _: QuadTween) {}
             fn end_tween(&mut self) {}
         }
@@ -30521,7 +30600,7 @@ mod prompt_layer {
             SurfaceBuffer::new(),
         );
         let veil = prompt_rect_of(&layers, w, h);
-        let mut f = Draws(Vec::new(), Vec::new());
+        let mut f = Draws(Vec::new(), Vec::new(), 0.0);
         compose_frame(
             &mut f,
             &base,
@@ -30529,7 +30608,7 @@ mod prompt_layer {
             &[],
             &attribution,
             None,
-            Some((&card, veil)),
+            Some((&card, veil, true)),
             Theme::Dark,
             Contrast::Standard,
             1.0,
@@ -30565,6 +30644,26 @@ mod prompt_layer {
             Some(veil),
             "the dim is the prompt's backdrop, over its whole rect"
         );
+        assert!(f.2 > 0.0, "the desk has its grain");
+
+        // Over kuid's own ground there is nothing to dim.
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut f = Draws(Vec::new(), Vec::new(), 1.0);
+            compose_frame(
+                &mut f,
+                &base,
+                &[],
+                &[],
+                &attribution,
+                None,
+                Some((&card, veil, false)),
+                theme,
+                Contrast::Standard,
+                1.0,
+                0.0,
+            );
+            assert_eq!((f.0, f.1, f.2), (vec![(veil.x0, veil.y0)], vec![], 0.0));
+        }
     }
 
     /// **The prompt takes its name typed back, and answers only once it is whole** — or when
@@ -30893,6 +30992,29 @@ mod prompt_layer {
         }
     }
 
+    /// **A key that was down as the window took the keyboard types nothing** until it is up, and
+    /// pressed afresh it types at once.
+    #[test]
+    fn a_key_held_as_the_window_took_the_keyboard_is_consumed() {
+        use ElementState::{Pressed, Released};
+        let mut held = key_event(KeyCode::KeyS, Pressed, false);
+        if let WindowEvent::KeyboardInput { is_synthetic, .. } = &mut held {
+            *is_synthetic = true;
+        }
+        for (state, repeat, consumed) in [(Pressed, true, true), (Pressed, false, false)] {
+            let mut typing = Typing::default();
+            assert!(typing.consumes(&held));
+            assert_eq!(
+                typing.consumes(&key_event(KeyCode::KeyS, state, repeat)),
+                consumed
+            );
+            assert_eq!(
+                typing.consumes(&key_event(KeyCode::KeyS, Released, false)),
+                consumed
+            );
+        }
+    }
+
     /// **A release that is never delivered does not leave the desk without that key**: the
     /// window losing the keyboard, a key pressed again, and text being composed each end it, for
     /// every key that was held.
@@ -31141,7 +31263,7 @@ mod prompt_raster {
     fn scene_frame(
         base: &SurfaceBuffer,
         layers: &[CompositedLayer],
-        prompt: Option<(&SurfaceBuffer, kurbo::Rect)>,
+        prompt: Option<(&SurfaceBuffer, kurbo::Rect, bool)>,
         theme: Theme,
     ) -> (Vec<u8>, Vec<CompositeQuad>, Vec<peniko::ImageData>) {
         use anyrender::ImageRenderer as _;
@@ -31254,7 +31376,7 @@ mod prompt_raster {
         for theme in [Theme::Dark, Theme::Light] {
             let (before, quads, images) = scene_frame(&base, &layers, None, theme);
             let (after, dim_quads, dim_images) =
-                scene_frame(&base, &layers, Some((&card, veil)), theme);
+                scene_frame(&base, &layers, Some((&card, veil, true)), theme);
             let executed_before = executor_frame(&quads, &images);
             let executed_after = executor_frame(&dim_quads, &dim_images);
             assert!(

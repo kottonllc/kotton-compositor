@@ -32,3 +32,8 @@ desk:
 desk-pictures folder="target/desk":
     cargo build --locked -p kuid --features kuid-desktop
     scripts/desk.sh target/debug/kuid {{folder}}
+
+# Seven pictures of the front door's questions in kuid, saved in a folder.
+door-pictures folder="target/door":
+    cargo build --locked -p kuid --features kuid-desktop
+    scripts/door.sh target/debug/kuid {{folder}}

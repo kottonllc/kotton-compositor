@@ -459,6 +459,11 @@
   --desk-glow-cool: var(--violet-900);    /* #321C49 — upper right */
   --desk-grain:     0.02;                 /* peak-to-peak, added by the compositor */
 
+  /* OWN GROUND — the one flat colour the compositor's window shows while no desk is open,
+     under a prompt or under nothing. Here it is the desk's dark ground (`desk/src/tokens.rs`,
+     which a test holds equal); on paper it is the canvas. */
+  --own-ground:     #0E211C;
+
   /* Text — four stops, measured against the worst ground in-theme,
      which is `--color-surface-raised`: 12.35 AAA / 10.36 AAA / 5.72 AA / 4.24.
      On `--color-bg` the same four are 16.59 / 13.93 / 7.69 / 5.70.
@@ -818,6 +823,8 @@
   --desk-glow-warm: var(--orange-100);    /* #F9EBE3 — lower left */
   --desk-glow-cool: var(--violet-100);    /* #F1ECF7 — upper right */
   --desk-grain:     0.015;                /* less than dark: a dark speck on linen reads louder */
+
+  --own-ground:     var(--color-bg);      /* #EDEAE7 */
 
   /* 17.64 AAA / 7.19 AAA / 5.21 AA. */
   --color-text:           var(--neutral-820);

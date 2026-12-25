@@ -137,7 +137,7 @@ struct Card {
     lede: &'static str,
     /// Drawn under the fields.
     note: &'static str,
-    /// Drawn between the text and the buttons.
+    /// Drawn between the text and the buttons. What is zeroed of it is said where it is built.
     words: String,
     act: &'static str,
 }
@@ -183,6 +183,11 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
              shown once, so have a pen and paper ready.",
             "Show them now",
         ),
+        // The words are zeroed when dropped in the prompt that holds them and in the page made of
+        // this card, which `PromptLayer::lay_out` keeps in a zeroing buffer. These are only
+        // freed: the markup of each word and of all of them built here, the outgrown buffers the
+        // page is formatted through, the document the page is parsed into, and the pixels and
+        // glyphs drawn from it.
         PlatformPrompt::RecoveryWords { words } => Card {
             words: words
                 .expose()
@@ -204,7 +209,7 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
         },
         _ => plain(
             "Kotton has no desk to show",
-            "The desk could not be found beside Kotton, so this window will close.",
+            "Kotton could not start the desk, so this window will close.",
             "Close",
         ),
     }
@@ -559,6 +564,23 @@ mod tests {
                 let (a, b, c, d) = rect(&layer, part);
                 assert!(a > x0 && b > y0 && c < x1 && d < y1, "{prompt:?}: {part}");
             }
+        }
+    }
+
+    /// **No window is too small for a card**: each is whole, with its shadow's room round it, at
+    /// the least size the window can be made.
+    #[test]
+    fn every_card_fits_the_smallest_window() {
+        let refused = PlatformPrompt::Welcome {
+            refused: Some(WelcomeRefusal::Failed),
+        };
+        let long = words(&["mushroom"; 24].join(" "));
+        for prompt in all().into_iter().chain([refused, long]) {
+            let layer = laid_out(prompt.clone(), crate::MIN_WINDOW);
+            let (x0, y0, x1, y1) = rect(&layer, ".card");
+            let (w, h) = (crate::MIN_WINDOW.0 as f32, crate::MIN_WINDOW.1 as f32);
+            assert!(x0 >= 20.0 && x1 <= w - 20.0, "{prompt:?}: {x0} {x1}");
+            assert!(y0 >= 20.0 && y1 <= h - 20.0, "{prompt:?}: {y0} {y1}");
         }
     }
 
