@@ -295,16 +295,18 @@ async fn async_setup(
     // writer — two tasks interleaving `write_frame` would corrupt a frame rather
     // than merely reorder messages. Everything outbound goes through this
     // channel and this task writes it.
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<FromCompositor>();
-    tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(msg) = out_rx.recv().await {
-            if let Err(e) = kotton_ipc::write_frame(&mut stdout, &msg).await {
-                tracing::warn!(error = %e, "kuid: surface channel closed; stopping writer");
-                break;
-            }
-        }
-    });
+    let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<FromCompositor>();
+    let wake = move || {
+        proxy.send_event(blitz_shell::BlitzShellEvent::Embedder(std::sync::Arc::new(
+            (),
+        )));
+    };
+    tokio::spawn(write_surface_channel(
+        out_rx,
+        tokio::io::stdout(),
+        queue.clone(),
+        wake.clone(),
+    ));
 
     // -- Background forwarding: winit → kuserd --------------------------------
     // The winit thread cannot await, so it pushes onto this channel and we
@@ -339,11 +341,6 @@ async fn async_setup(
     });
 
     // -- Serve kuserd's requests ----------------------------------------------
-    let wake = move || {
-        proxy.send_event(blitz_shell::BlitzShellEvent::Embedder(std::sync::Arc::new(
-            (),
-        )));
-    };
     tokio::spawn(serve_surface_channel(
         tokio::io::stdin(),
         queue.clone(),
@@ -527,6 +524,29 @@ async fn serve_surface_channel(
     }
     queue.lock().unwrap().push_back(KuidEvent::ChannelClosed);
     wake();
+}
+
+/// Write what the compositor says to kuserd, one frame at a time, until there is no more to
+/// say or the pair stops taking it. A write that fails queues [`KuidEvent::ChannelClosed`]
+/// itself and wakes the pump: the daemon may be waiting on the very reply that could not be
+/// written, and then no further request comes for the reader to notice by.
+///
+/// `replies` is stdout; it and `wake` are handed in so that a test can stand where they do.
+#[cfg(feature = "kuid-desktop")]
+async fn write_surface_channel(
+    mut out_rx: tokio::sync::mpsc::UnboundedReceiver<FromCompositor>,
+    mut replies: impl tokio::io::AsyncWrite + Unpin,
+    queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<KuidEvent>>>,
+    wake: impl Fn(),
+) {
+    while let Some(msg) = out_rx.recv().await {
+        if let Err(e) = kotton_ipc::write_frame(&mut replies, &msg).await {
+            tracing::warn!(error = %e, "kuid: surface channel closed; stopping writer");
+            queue.lock().unwrap().push_back(KuidEvent::ChannelClosed);
+            wake();
+            break;
+        }
+    }
 }
 
 /// The exit code for *kuserd said something this process will not accept*.
@@ -26678,7 +26698,50 @@ mod the_channel_closing {
         assert_eq!(wakes, 2);
     }
 
-    /// The other half of the pair: a daemon that no longer takes what this process says.
+    /// A reply that cannot be written asks the pump to leave by itself, with no further
+    /// request: the daemon may be waiting on that very reply, and send nothing more.
+    #[test]
+    fn one_reply_that_cannot_be_written_asks_the_pump_to_leave() {
+        struct Shut;
+        impl tokio::io::AsyncWrite for Shut {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &[u8],
+            ) -> std::task::Poll<io::Result<usize>> {
+                std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        let wakes = std::cell::Cell::new(0);
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        out_tx
+            .send(FromCompositor::Response(KuidResponse::SurfaceOk))
+            .expect("the writer is up");
+        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        // `out_tx` is still held: the writer ends on the failed write, not on a closed queue.
+        rt.block_on(write_surface_channel(out_rx, Shut, queue.clone(), || {
+            wakes.set(wakes.get() + 1)
+        }));
+        drop(out_tx);
+        let events: Vec<KuidEvent> = queue.lock().unwrap().drain(..).collect();
+        assert!(matches!(events[..], [KuidEvent::ChannelClosed]));
+        assert_eq!(wakes.get(), 1);
+    }
+
+    /// The same, noticed from the reader's side when a second request does come.
     #[test]
     fn a_channel_that_takes_no_replies_asks_the_pump_to_leave() {
         let withdraw = || KuidRequest::PromptWithdraw { id: 1 };

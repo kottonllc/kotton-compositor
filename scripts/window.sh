@@ -3,7 +3,8 @@
 # Opens an empty window on a virtual X display and holds that it is there: the CPU build of
 # kuid, asked for the desktop surface by the one frame the daemon would send. Then closes the
 # daemon's end and holds that kuid leaves with exit 0, with that window open and, run a second
-# time, with none ever opened. No daemon and no graphics card.
+# time, with none ever opened. A third run holds that it leaves when one answer cannot be
+# written, with its input still open. No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
 set -euo pipefail
@@ -37,18 +38,23 @@ start() {
 # Closes the daemon's end, and holds that kuid exits 0 within ten seconds.
 leaves() {
     exec 3>&-
+    gone "after its input closed $1"
+}
+
+# Holds that kuid exits 0 within ten seconds.
+gone() {
     for _ in $(seq 100); do
         if ! kill -0 "$pid" 2>/dev/null; then
             local status=0
             wait "$pid" || status=$?
             pid=""
-            [ "$status" -eq 0 ] || fail "kuid left with exit $status $1"
-            echo "window: kuid left with exit 0 $1"
+            [ "$status" -eq 0 ] || fail "kuid left with exit $status, $1"
+            echo "window: kuid left with exit 0, $1"
             return
         fi
         sleep 0.1
     done
-    fail "kuid was still running ten seconds after its input closed $1"
+    fail "kuid was still running ten seconds $1"
 }
 
 opens() {
@@ -65,10 +71,27 @@ opens() {
     fail "no window after ten seconds"
 }
 
+ask() {
+    printf "\\x$(printf %02x $((n & 255)))\\x$(printf %02x $((n >> 8)))\\x00\\x00%s" "$json" >&3
+}
+
 start
-printf "\\x$(printf %02x $((n & 255)))\\x$(printf %02x $((n >> 8)))\\x00\\x00%s" "$json" >&3
+ask
 opens
 leaves "with a window open"
 
 start
 leaves "with no window ever opened"
+
+# The daemon stops reading: kuid's output is a pipe whose far end is closed before it is asked
+# anything, and its input stays open.
+rm -f "$work/in" "$work/deaf"
+mkfifo "$work/in" "$work/deaf"
+WAYLAND_DISPLAY='' "$kuid" < "$work/in" > "$work/deaf" 2> "$work/err" &
+pid=$!
+exec 3> "$work/in"
+exec 4< "$work/deaf"
+exec 4<&-
+ask
+gone "after one answer could not be written"
+exec 3>&-
