@@ -1,0 +1,134 @@
+[package]
+name = "kuid"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+kuid-desktop = ["dep:blitz-shell", "dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:anyrender_vello_cpu", "dep:anyrender", "dep:blitz-paint", "dep:kurbo", "dep:peniko", "dep:winit", "dep:serde", "dep:serde_json", "dep:arboard", "vello-multithreading"]
+
+# The renderer, as a toggle — the seam IDEA-blitz-03-gpu-windows called "remaining".
+#
+# **`kuid-gpu` is the shipped renderer.** `DEC-0076` decided it on 2026-09-17: the window
+# renders on the GPU, and a machine that offers no hardware adapter runs headless rather
+# than opening a window that rasterises in software.
+#
+# **The CPU build is not a fallback.** `DEC-0076` keeps it as a build-time seam, unshipped,
+# reachable only by naming it: it is what `just lint`'s tests and `just window` build, on
+# machines that cannot open the shipped window at all. Nothing falls back to it at run time,
+# and that is the point — a quiet fall back to software is the behaviour the ruling ends.
+#
+#   cargo build -p kuid --features kuid-desktop             # the CPU seam
+#   cargo build -p kuid --features kuid-desktop,kuid-gpu    # what ships
+kuid-gpu = ["dep:anyrender_vello", "dep:vello", "dep:wgpu_context", "dep:pollster"]
+# Rayon-parallel rasterisation in `vello_cpu`. The cost was measured rather than
+# argued about, which is what this passthrough was built for: 214 -> 83 ms/frame
+# on the shell-shaped page at 1440x900, release, four cores, with byte-identical
+# output. `DEC-0048` rules it on, and spends element
+# `filter: blur()` for it: the backend converts a CSS filter and then discards it whenever
+# `multithreading` is set.
+#
+# It is in `kuid-desktop` rather than left opt-in because 2.6x on a frame that is
+# 99.9% rasterisation is not a preference. Drop it from that list to compare.
+vello-multithreading = ["anyrender_vello_cpu/multithreading"]
+
+[dependencies]
+# Kotton's own crates, at one pinned commit of kottonllc/kotton main. The revision is written
+# once, in the workspace's Cargo.toml; moving it is a pull request here.
+kotton-wire.workspace = true
+kotton-ipc.workspace = true
+
+tokio = { version = "1.41", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-log = "0.2"
+
+# -- kuid-desktop optional dependencies (RFC-0018) ----------------------------
+blitz-shell = { version = "=0.3.0-beta.2", optional = true }
+blitz-dom = { version = "=0.3.0-beta.2", optional = true }
+blitz-html = { version = "=0.3.0-beta.2", optional = true }
+# Input routing into composited layers (compositor/05): construct blitz UiEvents
+# (pointer hit-test → caret/focus) to drive a layer's doc directly, since
+# BlitzApplication only drives OS-window docs. blitz-shell's winit→blitz converters
+# are pub(crate), so kuid builds the pointer events itself from these types.
+blitz-traits = { version = "=0.3.0-beta.2", optional = true }
+# CPU renderer (Blitz 0.3): the build-time seam above — softbuffer backend is pure-CPU (no
+# wgpu/DX12), so it sidesteps the wgpu/gpu-allocator/windows skew. (The `pixels` backend
+# would pull wgpu back in.) The shipped renderer is `kuid-gpu` above.
+anyrender_vello_cpu = { version = "0.17.0", optional = true, features = ["softbuffer_window_renderer"] }
+# The GPU backend (wgpu 29 / vello 0.9). Pins anyrender 0.13, the same version
+# blitz-shell and blitz-paint are on, so the renderer swaps without moving Blitz.
+anyrender_vello = { version = "0.14.0", optional = true }
+# vello itself, for the one thing `anyrender_vello` does not lend out: a `Renderer` of our
+# own to draw surfaces into their textures with. `VelloWindowRenderer` keeps its renderer
+# private and `render_to_texture` is a method on it, so a surface that is a texture needs a
+# second renderer on the *same* device — see `SurfaceGpu` in `src/main.rs`. The exact
+# version `anyrender_vello 0.14` already pins, so this adds a name rather than a
+# dependency; a skew here would be two vello scenes that cannot be handed to each other.
+vello = { version = "0.10.0", optional = true, default-features = false, features = ["wgpu"] }
+# The device, the surface and the swapchain `KuidWindowRenderer` presents through, and the
+# device and render target the GPU tests' offscreen frame owns. The same crate
+# `anyrender_vello` itself builds on, at the version `anyrender_vello 0.14` already resolves.
+wgpu_context = { version = "0.9.0", optional = true }
+# Blocking on one future, once, before the tokio runtime exists: `refuse_without_a_gpu`
+# asks wgpu for an adapter as the first thing `main` does, and `Instance::enumerate` and
+# `request_adapter` are async on every backend. Already in the tree — `anyrender_vello`
+# and `wgpu_context` both block on wgpu with it — so this adds a name, not a dependency.
+pollster = { version = "0.4", optional = true }
+# Sub-surface composition (compositor/05): paint multiple guest docs into the one
+# desktop window. `anyrender` = the WindowRenderer/PaintScene traits; `blitz-paint` =
+# paint_scene (a BaseDocument → scene); `kurbo` = Affine/Rect for per-layer clip+offset.
+anyrender = { version = "0.13.0", optional = true }
+# `scrollbars` is what draws one, and it is off by blitz's default. It is the
+# overlay kind the platforms draw and not a gutter: `Node::scrollbar_thumb` gives a
+# thumb inside the scrollport with no track reserved in layout, and
+# `BaseDocument::scrollbar_opacity` holds it at 1.0 for 500ms after the last scroll
+# and fades it over 200ms (Chromium's overlay timings). It costs no layout, so a box
+# that does not overflow shows nothing. The fade needs frames: a document with
+# scrollbars still fading answers `is_animating()`, which is what the raster loop
+# already drops a layer's buffer on (`composite`), so the fade paints without a
+# second clock. Turned on for the paint crate, which turns it on for `blitz-dom`
+# — one name, since the two halves must agree about whether the geometry exists.
+blitz-paint = { version = "=0.3.0-beta.2", optional = true, features = ["scrollbars"] }
+kurbo = { version = "0.13.1", optional = true }
+# The compositor fills the frame's backing as a scene primitive rather than relying on a
+# document's `background` to resolve — see `composite_window`. That needs `Fill` and `Color`,
+# which `anyrender` takes from peniko and does not re-export. It was a dev-dependency only
+# until 2026-09-17, for the wide-tile paint tests.
+peniko = { version = "0.6.1", optional = true }
+winit = { version = "=0.31.0-beta.2", optional = true }
+# The mutation batches a surface commits (`src/mutation.rs`).
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
+# OS clipboard bridge (RFC-0032) — desktop only; needs a display connection.
+arboard = { version = "3", optional = true }
+
+[dev-dependencies]
+# The wide-tile tests paint through anyrender directly and build a real blitz
+# document, so they name these rather than reaching them through the optional
+# feature deps. Versions track the [dependencies] pins exactly.
+peniko = "0.6.1"
+anyrender = "0.13.0"
+anyrender_vello_cpu = "0.17.0"
+# Writing a frame out so a person can look at what Blitz draws, rather than at
+# what Chromium drew from the same HTML. `vello_cpu` already depends on `png`
+# through its default features, so this adds nothing to the build.
+png = "0.17"
+# The compositor's WGSL is parsed and validated on the machine that has no GPU,
+# so a reserved word or a type error in a shader fails a test here rather than
+# a `create_shader_module` on the owner's desktop. Same version wgpu pins.
+naga = { version = "29.0.4", features = ["wgsl-in"] }
+kurbo = "0.13.1"
+blitz-paint = { version = "=0.3.0-beta.2", features = ["scrollbars"] }
+blitz-traits = { version = "=0.3.0-beta.2" }
+# blitz_html is needed to create a headless HtmlDocument in mutation unit tests.
+# Tests run with: cargo test -p kuid --features kuid-desktop
+blitz-html = { version = "=0.3.0-beta.2" }
+blitz-dom = { version = "=0.3.0-beta.2" }
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

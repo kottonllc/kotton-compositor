@@ -1,0 +1,3 @@
+target/
+# Pictures the ignored tests write for a person to look at.
+/.kotton.shot/

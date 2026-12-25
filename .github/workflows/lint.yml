@@ -1,0 +1,27 @@
+name: lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The build links fontconfig and nothing else of the system's. The rest is for `just
+      # window`: a virtual display, `xwininfo`, and the libraries winit loads to open a window.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev \
+            xvfb xauth x11-utils libx11-xcb1 libxi6 libxkbcommon-x11-0
+      # Installs the toolchain and components that rust-toolchain.toml names.
+      - run: rustup show
+      - run: cargo install just --locked --version 1.60.0
+      - run: just lint
