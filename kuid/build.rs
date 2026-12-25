@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Embeds Windows version metadata so the OS firewall dialog / Task Manager name
-//! this binary "Kotton" rather than a bare path. No-op off Windows; never fails the
+//! Embeds Windows version metadata so Task Manager and the file's properties name this
+//! binary "Kotton" rather than a bare path. No-op off Windows; never fails the
 //! build (a missing resource compiler only drops the metadata, logged as a warning).
 
 fn main() {

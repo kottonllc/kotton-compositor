@@ -8,6 +8,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 90
     env:
       CARGO_INCREMENTAL: "0"
     defaults:
@@ -15,6 +16,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup show
       # What ships: the GPU renderer, optimised, by Microsoft's toolchain.
       - run: cargo build --release --locked -p kuid --features kuid-desktop,kuid-gpu
@@ -23,7 +26,8 @@ jobs:
       - run: cargo test --locked -p kuid --features kuid-desktop,kuid-gpu
       # The runner has no graphics card. kuid asks for one before it does anything else, so
       # with nothing handed to it, it says so on one line and exits 0, which the daemon reads
-      # as "this machine shows no window". A wait is a window that opened.
+      # as "this machine shows no window". It also exits 0 when its input closes, so the line is
+      # what says which of the two this was.
       - name: kuid refuses a machine with no graphics card
         run: |
           status=0

@@ -11,10 +11,13 @@ permissions:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # The build links fontconfig and nothing else of the system's. The rest is for `just
       # window`: a virtual display, `xwininfo`, and the libraries winit loads to open a window.
       - run: |

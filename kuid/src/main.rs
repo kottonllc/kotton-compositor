@@ -130,13 +130,14 @@ fn wants_client_decorations() -> bool {
     }
 }
 
-/// On desktop nodes, authenticate to kuserd then hand off to the winit loop.
+/// On desktop nodes, serve the two pipes kuserd handed over, then hand off to the winit loop.
 ///
 /// # Threading contract
 /// `BlitzApplication<WindowRenderer>` is `!Send`.  The winit event loop
 /// **must** be created and run on the OS main thread.  We therefore:
 /// 1. Create the event loop here (before `block_on`) on the main thread.
-/// 2. Run async auth + IPC startup inside `block_on` (still the main thread).
+/// 2. Start the tasks that read and write the two pipes inside `block_on` (still the main
+///    thread). There is nothing to authenticate: holding the pipes is what admits us.
 /// 3. Proceed straight to `run_rendering_loop` — also on the main thread.
 #[cfg(feature = "kuid-desktop")]
 fn main() -> io::Result<()> {
@@ -172,7 +173,7 @@ fn main() -> io::Result<()> {
     // sender side of a channel whose receiver drives BlitzApplication.
     let (proxy, event_queue) = blitz_shell::BlitzShellProxy::new(event_loop.create_proxy());
 
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = HeldRuntime(Some(tokio::runtime::Runtime::new()?));
     let (queue, background_tx) = rt.block_on(async_setup(proxy.clone()))?;
 
     // **The runtime stays here, and its last drop with it**, which is what this unit is about
@@ -181,12 +182,44 @@ fn main() -> io::Result<()> {
     // [`KuidApp`] would be dropped inside winit, and `Runtime::drop` waits for in-flight
     // blocking tasks. [`serve_surface_channel`] always has one: a read on `tokio::io::stdin`
     // that ends only when `kuserd` closes its end of the pair, which `supervise_kuid` does
-    // only after `child.wait()` returns. The runtime's fate is [`leave_the_runtime`]'s, below.
+    // only after `child.wait()` returns. The runtime's fate is [`leave_the_runtime`]'s, below,
+    // and [`HeldRuntime`]'s when a panic unwinds past it.
     let outcome = run_rendering_loop(event_loop, proxy, queue, background_tx, event_queue);
     // `main` still returns `outcome` — status 0 on the ordinary path — because that is what
     // `kuserd` reads as *stop supervising* rather than *restart with backoff* ([`leave`]).
-    leave_the_runtime(rt);
+    rt.leave();
     outcome
+}
+
+/// `main`'s hold on the runtime, which gives it up without waiting however `main` ends.
+///
+/// [`Self::leave`] is the ordinary way out. The `Drop` is for a panic unwinding out of the
+/// event loop: the process then ends with the panic's status, rather than waiting on the
+/// surface channel's read as `Runtime`'s own drop does ([`leave_the_runtime`]).
+#[cfg(feature = "kuid-desktop")]
+struct HeldRuntime(Option<tokio::runtime::Runtime>);
+
+#[cfg(feature = "kuid-desktop")]
+impl HeldRuntime {
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        let rt = self.0.as_ref().expect("held until `leave` takes it");
+        rt.block_on(future)
+    }
+
+    fn leave(mut self) {
+        if let Some(rt) = self.0.take() {
+            leave_the_runtime(rt);
+        }
+    }
+}
+
+#[cfg(feature = "kuid-desktop")]
+impl Drop for HeldRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
 }
 
 /// **Give up the runtime without waiting for what it is blocked on.**
@@ -306,7 +339,17 @@ async fn async_setup(
     });
 
     // -- Serve kuserd's requests ----------------------------------------------
-    tokio::spawn(serve_surface_channel(queue.clone(), proxy, out_tx));
+    let wake = move || {
+        proxy.send_event(blitz_shell::BlitzShellEvent::Embedder(std::sync::Arc::new(
+            (),
+        )));
+    };
+    tokio::spawn(serve_surface_channel(
+        tokio::io::stdin(),
+        queue.clone(),
+        wake,
+        out_tx,
+    ));
 
     Ok((queue, background_tx))
 }
@@ -372,6 +415,8 @@ enum KuidEvent {
     PromptWithdraw {
         id: u64,
     },
+    /// The surface channel ended, so nothing more can be asked of this process: [`leave`].
+    ChannelClosed,
 }
 
 // ---------------------------------------------------------------------------
@@ -394,7 +439,12 @@ enum KuidEvent {
 /// `unsafe`. Passing one socket as both standard streams reaches the same place
 /// with safe APIs, and it is the shape the guest runner has always used. kuid's
 /// logs go to stderr for the same reason: stdout is the wire now.
-/// Read kuserd's `KuidRequest`s from stdin until the pair closes.
+/// Read kuserd's `KuidRequest`s until the pair closes, then queue
+/// [`KuidEvent::ChannelClosed`]: a compositor with no daemon has nothing to draw for and
+/// nobody to tell, so it leaves, from inside the pump and with status 0.
+///
+/// `requests` is stdin and `wake` prods the winit loop to drain the queue; both are handed
+/// in so that a test can stand where they do.
 ///
 /// Replies do not go straight to stdout: they go to `out_tx`, because the
 /// compositor also raises its own [`CompositorEvent`]s and both share the one
@@ -402,19 +452,20 @@ enum KuidEvent {
 /// reason — it owns both halves, which is right for a channel that only ever
 /// answers and wrong for one that also speaks.
 async fn serve_surface_channel(
+    mut requests: impl tokio::io::AsyncRead + Unpin,
     queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<KuidEvent>>>,
-    proxy: blitz_shell::BlitzShellProxy,
+    wake: impl Fn(),
     out_tx: tokio::sync::mpsc::UnboundedSender<FromCompositor>,
 ) {
     tracing::info!("kuid: serving the surface channel inherited from kuserd");
 
-    let mut stdin = tokio::io::stdin();
     loop {
-        let request = match kotton_ipc::read_frame::<KuidRequest, _>(&mut stdin).await {
+        let request = match kotton_ipc::read_frame::<KuidRequest, _>(&mut requests).await {
             kotton_ipc::FrameRead::Frame(request) => request,
+            // A read error arrives here too: `read_frame` answers both the same way.
             kotton_ipc::FrameRead::EndOfStream => {
                 tracing::info!("kuid: surface channel closed by kuserd");
-                return;
+                break;
             }
             // kuserd is still there and said something this process will not
             // read. The frame boundary is lost, so there is nothing to carry
@@ -464,18 +515,18 @@ async fn serve_surface_channel(
             q.push_back(event);
         }
         // Wake the winit event loop so it drains the queue promptly.
-        proxy.send_event(blitz_shell::BlitzShellEvent::Embedder(std::sync::Arc::new(
-            (),
-        )));
+        wake();
 
         if out_tx
             .send(FromCompositor::Response(KuidResponse::SurfaceOk))
             .is_err()
         {
             tracing::warn!("kuid: surface channel writer is gone; stopping reader");
-            return;
+            break;
         }
     }
+    queue.lock().unwrap().push_back(KuidEvent::ChannelClosed);
+    wake();
 }
 
 /// The exit code for *kuserd said something this process will not accept*.
@@ -948,9 +999,10 @@ fn refuse_without_a_gpu() -> Option<String> {
 
 /// The CPU build asks nothing and refuses nothing.
 ///
-/// It is `DEC-0076`'s build-time seam and `just desktop::shot`'s opt-in — the one build a
-/// person names on purpose because their machine cannot show a window — so a check for
-/// the hardware it is not going to use would refuse exactly the people it exists for.
+/// It is `DEC-0076`'s build-time seam, unshipped and reachable only by naming it: what
+/// `just lint`'s tests and `just window` build, on machines that cannot open the shipped
+/// window at all. A check for the hardware it is not going to use would refuse exactly the
+/// machines it exists for.
 #[cfg(all(feature = "kuid-desktop", not(feature = "kuid-gpu")))]
 fn refuse_without_a_gpu() -> Option<String> {
     None
@@ -10504,9 +10556,8 @@ struct CompositedLayer {
     /// purpose. The design standard states two musts a bare rectangle breaks: *"apps are
     /// visibly attributed — the shell's thin frame always makes clear which app the user is
     /// in"*, and *"the boundary is always visible… never remove or weaken them for visual
-    /// polish"*. Until 2026-09-17 the only attribution on a composited guest was the title
-    /// the **guest itself** drew inside its own document, which is the spoofable form: a
-    /// hostile app writes any name it likes in the same place and nothing contradicts it.
+    /// polish"*. The name in the frame is the host's, and the frame is not part of what the
+    /// guest draws.
     ///
     /// A document rather than vello primitives so it reuses the paint path, `tokens.css` and
     /// real text layout — and because the boundary is then structural rather than a
@@ -12930,13 +12981,6 @@ impl blitz_traits::shell::ShellProvider for DesktopShellProvider {
     fn set_clipboard_text(&self, text: String) -> Result<(), blitz_traits::shell::ClipboardError> {
         self.inner.set_clipboard_text(text)
     }
-    fn open_file_dialog(
-        &self,
-        multiple: bool,
-        filter: Option<blitz_traits::shell::FileDialogFilter>,
-    ) -> Vec<std::path::PathBuf> {
-        self.inner.open_file_dialog(multiple, filter)
-    }
     fn request_window_close(&self) {
         self.inner.request_window_close();
     }
@@ -14526,6 +14570,26 @@ fn prompt_key(key: &winit::keyboard::Key) -> PromptKey {
     }
 }
 
+/// **What an event types toward the prompt**: a key, or text an input method composed, which
+/// a prompt takes as it takes keys. `None` for an event that types nothing at all.
+///
+/// Composed text is typed when it is committed. The text still being composed, a key's
+/// release and an input method's other notices are [`PromptKey::Other`]: the prompt's, and
+/// they change nothing in it.
+#[cfg(feature = "kuid-desktop")]
+fn typed_at_prompt(event: &winit::event::WindowEvent) -> Option<PromptKey> {
+    use winit::event::{ElementState, Ime, WindowEvent};
+    match event {
+        WindowEvent::KeyboardInput { event: ke, .. } => Some(match ke.state {
+            ElementState::Pressed => prompt_key(&ke.logical_key),
+            ElementState::Released => PromptKey::Other,
+        }),
+        WindowEvent::Ime(Ime::Commit(text)) => Some(PromptKey::Text(text.clone())),
+        WindowEvent::Ime(_) => Some(PromptKey::Other),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "kuid-desktop")]
 impl PromptLayer {
     fn new(id: u64, prompt: kotton_wire::PlatformPrompt) -> Self {
@@ -15956,7 +16020,8 @@ impl KuidApp {
     /// **Every key and every press is the prompt's while it is up** (`DEC-0081`), and this is
     /// where the desk is taken from everyone else: `true` means the event is consumed, and it
     /// reaches no guest, no frame control and not the shell's document. A key is typed into
-    /// the prompt ([`PromptLayer::key`]); a left press is hit-tested against its two buttons
+    /// the prompt ([`PromptLayer::key`]), and so is text an input method composed
+    /// ([`typed_at_prompt`]); a left press is hit-tested against its two buttons
     /// ([`PromptLayer::press`]); a move, a wheel, any other button and the pointer leaving are
     /// consumed and do nothing. Everything that is not input — a resize, a scale change, a
     /// modifier state — passes, so the desk still lays itself out under the dim.
@@ -15965,17 +16030,14 @@ impl KuidApp {
         if self.prompt.is_none() {
             return false;
         }
-        match event {
-            WindowEvent::KeyboardInput { event: ke, .. } => {
-                if ke.state == ElementState::Pressed {
-                    let key = prompt_key(&ke.logical_key);
-                    match self.prompt.as_mut().and_then(|p| p.key(key)) {
-                        Some(answer) => self.end_prompt(answer),
-                        None => self.request_desktop_redraw(),
-                    }
-                }
-                true
+        if let Some(key) = typed_at_prompt(event) {
+            match self.prompt.as_mut().and_then(|p| p.key(key)) {
+                Some(answer) => self.end_prompt(answer),
+                None => self.request_desktop_redraw(),
             }
+            return true;
+        }
+        match event {
             WindowEvent::PointerButton {
                 button: ButtonSource::Mouse(MouseButton::Left),
                 state: ElementState::Pressed,
@@ -17520,48 +17582,6 @@ impl KuidApp {
             );
         }
 
-        // `KUID_TILE_PROBE=1` — the measurement behind
-        // TASK-one-wide-tile-column-loses-its-background.
-        //
-        // Paints the same live doc a second time through the *headless* image
-        // renderer and reports which columns came back fully transparent. That is
-        // what separates "vello_cpu built a bad scene" from "the window path
-        // mangled a good one", and it is what found the answer: the headless
-        // render reports 256..511 on exactly the frames the screen shows a white
-        // band, so the defect is upstream of softbuffer and upstream of X.
-        //
-        // Alpha, not colour. `softbuffer_window_renderer` swizzles `a == 0` to
-        // `u32::MAX`, so a transparent column arrives as opaque white — and an RGB
-        // probe sees nothing, because premultiplied transparent black is `0,0,0`.
-        //
-        // Off unless asked for: it doubles the cost of a frame. Kept because it is
-        // the thing that will say whether the blitz alpha→beta migration fixes this
-        // or just rebases it.
-        if std::env::var_os("KUID_TILE_PROBE").is_some() {
-            use anyrender::ImageRenderer as _;
-            let mut ir = anyrender_vello_cpu::VelloCpuImageRenderer::new(w, h);
-            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-            ir.render(
-                |scene| {
-                    let mut inner = doc.inner_mut();
-                    blitz_paint::paint_scene(scene, &mut inner, scale, w, h, 0, 0);
-                },
-                &mut buf,
-            );
-            let (iw, ih) = (w as usize, h as usize);
-            let clear: Vec<usize> = (0..iw)
-                .filter(|&x| (0..ih).filter(|&y| buf[(y * iw + x) * 4 + 3] == 0).count() > ih / 8)
-                .collect();
-            tracing::warn!(
-                "tile-probe: {}x{} transparent columns {:?}..{:?} n={}",
-                w,
-                h,
-                clear.first(),
-                clear.last(),
-                clear.len()
-            );
-        }
-
         // Last, because it needs `self` back — everything above holds a borrow of
         // one window out of it.
         self.set_animating(window_id, animating);
@@ -17989,6 +18009,7 @@ impl KuidApp {
                     self.request_desktop_redraw();
                 }
             }
+            KuidEvent::ChannelClosed => leave(self, event_loop),
         }
     }
 }
@@ -18151,8 +18172,9 @@ fn released_before_the_pump_stops<State, View>(
 }
 
 /// **Leave Kotton.** Every way out of the desktop calls this, and nothing else calls
-/// `ActiveEventLoop::exit`. The platform's close button is the only way out there is; a
-/// second one is to reach this same exit rather than make its own.
+/// `ActiveEventLoop::exit`. There are two: the platform's close button, and the daemon's
+/// channel closing ([`KuidEvent::ChannelClosed`]), whether or not a window is open. A third
+/// is to reach this same exit rather than make its own.
 ///
 /// **It tears down first, and that order is the fix.** `ApplicationHandler::exiting` — the
 /// hook the record names — **is not a method of winit 0.31's `ApplicationHandler`**; the
@@ -26607,6 +26629,67 @@ mod leaving {
     // writing.
 }
 
+/// **The daemon's channel closing reaches the pump**: whatever was asked first, then
+/// [`KuidEvent::ChannelClosed`], with a wake after each. `scripts/window.sh` holds the rest,
+/// that the process then exits 0.
+#[cfg(all(test, feature = "kuid-desktop"))]
+mod the_channel_closing {
+    use super::*;
+
+    /// What the winit thread finds queued once the reader has ended, and how often it was
+    /// woken, for a daemon that sends `asked` and closes its end.
+    fn queued_by(asked: &[KuidRequest], writer_is_up: bool) -> (Vec<KuidEvent>, usize) {
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        let wakes = std::cell::Cell::new(0);
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _out_rx = writer_is_up.then_some(out_rx);
+        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        rt.block_on(async {
+            let mut bytes = Vec::new();
+            for request in asked {
+                kotton_ipc::write_frame(&mut bytes, request)
+                    .await
+                    .expect("a frame");
+            }
+            let wake = || wakes.set(wakes.get() + 1);
+            serve_surface_channel(&bytes[..], queue.clone(), wake, out_tx).await;
+        });
+        let events = queue.lock().unwrap().drain(..).collect();
+        (events, wakes.get())
+    }
+
+    #[test]
+    fn a_channel_that_closes_at_once_asks_the_pump_to_leave() {
+        let (events, wakes) = queued_by(&[], true);
+        assert!(matches!(events[..], [KuidEvent::ChannelClosed]));
+        assert_eq!(wakes, 1);
+    }
+
+    #[test]
+    fn what_was_asked_first_is_queued_before_the_leave() {
+        let raise = KuidRequest::SurfaceRaise {
+            handle: SurfaceHandle::mint(),
+        };
+        let (events, wakes) = queued_by(&[raise], true);
+        assert!(matches!(
+            events[..],
+            [KuidEvent::Raise { .. }, KuidEvent::ChannelClosed]
+        ));
+        assert_eq!(wakes, 2);
+    }
+
+    /// The other half of the pair: a daemon that no longer takes what this process says.
+    #[test]
+    fn a_channel_that_takes_no_replies_asks_the_pump_to_leave() {
+        let withdraw = || KuidRequest::PromptWithdraw { id: 1 };
+        let (events, _) = queued_by(&[withdraw(), withdraw()], false);
+        assert!(matches!(
+            events[..],
+            [KuidEvent::PromptWithdraw { .. }, KuidEvent::ChannelClosed]
+        ));
+    }
+}
+
 /// **The runtime shape leaving depends on**, measured rather than asserted about.
 ///
 /// `TASK-leaving-hangs-on-a-read-that-kuserd-will-not-end-until-kuid-has-left`. Two
@@ -26681,7 +26764,34 @@ mod leaving_the_runtime {
         drop(write);
     }
 
-    /// **The old path does not**, which is what makes the test above mean something.
+    /// **A panic does not wait either.** [`HeldRuntime`] is dropped by an unwind, as it is
+    /// when one leaves the event loop, on a thread so that a wait fails this test rather
+    /// than hanging it.
+    #[test]
+    fn a_panic_does_not_wait_on_a_read_nobody_will_end() {
+        let (rt, write) = a_runtime_blocked_on_a_read();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let unwinder = std::thread::spawn(move || {
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = HeldRuntime(Some(rt));
+                // Unwinds as a panic does, without the panic hook's message in the output.
+                std::panic::resume_unwind(Box::new(()));
+            }));
+            let _ = done_tx.send(unwound.is_err());
+        });
+
+        let unwound = done_rx.recv_timeout(BOUND);
+        drop(write);
+        unwinder.join().expect("the unwinding thread panicked");
+        assert_eq!(
+            unwound,
+            Ok(true),
+            "the unwind waited on the surface channel's read"
+        );
+    }
+
+    /// **The old path does not**, which is what makes the tests above mean something.
     ///
     /// This is the drop that used to happen inside `run_app`, when the handler holding the
     /// runtime was dropped: the same runtime, in the same state, given up the other way.
@@ -27104,10 +27214,9 @@ mod one_window {
     }
 
     /// **A `Background` opening while one stands takes the window over**
-    /// (`TASK-a-relaunched-desktop-orphans-its-old-window`'s measurement: the tray's *Open*
-    /// with a desktop already up). One window, one `Background`: the old handle stops
-    /// resolving, and its later `Close` — which kuserd sends when it tears the old instance
-    /// down — draws no ground over the live desk.
+    /// (`TASK-a-relaunched-desktop-orphans-its-old-window`). One window, one `Background`:
+    /// the old handle stops resolving, and its later `Close` — which kuserd sends when it
+    /// tears the old instance down — draws no ground over the live desk.
     #[test]
     fn a_background_opening_while_one_stands_takes_the_window_over() {
         let mut desk = Desk::new();
@@ -28760,6 +28869,37 @@ mod prompt_layer {
         }
         build(&mut asking);
         assert_eq!(asking.press(act.0, act.1), Some(Some("sam".to_owned())));
+    }
+
+    /// **While a prompt is up it takes composed text as it takes keys.** Every event of an
+    /// input method is the prompt's ([`typed_at_prompt`] is what `prompt_takes` consumes by);
+    /// what it commits is typed, and what it is still composing is not.
+    #[test]
+    fn a_prompt_takes_composed_text_as_it_takes_keys() {
+        use winit::event::{Ime, WindowEvent};
+        let mut p = PromptLayer::new(7, drop_sam());
+        for ime in [
+            Ime::Enabled,
+            Ime::Preedit("sa".to_owned(), Some((2, 2))),
+            Ime::Preedit(String::new(), None),
+            Ime::Commit("sam".to_owned()),
+            Ime::DeleteSurrounding {
+                before_bytes: 1,
+                after_bytes: 0,
+            },
+            Ime::Disabled,
+        ] {
+            let key = typed_at_prompt(&WindowEvent::Ime(ime.clone()))
+                .unwrap_or_else(|| panic!("{ime:?} is not the prompt's"));
+            assert_eq!(p.key(key), None);
+        }
+        assert_eq!(p.typed, "sam");
+        assert_eq!(p.key(PromptKey::Enter), Some(Some("sam".to_owned())));
+        assert_eq!(
+            typed_at_prompt(&WindowEvent::RedrawRequested),
+            None,
+            "an event that types nothing is not consumed as typing"
+        );
     }
 
     /// **The card is the consent artboard's, and what it names is data** — the mist's tokens,

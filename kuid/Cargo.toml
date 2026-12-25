@@ -39,14 +39,17 @@ vello-multithreading = ["anyrender_vello_cpu/multithreading"]
 kotton-wire.workspace = true
 kotton-ipc.workspace = true
 
-tokio = { version = "1.41", features = ["full"] }
+# The runtime, the standard streams and the channels between tasks; no `net`.
+tokio = { version = "1.41", features = ["io-std", "rt-multi-thread", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-log = "0.2"
 
 # -- kuid-desktop optional dependencies (RFC-0018) ----------------------------
-blitz-shell = { version = "=0.3.0-beta.2", optional = true }
-blitz-dom = { version = "=0.3.0-beta.2", optional = true }
+# Both name blitz's defaults but one, the file picker: `file-dialog` in the shell and
+# `file-input` in the document. A page drawn here opens no picker over a person's files.
+blitz-shell = { version = "=0.3.0-beta.2", optional = true, default-features = false, features = ["accessibility", "clipboard"] }
+blitz-dom = { version = "=0.3.0-beta.2", optional = true, default-features = false, features = ["accessibility", "custom-widget", "svg", "system-fonts", "woff"] }
 blitz-html = { version = "=0.3.0-beta.2", optional = true }
 # Input routing into composited layers (compositor/05): construct blitz UiEvents
 # (pointer hit-test → caret/focus) to drive a layer's doc directly, since
@@ -125,7 +128,7 @@ blitz-traits = { version = "=0.3.0-beta.2" }
 # blitz_html is needed to create a headless HtmlDocument in mutation unit tests.
 # Tests run with: cargo test -p kuid --features kuid-desktop
 blitz-html = { version = "=0.3.0-beta.2" }
-blitz-dom = { version = "=0.3.0-beta.2" }
+blitz-dom = { version = "=0.3.0-beta.2", default-features = false, features = ["accessibility", "custom-widget", "svg", "system-fonts", "woff"] }
 
 [lints]
 workspace = true

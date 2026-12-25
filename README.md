@@ -17,6 +17,7 @@ kottonllc/kotton is the page it is held to.
 The daemon starts `kuid` and holds the other end of its standard input and output. Those two
 pipes are the whole conversation: `kuid` opens no socket, and no path or token is handed to
 it. It opens a window when the daemon asks for the desktop surface, and logs to standard error.
+When the daemon closes its end, `kuid` closes the window if one is open and exits with status 0.
 
 ## Build
 
@@ -40,7 +41,8 @@ workflows: the text rules in `scripts/hygiene.sh`, formatting, clippy for each r
 table above, the tests with and without the graphics-card renderer, and `just window`. Install
 `just` with `cargo install just --locked --version 1.60.0`.
 
-- `just window` opens an empty window on a virtual display, with no daemon. It needs `xvfb`,
+- `just window` opens an empty window on a virtual display, with no daemon, and holds that
+  `kuid` leaves when its input closes, with a window open and with none. It needs `xvfb`,
   `x11-utils`, `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
 - No test in the gate needs a graphics card. The one that follows a frame from a document to
   pixels is
