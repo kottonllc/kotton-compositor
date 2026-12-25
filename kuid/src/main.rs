@@ -38,9 +38,13 @@
 // `kuid-desktop` feature this binary is a no-op that exits 0, so these look
 // unused to a default build and are load-bearing to a featured one.
 #[cfg(feature = "kuid-desktop")]
-use field::{Field, Form, Held, PromptKey, Said, FIELD_MAX, PROMPT_ACT_ID, PROMPT_DECLINE_ID};
+use field::{
+    Field, Form, Held, PromptKey, Said, FIELD_MAX, FIELD_STYLE, PROMPT_ACT_ID, PROMPT_DECLINE_ID,
+};
 #[cfg(feature = "kuid-desktop")]
-use kotton_wire::{CompositorEvent, FromCompositor, KuidRequest, KuidResponse};
+use kotton_wire::kuid_ipc::MAX_KUID_FRAME_LEN;
+#[cfg(feature = "kuid-desktop")]
+use kotton_wire::{CompositorEvent, FromCompositor, KuidRequest, KuidResponse, PromptAnswer};
 #[cfg(feature = "kuid-desktop")]
 use kotton_wire::{SurfaceHandle, SurfaceRole};
 #[cfg(feature = "kuid-desktop")]
@@ -49,6 +53,8 @@ use tracing_subscriber::{fmt, EnvFilter};
 
 #[cfg(all(test, feature = "kuid-desktop"))]
 mod desk;
+#[cfg(feature = "kuid-desktop")]
+mod door;
 #[cfg(feature = "kuid-desktop")]
 mod field;
 #[cfg(any(feature = "kuid-desktop", test))]
@@ -349,10 +355,13 @@ enum BackgroundMsg {
     WindowsChanged {
         windows: Vec<kotton_wire::kuid_ipc::CompositorWindow>,
     },
-    /// The person answered the platform's prompt `id` — what they typed, or `None` for
-    /// declined, replaced, or taken down with the desk (`DEC-0081`). Carried up as it is:
-    /// whether it is the answer the verb needs is the daemon's door's to decide.
-    PromptAnswered { id: u64, typed: Option<Held> },
+    /// The person answered the platform's prompt `id`, or `None` for declined, replaced, or
+    /// taken down with the desk (`DEC-0081`). Carried up as it is: whether it is the answer the
+    /// verb needs is the daemon's door's to decide.
+    PromptAnswered {
+        id: u64,
+        answer: Option<PromptAnswer>,
+    },
     /// The person closed the window. The last thing this process says.
     Quit,
 }
@@ -431,10 +440,9 @@ async fn forward_events(
             BackgroundMsg::WindowsChanged { windows } => {
                 CompositorEvent::WindowsChanged { windows }
             }
-            BackgroundMsg::PromptAnswered { id, typed } => CompositorEvent::PromptAnswered {
-                id,
-                typed: typed.map(Held::into_wire),
-            },
+            BackgroundMsg::PromptAnswered { id, answer } => {
+                CompositorEvent::PromptAnswered { id, answer }
+            }
             BackgroundMsg::Quit => CompositorEvent::QuitRequested,
         };
         if event_tx.send(FromCompositor::Event(event)).is_err() {
@@ -551,9 +559,11 @@ async fn serve_surface_channel(
     tracing::info!("kuid: serving the surface channel inherited from kuserd");
 
     let why = loop {
-        let request = match kotton_ipc::read_frame::<KuidRequest, _>(&mut requests).await {
+        let most = MAX_KUID_FRAME_LEN;
+        let read = kotton_ipc::read_frame_within::<KuidRequest, _>(&mut requests, most).await;
+        let request = match read {
             kotton_ipc::FrameRead::Frame(request) => request,
-            // A read error arrives here too: `read_frame` answers both the same way.
+            // A read error arrives here too: `read_frame_within` answers both the same way.
             kotton_ipc::FrameRead::EndOfStream => {
                 tracing::info!("kuid: surface channel closed by kuserd");
                 break Leaving::ChannelEnded;
@@ -626,7 +636,7 @@ async fn serve_surface_channel(
 /// then no further request comes for the reader to notice by. It ends after
 /// [`CompositorEvent::QuitRequested`], which is the last thing there is to say.
 ///
-/// A frame over [`kotton_ipc::MAX_FRAME_LEN`] is not written: the far end refuses one and drops
+/// A frame over [`MAX_KUID_FRAME_LEN`] is not written: the far end refuses one and drops
 /// the channel over it.
 ///
 /// `replies` is stdout; it and `wake` are handed in so that a test can stand where they do.
@@ -637,24 +647,24 @@ async fn write_surface_channel(
     queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<KuidEvent>>>,
     wake: impl Fn(),
 ) {
-    while let Some(mut msg) = out_rx.recv().await {
+    use tokio::io::AsyncWriteExt as _;
+    while let Some(msg) = out_rx.recv().await {
         let what = match &msg {
             FromCompositor::Response(_) => "a reply",
             FromCompositor::Event(event) => event.variant_name(),
         };
-        let len = encoded_len(&msg);
-        if len > kotton_ipc::MAX_FRAME_LEN {
-            tracing::error!(what, len, "kuid: over the frame ceiling; not written");
-            continue;
+        let frame = match kotton_ipc::frame_within(&msg, MAX_KUID_FRAME_LEN) {
+            Ok(frame) => frame,
+            Err(e) => {
+                tracing::error!(what, error = %e, "kuid: a frame was not written");
+                continue;
+            }
+        };
+        let wrote = async {
+            replies.write_all(&frame).await?;
+            replies.flush().await
         }
-        let wrote = kotton_ipc::write_frame(&mut replies, &msg).await;
-        // What a person typed is not left in the memory the event held it in.
-        if let FromCompositor::Event(CompositorEvent::PromptAnswered {
-            typed: Some(typed), ..
-        }) = &mut msg
-        {
-            zeroize::Zeroize::zeroize(typed);
-        }
+        .await;
         if let Err(e) = wrote {
             tracing::warn!(error = %e, "kuid: surface channel closed; stopping writer");
             queue
@@ -668,25 +678,6 @@ async fn write_surface_channel(
             break;
         }
     }
-}
-
-/// How many bytes `msg` is on the wire, less the length that goes before it. Counted, not kept.
-#[cfg(feature = "kuid-desktop")]
-fn encoded_len(msg: &FromCompositor) -> usize {
-    struct Count(usize);
-    impl io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    // A message that will not encode is `write_frame`'s to report.
-    let _ = serde_json::to_writer(&mut count, msg);
-    count.0
 }
 
 // ---------------------------------------------------------------------------
@@ -882,6 +873,12 @@ struct KuidApp {
     /// [`DesktopShellProvider`] rather than written to the window. Handed to the desktop
     /// window as it is built (the `Background` arm, around [`first_screen_window`]).
     shell_cursor: std::sync::Arc<ShellCursor>,
+    /// What the shell's own document asks of the input method, recorded the same way.
+    shell_ime: std::sync::Arc<ShellIme>,
+    /// The handle this process gave its own ground, when a question came with no desk open
+    /// ([`Self::open_own_ground`]). The daemon knows no such surface, so nothing that happens on
+    /// it is sent.
+    own_ground: Option<SurfaceHandle>,
     /// The host's attribution slot: *which app am I in*, drawn by this process inside the
     /// top panel's band (RFC-0087 acceptance note 4).
     ///
@@ -13323,7 +13320,56 @@ impl ShellCursor {
     }
 }
 
-/// The desktop document's shell, with the cursor taken out of it.
+/// **What the desktop's own document asks of the input method**, recorded by
+/// [`DesktopShellProvider`] and passed on while no prompt is up. A prompt decides alone what the
+/// input method is asked for ([`Self::hold`]), and the desk's last wish is applied when it ends.
+#[cfg(feature = "kuid-desktop")]
+#[derive(Default)]
+struct ShellIme(std::sync::Mutex<ImeWish>);
+
+#[cfg(feature = "kuid-desktop")]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ImeWish {
+    /// A prompt is up.
+    held: bool,
+    enabled: bool,
+    /// Where the desk's field is: `x`, `y`, width and height.
+    area: Option<[f32; 4]>,
+}
+
+#[cfg(feature = "kuid-desktop")]
+impl ShellIme {
+    /// Change the wish, and give back what it is now.
+    fn update(&self, change: impl FnOnce(&mut ImeWish)) -> ImeWish {
+        let mut wish = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut wish);
+        *wish
+    }
+
+    fn hold(&self) {
+        self.update(|wish| wish.held = true);
+    }
+
+    fn let_go(&self) -> ImeWish {
+        self.update(|wish| wish.held = false)
+    }
+}
+
+/// Give the input method back to the desk as it last asked for it. It is let go of first, which
+/// drops what was being composed for the prompt.
+#[cfg(feature = "kuid-desktop")]
+fn hand_back_ime(shell: &dyn blitz_traits::shell::ShellProvider, wish: ImeWish) {
+    shell.set_ime_enabled(false);
+    if wish.enabled {
+        shell.set_ime_enabled(true);
+        if let Some([x, y, width, height]) = wish.area {
+            shell.set_ime_cursor_area(x, y, width, height);
+        }
+    }
+}
+
+/// The desktop document's shell, with the cursor taken out of it, and the input method while a
+/// prompt is up.
 ///
 /// **One writer to the desktop window's cursor** (`TASK-the-pointer-vanishes-over-a-window`).
 /// Blitz's own provider writes the window's cursor whenever the document's hover changes, and
@@ -13332,13 +13378,15 @@ impl ShellCursor {
 /// unhover as the pointer crossed onto a window left the document hovering nothing, blitz's
 /// `set_cursor(None)` *hid* the pointer, and kuid's diff said the arrow was already showing.
 ///
-/// So blitz's opinion is recorded here and every other shell call goes through untouched.
+/// So blitz's opinion is recorded here. What it asks of the input method is recorded and goes
+/// through unless a prompt is up ([`ShellIme`]), and every other shell call goes through untouched.
 /// `None` — "no hover node" — is recorded as the arrow: the desktop has no state in which the
 /// pointer should be hidden.
 #[cfg(feature = "kuid-desktop")]
 struct DesktopShellProvider {
     inner: std::sync::Arc<dyn blitz_traits::shell::ShellProvider>,
     wants: std::sync::Arc<ShellCursor>,
+    ime: std::sync::Arc<ShellIme>,
 }
 
 #[cfg(feature = "kuid-desktop")]
@@ -13354,10 +13402,15 @@ impl blitz_traits::shell::ShellProvider for DesktopShellProvider {
         self.inner.set_window_title(title);
     }
     fn set_ime_enabled(&self, is_enabled: bool) {
-        self.inner.set_ime_enabled(is_enabled);
+        if !self.ime.update(|wish| wish.enabled = is_enabled).held {
+            self.inner.set_ime_enabled(is_enabled);
+        }
     }
     fn set_ime_cursor_area(&self, x: f32, y: f32, width: f32, height: f32) {
-        self.inner.set_ime_cursor_area(x, y, width, height);
+        let area = Some([x, y, width, height]);
+        if !self.ime.update(|wish| wish.area = area).held {
+            self.inner.set_ime_cursor_area(x, y, width, height);
+        }
     }
     fn get_clipboard_text(&self) -> Result<String, blitz_traits::shell::ClipboardError> {
         self.inner.get_clipboard_text()
@@ -13386,11 +13439,20 @@ impl blitz_traits::shell::ShellProvider for DesktopShellProvider {
 }
 
 /// Put the desktop document's shell provider inside a [`DesktopShellProvider`], so its cursor
-/// is recorded into `wants` and every other shell call goes through unchanged.
+/// is recorded into `wants`, what it asks of the input method into `ime`, and every other shell
+/// call goes through unchanged.
 #[cfg(feature = "kuid-desktop")]
-fn wear_desktop_shell(doc: &mut blitz_dom::BaseDocument, wants: std::sync::Arc<ShellCursor>) {
+fn wear_desktop_shell(
+    doc: &mut blitz_dom::BaseDocument,
+    wants: std::sync::Arc<ShellCursor>,
+    ime: std::sync::Arc<ShellIme>,
+) {
     let inner = doc.shell_provider.clone();
-    doc.set_shell_provider(std::sync::Arc::new(DesktopShellProvider { inner, wants }));
+    doc.set_shell_provider(std::sync::Arc::new(DesktopShellProvider {
+        inner,
+        wants,
+        ime,
+    }));
 }
 
 /// The two platform calls a pointer's look is made of — winit's, named as a trait so the
@@ -14759,7 +14821,7 @@ fn panel_decor() -> &'static PanelDecor {
 //
 // The daemon raises a prompt on the pair this process already holds
 // (`KuidRequest::PromptRaise`), from the door of the verb that needs the person's answer —
-// today the landlord's drop — and the answer goes back up the same pair
+// or for the front door (`door.rs`) — and the answer goes back up the same pair
 // (`CompositorEvent::PromptAnswered`). The guest whose verb it was sees only that its verb
 // succeeded or did not (`TASK-the-platforms-prompts-are-a-compositor-layer-over-a-dimmed-desk`).
 
@@ -14894,6 +14956,11 @@ fn prompt_backdrop_with(
     })
 }
 
+/// The size of the window this process opens for itself, in logical pixels: the size a desk is
+/// taken to have where none is known ([`KuidApp::desktop_size`]).
+#[cfg(feature = "kuid-desktop")]
+const OWN_WINDOW: (u32, u32) = (1280, 800);
+
 /// **What the menubar's host slot says while a prompt is up**: who is asking. The platform —
 /// the question is its own, not the app whose verb raised it — in the consent artboard's words
 /// (`ui/ink/Consent.dc.html`). Drawn in the slot no guest can write ([`attribution_for`]).
@@ -14920,9 +14987,9 @@ struct PromptLayer {
 }
 
 /// **What a key or a press at the glass does to a prompt**: nothing yet, or an answer that ends
-/// it — what was typed, or `None` for declined.
+/// it, which is `None` for declined.
 #[cfg(feature = "kuid-desktop")]
-type PromptEnd = Option<Option<Held>>;
+type PromptEnd = Option<Option<PromptAnswer>>;
 
 /// winit's key, as the prompt reads it. With Ctrl held (Cmd, on macOS) a character is a
 /// shortcut and types nothing: V is the paste chord and every other one is ignored. Ctrl with
@@ -15035,44 +15102,30 @@ fn ime_requests(asked: Option<PromptIme>, wanted: PromptIme) -> Vec<winit::windo
         .collect()
 }
 
-/// The requests that end a prompt's hold on the input method. It is let go of, which drops
-/// what was being composed, and asked for again as blitz asks when the desk is `editing` a
-/// field of its own.
-#[cfg(feature = "kuid-desktop")]
-fn desk_ime_requests(editing: bool) -> Vec<winit::window::ImeRequest> {
-    use winit::window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData};
-    let enable = editing
-        .then(|| ImeEnableRequest::new(ImeCapabilities::new(), ImeRequestData::default()))
-        .flatten();
-    std::iter::once(ImeRequest::Disable)
-        .chain(enable.map(ImeRequest::Enable))
-        .collect()
-}
-
 /// **What was typed at a prompt that has ended is consumed**, and reaches neither the desk nor
 /// a guest nor the prompt that replaced it.
 ///
-/// Keys are consumed until every key that was down when the prompt ended is up, with any
-/// pressed meanwhile. An input method's events are consumed until it next says that it is
+/// A key that was down when the prompt ended is consumed until it is up, and no other key is. An input method's events are consumed until it next says that it is
 /// enabled or disabled, which it does before it composes anything new.
 #[cfg(feature = "kuid-desktop")]
 #[derive(Default)]
 struct Typing {
     down: std::collections::HashSet<winit::keyboard::PhysicalKey>,
-    swallow_keys: bool,
+    /// Which of them were down when a prompt ended.
+    swallowed: std::collections::HashSet<winit::keyboard::PhysicalKey>,
     swallow_ime: bool,
 }
 
 #[cfg(feature = "kuid-desktop")]
 impl Typing {
     fn prompt_ended(&mut self) {
-        self.swallow_keys = !self.down.is_empty();
+        self.swallowed.clone_from(&self.down);
         self.swallow_ime = true;
     }
 
     fn all_up(&mut self) {
         self.down.clear();
-        self.swallow_keys = false;
+        self.swallowed.clear();
     }
 
     /// Note `event`, which is the desktop window's, and say whether it is consumed.
@@ -15081,10 +15134,8 @@ impl Typing {
         match event {
             WindowEvent::KeyboardInput { event: ke, .. } => {
                 if ke.state == ElementState::Released {
-                    let consumed = self.swallow_keys;
                     self.down.remove(&ke.physical_key);
-                    self.swallow_keys &= !self.down.is_empty();
-                    return consumed;
+                    return self.swallowed.remove(&ke.physical_key);
                 }
                 // Pressed afresh while it is held to be down: its release was not delivered,
                 // and neither, it may be, was another's.
@@ -15092,7 +15143,7 @@ impl Typing {
                     self.all_up();
                 }
                 self.down.insert(ke.physical_key);
-                self.swallow_keys
+                self.swallowed.contains(&ke.physical_key)
             }
             // Releases are not delivered to a window without the keyboard, nor on every
             // platform while text is being composed.
@@ -15129,15 +15180,44 @@ impl PromptLayer {
         }
     }
 
-    /// What a key or a press asked for, as an answer. The act is nothing until the name is
+    /// What a key or a press asked for, as an answer. The act is nothing until the form is
     /// whole.
     fn end(&self, said: Said) -> PromptEnd {
+        if door::asks(&self.prompt) {
+            return door::answer(&self.prompt, &self.form, said).map(Some);
+        }
         match said {
             Said::Nothing => None,
-            Said::Decline => Some(None),
-            Said::Act => prompt_whole(&self.prompt, &self.form)
-                .then(|| self.form.field(0).map(|f| f.value().clone())),
+            Said::Decline | Said::Escape => Some(None),
+            Said::Act => prompt_whole(&self.prompt, &self.form).then(|| {
+                self.form
+                    .field(0)
+                    .map(|f| PromptAnswer::Typed(f.value().secret()))
+            }),
         }
+    }
+
+    /// Lay the document out at `size`, building it again only when the size, the appearance or
+    /// the form is not what it was built from.
+    fn lay_out(
+        &mut self,
+        size: (u32, u32),
+        scale: f32,
+        theme: Theme,
+        contrast: Contrast,
+        now: f64,
+    ) {
+        let key = (size, theme, contrast, self.form.revision());
+        if self.built.as_ref() == Some(&key) {
+            return;
+        }
+        // The recovery words are in it, or what a person has their control held to see.
+        let html = zeroize::Zeroizing::new(prompt_html(&self.prompt, &self.form, theme, contrast));
+        let mut doc = document_at(&html, size, scale);
+        doc.inner_mut().resolve(now);
+        self.doc = Some(doc);
+        self.built = Some(key);
+        self.raster.invalidate();
     }
 
     /// **A key, as [`prompt_key`] reads it** ([`Form::key`]). Every key is the prompt's while
@@ -15175,10 +15255,12 @@ fn prompt_expects(prompt: &kotton_wire::PlatformPrompt) -> &str {
     match prompt {
         kotton_wire::PlatformPrompt::DropTenant { pool, .. } => pool,
         kotton_wire::PlatformPrompt::RemoveOperator { name } => name,
+        _ => "",
     }
 }
 
-/// The field a prompt asks to be typed into: a name, drawn as it is typed.
+/// The field a prompt asks to be typed into: a name, drawn as it is typed. The front door's
+/// prompts have forms of their own ([`door::form`]).
 #[cfg(feature = "kuid-desktop")]
 fn prompt_form(prompt: &kotton_wire::PlatformPrompt) -> Form {
     let label = match prompt {
@@ -15186,6 +15268,7 @@ fn prompt_form(prompt: &kotton_wire::PlatformPrompt) -> Form {
         kotton_wire::PlatformPrompt::RemoveOperator { name } => {
             format!("Type {name} to remove them")
         }
+        door => return door::form(door),
     };
     Form::new(vec![Field::plain(label, prompt_expects(prompt), FIELD_MAX)])
 }
@@ -15224,6 +15307,8 @@ fn escaped(text: &str) -> String {
 /// `--consent-radius`, `--consent-shadow`, `--consent-well`, `--consent-btn-bg`,
 /// `--consent-deny-fg`, `--consent-danger` over `--color-danger-quiet` — the pair the shell's
 /// own destructive act wears. Every fact is escaped where it lands.
+///
+/// The front door's prompts are on a card of their own ([`door::html`]).
 #[cfg(feature = "kuid-desktop")]
 fn prompt_html(
     prompt: &kotton_wire::PlatformPrompt,
@@ -15256,6 +15341,7 @@ fn prompt_html(
                 format!("Remove {n}"),
             )
         }
+        door => return door::html(door, form, theme, contrast),
     };
     let whole = prompt_whole(prompt, form);
     let ring = |button: field::Focus| {
@@ -15291,15 +15377,7 @@ fn prompt_html(
          .well {{ display: flex; align-items: center; min-height: var(--space-8); box-sizing: border-box;\n\
            padding: var(--space-1) var(--space-3); border-radius: var(--radius-md);\n\
            background: var(--consent-well); font-family: var(--font-mono); }}\n\
-         .line {{ flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-all; }}\n\
-         .composing {{ text-decoration: underline; }}\n\
-         .show {{ margin-left: auto; padding-left: var(--space-3); font-family: var(--font-ui);\n\
-           font-size: var(--text-footnote); color: var(--color-text-secondary); }}\n\
-         .hint {{ color: var(--color-text-tertiary); }}\n\
-         .caret {{ display: inline-block; width: var(--border-hairline); height: 1.15em;\n\
-           margin-right: calc(-1 * var(--border-hairline)); vertical-align: text-bottom;\n\
-           background: var(--color-text); }}\n\
-         .hidden {{ background: transparent; }}\n\
+         {FIELD_STYLE}\
          .acts {{ display: flex; gap: var(--space-3); }}\n\
          .act {{ flex: 1; display: flex; align-items: center; justify-content: center;\n\
            min-height: var(--space-8); padding: var(--space-3) 0; border-radius: var(--radius-md);\n\
@@ -16122,6 +16200,8 @@ impl KuidApp {
             cursor: DesktopCursor::default(),
             frame_cue: None,
             shell_cursor: std::sync::Arc::default(),
+            shell_ime: std::sync::Arc::default(),
+            own_ground: None,
             attribution: None,
             attribution_name: String::new(),
             attribution_raster: SurfaceBuffer::new(),
@@ -16621,41 +16701,86 @@ impl KuidApp {
     }
 
     /// Send the person's answer to prompt `id` up the pair (`DEC-0081`).
-    fn answer_prompt(&self, id: u64, typed: Option<Held>) {
+    fn answer_prompt(&self, id: u64, answer: Option<PromptAnswer>) {
         let _ = self
             .background_tx
-            .send(BackgroundMsg::PromptAnswered { id, typed });
+            .send(BackgroundMsg::PromptAnswered { id, answer });
     }
 
-    /// The prompt that was up has ended, however it ended: what is still arriving of what was
-    /// typed at it is consumed ([`Typing`]), and the input method goes back to the desk's own
-    /// field when one has the focus ([`desk_ime_requests`]). When another prompt has taken its
-    /// place, that one asks for itself as it is drawn.
-    fn release_prompt_ime(&mut self) {
-        self.typing.prompt_ended();
-        self.prompt_ime = None;
+    /// Lay out the prompt that is up and ask the input method for what it needs, before its
+    /// first frame: a person may type as soon as the prompt has come.
+    fn ask_prompt_ime(&mut self) {
         let Some(wid) = self.desktop_window() else {
             return;
         };
-        let editing = self.prompt.is_none() && self.focused_editable(wid).is_some();
-        let Some(view) = self.inner.windows.get(&wid) else {
+        let (scale, now) = (self.desktop_scale(), self.clock());
+        let (desk_w, desk_h) = self.desktop_size();
+        let rect = prompt_rect_of(&self.composited, desk_w, desk_h);
+        let Some(p) = self.prompt.as_mut() else {
             return;
         };
-        for request in desk_ime_requests(editing) {
-            let _ = view.window.request_ime_update(request);
+        let size = viewport_of(rect, scale);
+        p.lay_out(size, scale, self.theme, self.contrast, now);
+        let wanted = p.ime(rect.origin());
+        if let Some(view) = self.inner.windows.get(&wid) {
+            for request in ime_requests(self.prompt_ime, wanted) {
+                let _ = view.window.request_ime_update(request);
+            }
         }
+        self.prompt_ime = Some(wanted);
     }
 
-    /// End the prompt that is up with `typed` — the answer goes up, the layer comes down.
-    fn end_prompt(&mut self, typed: Option<Held>) {
+    /// Open the window for a question that came with no desk open, as the front door's do: it
+    /// shows the ground, and the desk opens in it. Light the first time, as the desk is at every
+    /// start, and after that as the last desk was.
+    fn open_own_ground(&mut self, event_loop: &dyn winit::event_loop::ActiveEventLoop) {
+        let theme = match the_screen(&self.inner.windows) {
+            Some(_) => self.theme,
+            None => Theme::Light,
+        };
+        let handle = SurfaceHandle::mint();
+        self.own_ground = Some(handle);
+        let ground = ground_document(theme, self.contrast);
+        self.show_background(handle, ground, "Kotton", OWN_WINDOW, event_loop);
+        self.refresh_appearance();
+    }
+
+    /// The prompt that was up has ended, however it ended: what is still arriving of what was
+    /// typed at it is consumed ([`Typing`]), and the input method goes back to the desk as it
+    /// last asked for it ([`hand_back_ime`]) if a field of its own still has the focus. When
+    /// another prompt has taken its place, that one asks for itself ([`Self::ask_prompt_ime`]).
+    fn release_prompt_ime(&mut self) {
+        self.typing.prompt_ended();
+        self.prompt_ime = None;
+        let mut wish = ImeWish::default();
+        let wid = self.desktop_window();
+        if self.prompt.is_none() {
+            wish = self.shell_ime.let_go();
+            wish.enabled &= wid.is_some_and(|wid| self.focused_editable(wid).is_some());
+        }
+        let Some(view) = wid.and_then(|wid| self.inner.windows.get(&wid)) else {
+            return;
+        };
+        if self.prompt.is_some() {
+            let _ = view
+                .window
+                .request_ime_update(winit::window::ImeRequest::Disable);
+            return;
+        }
+        let shell = view.doc.inner().shell_provider.clone();
+        hand_back_ime(&*shell, wish);
+    }
+
+    /// End the prompt that is up with `answer` — the answer goes up, the layer comes down.
+    fn end_prompt(&mut self, answer: Option<PromptAnswer>) {
         if let Some(p) = self.prompt.take() {
             self.release_prompt_ime();
             tracing::info!(
                 id = p.id,
-                answered = typed.is_some(),
+                answered = answer.is_some(),
                 "kuid: the prompt was answered"
             );
-            self.answer_prompt(p.id, typed);
+            self.answer_prompt(p.id, answer);
             self.request_desktop_redraw();
         }
     }
@@ -17565,8 +17690,8 @@ impl KuidApp {
             .find(|(_, wid)| **wid == window_id)
             .map(|(handle, _)| *handle)
         {
-            Some(handle) => handle,
-            None => return,
+            Some(handle) if Some(handle) != self.own_ground => handle,
+            _ => return,
         };
 
         let shift = self.modifiers.shift_key();
@@ -18140,16 +18265,7 @@ impl KuidApp {
             let prompt_rect = prompt_rect_of(&self.composited, w as f64 / scale, h as f64 / scale);
             if let Some(p) = self.prompt.as_mut() {
                 let size = viewport_of(prompt_rect, scale as f32);
-                let key = (size, theme, contrast, p.form.revision());
-                if p.built.as_ref() != Some(&key) {
-                    p.doc = Some(document_at(
-                        &prompt_html(&p.prompt, &p.form, theme, contrast),
-                        size,
-                        scale as f32,
-                    ));
-                    p.built = Some(key);
-                    p.raster.invalidate();
-                }
+                p.lay_out(size, scale as f32, theme, contrast, now);
                 if p.raster.is_stale() {
                     if let Some(doc) = p.doc.as_mut() {
                         doc.inner_mut().resolve(now);
@@ -18319,6 +18435,85 @@ impl KuidApp {
         true
     }
 
+    /// Show `doc` in the screen's window under `handle`, opening the window if none stands, and
+    /// make it the desktop. For a `Background` the daemon opened, and for this process's own
+    /// ground ([`Self::open_own_ground`]).
+    fn show_background(
+        &mut self,
+        handle: SurfaceHandle,
+        doc: Box<dyn blitz_dom::Document>,
+        title: &str,
+        (width, height): (u32, u32),
+        event_loop: &dyn winit::event_loop::ActiveEventLoop,
+    ) -> winit::window::WindowId {
+        // The work on the window is `background_opens`; this keeps what needs
+        // `self` — the window it builds when none stands, the focus, the desktop's
+        // buffers and the deferred patches. Disjoint fields, so the builder can read
+        // the proxy and set the frame clock while the maps are held.
+        let (proxy, frame_interval) = (&self.proxy, &mut self.frame_interval);
+        let (shell_cursor, shell_ime) = (&self.shell_cursor, &self.shell_ime);
+        let window_id = background_opens(
+            handle,
+            doc,
+            &mut self.inner.windows,
+            &mut self.app_windows,
+            |doc| {
+                let mut view = first_screen_window(
+                    doc,
+                    title,
+                    width,
+                    height,
+                    event_loop,
+                    proxy,
+                    frame_interval,
+                );
+                // **Kuid is the one writer of this window's cursor**
+                // (`TASK-the-pointer-vanishes-over-a-window`). At the window's birth
+                // rather than on first use: this is the only window the desktop ever
+                // has, and `View::replace_document` carries the provider to every
+                // later document shown in it.
+                wear_desktop_shell(
+                    &mut view.doc.inner_mut(),
+                    std::sync::Arc::clone(shell_cursor),
+                    std::sync::Arc::clone(shell_ime),
+                );
+                view
+            },
+        );
+        // Request keyboard focus so the user can type immediately
+        // without having to click the window first — on the first window and on a
+        // re-bound one alike.
+        if let Some(view) = self.inner.windows.get(&window_id) {
+            view.window.focus_window();
+        }
+        // Whichever `Background` opened most recently *is* the
+        // desktop. A relaunched shell mints a new handle, so this is how
+        // composited layers follow it — exactly what re-inserting under the same
+        // `app_id` key used to do.
+        //
+        // **And it is where the last desktop's buffers are given up**, which is
+        // the other half of the layers following: they follow with their
+        // *documents*, not with the pixels the last desktop drew. See
+        // [`Self::set_desktop`]. On the relaunch path they were already given up
+        // by the old `Background`'s `Close`, and this releases nothing twice.
+        //
+        // **A reused handle is still closed out first.** Until 2026-09-24 a
+        // `Background` opening always built a new window and a new device above,
+        // so a handle that was already the desktop would have read as no change
+        // while every buffer belonged to a device that was gone — the panic
+        // `desktop_became` names, silently. The window no longer changes here, so
+        // that reason is gone; what remains is that `background_opens` has just
+        // replaced the window's document, and a base buffer that read as drawn would
+        // be the *last* document's pixels under the new one. Closing the handle out
+        // releases it, and the open proceeds as the fresh document it is.
+        if self.desktop == Some(handle) {
+            tracing::warn!(surface = %handle, "kuid: a Background reopened under the live desktop's handle");
+            self.set_desktop(None);
+        }
+        self.set_desktop(Some(handle));
+        window_id
+    }
+
     fn handle_kuid_event(
         &mut self,
         event: KuidEvent,
@@ -18366,71 +18561,9 @@ impl KuidApp {
                     "<html><body></body></html>",
                     crate::fonts::config(),
                 ));
-                // The work on the window is `background_opens`; this arm keeps what needs
-                // `self` — the window it builds when none stands, the focus, the desktop's
-                // buffers and the deferred patches. Disjoint fields, so the builder can read
-                // the proxy and set the frame clock while the maps are held.
-                let (proxy, frame_interval, shell_cursor) =
-                    (&self.proxy, &mut self.frame_interval, &self.shell_cursor);
-                let window_id = background_opens(
-                    handle,
-                    doc,
-                    &mut self.inner.windows,
-                    &mut self.app_windows,
-                    |doc| {
-                        let mut view = first_screen_window(
-                            doc,
-                            &name,
-                            width,
-                            height,
-                            event_loop,
-                            proxy,
-                            frame_interval,
-                        );
-                        // **Kuid is the one writer of this window's cursor**
-                        // (`TASK-the-pointer-vanishes-over-a-window`). At the window's birth
-                        // rather than on first use: this is the only window the desktop ever
-                        // has, and `View::replace_document` carries the provider to every
-                        // later document shown in it.
-                        wear_desktop_shell(
-                            &mut view.doc.inner_mut(),
-                            std::sync::Arc::clone(shell_cursor),
-                        );
-                        view
-                    },
-                );
-                // Request keyboard focus so the user can type immediately
-                // without having to click the window first — on the first window and on a
-                // re-bound one alike.
-                if let Some(view) = self.inner.windows.get(&window_id) {
-                    view.window.focus_window();
-                }
+                let window_id =
+                    self.show_background(handle, doc, &name, (width, height), event_loop);
                 tracing::info!(surface = %handle, "kuid: opened the desktop surface");
-                // Whichever `Background` opened most recently *is* the
-                // desktop. A relaunched shell mints a new handle, so this is how
-                // composited layers follow it — exactly what re-inserting under the same
-                // `app_id` key used to do.
-                //
-                // **And it is where the last desktop's buffers are given up**, which is
-                // the other half of the layers following: they follow with their
-                // *documents*, not with the pixels the last desktop drew. See
-                // [`Self::set_desktop`]. On the relaunch path they were already given up
-                // by the old `Background`'s `Close`, and this releases nothing twice.
-                //
-                // **A reused handle is still closed out first.** Until 2026-09-24 a
-                // `Background` opening always built a new window and a new device above,
-                // so a handle that was already the desktop would have read as no change
-                // while every buffer belonged to a device that was gone — the panic
-                // `desktop_became` names, silently. The window no longer changes here, so
-                // that reason is gone; what remains is that `background_opens` has just
-                // replaced the window's document, and a base buffer that read as drawn would
-                // be the *last* document's pixels under the new one. Closing the handle out
-                // releases it, and the open proceeds as the fresh document it is.
-                if self.desktop == Some(handle) {
-                    tracing::warn!(surface = %handle, "kuid: a Background reopened under the live desktop's handle");
-                    self.set_desktop(None);
-                }
-                self.set_desktop(Some(handle));
 
                 // Replay any patches that arrived before the window existed.
                 // Preserving insertion order matters: a 0x01 CSS preamble must
@@ -18723,6 +18856,10 @@ impl KuidApp {
             // up is answered *declined* before the new one replaces it, so no asker is left
             // waiting on a question the desk no longer shows.
             KuidEvent::Prompt { id, prompt } => {
+                if self.desktop_window().is_none() {
+                    self.open_own_ground(event_loop);
+                }
+                self.shell_ime.hold();
                 if let Some(old) = self.prompt.replace(PromptLayer::new(id, prompt)) {
                     self.release_prompt_ime();
                     self.answer_prompt(old.id, None);
@@ -18731,6 +18868,7 @@ impl KuidApp {
                 // Whatever the pointer was doing to a window, it stops: the desk is the
                 // prompt's now.
                 self.end_drag();
+                self.ask_prompt_ime();
                 self.request_desktop_redraw();
             }
             KuidEvent::PromptWithdraw { id } => {
@@ -19113,8 +19251,18 @@ impl winit::application::ApplicationHandler for KuidApp {
 
         // **While the platform is asking, the desk's input is the prompt's** (`DEC-0081`) —
         // before any layer, frame control or the shell sees it.
-        if Some(window_id) == self.desktop_window() && self.prompt_takes(&event) {
-            return;
+        if Some(window_id) == self.desktop_window() {
+            let last = self
+                .prompt
+                .as_ref()
+                .is_some_and(|p| matches!(p.prompt, kotton_wire::PlatformPrompt::NoDesk));
+            if self.prompt_takes(&event) {
+                // It says that the window closes, and there is nothing to show in it.
+                if last && self.prompt.is_none() {
+                    close_requested(self, event_loop);
+                }
+                return;
+            }
         }
 
         // Pointer input over a composited guest (compositor/05) drives that layer's
@@ -19546,7 +19694,7 @@ mod reach_tests {
     /// was given.
     #[test]
     fn kuid_serves_the_channel_it_is_handed() {
-        let read = offenders(&needle(&["read_frame::<", "KuidRequest"]));
+        let read = offenders(&needle(&["read_frame_within::<", "KuidRequest"]));
         let served = offenders(&needle(&["serve_inherited::<", "KuidRequest"]));
         assert!(
             !read.is_empty() || !served.is_empty(),
@@ -27736,14 +27884,11 @@ mod the_channel_closing {
                 reason: "x".repeat(bytes),
             })
         };
-        let around = encoded_len(&error(0));
-        let at_the_ceiling = error(kotton_ipc::MAX_FRAME_LEN - around);
-        let over = error(kotton_ipc::MAX_FRAME_LEN - around + 1);
-        assert_eq!(encoded_len(&at_the_ceiling), kotton_ipc::MAX_FRAME_LEN);
-        assert_eq!(
-            encoded_len(&at_the_ceiling),
-            serde_json::to_vec(&at_the_ceiling).unwrap().len()
-        );
+        let len = |msg: &FromCompositor| serde_json::to_vec(msg).unwrap().len();
+        let around = len(&error(0));
+        let at_the_ceiling = error(MAX_KUID_FRAME_LEN - around);
+        let over = error(MAX_KUID_FRAME_LEN - around + 1);
+        assert_eq!(len(&at_the_ceiling), MAX_KUID_FRAME_LEN);
 
         let queue = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
         let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -27761,7 +27906,7 @@ mod the_channel_closing {
         ));
         assert_eq!(
             written.lock().unwrap().len(),
-            4 + kotton_ipc::MAX_FRAME_LEN,
+            4 + MAX_KUID_FRAME_LEN,
             "one frame, and it is the one that fits"
         );
         assert!(queue.lock().unwrap().is_empty(), "the compositor stays up");
@@ -27898,9 +28043,10 @@ mod leaving_the_runtime {
 
     impl TornDownBeforeLeaving for App {
         fn tear_down_for_exit(&mut self) {
-            let _ = self
-                .background_tx
-                .send(BackgroundMsg::PromptAnswered { id: 7, typed: None });
+            let _ = self.background_tx.send(BackgroundMsg::PromptAnswered {
+                id: 7,
+                answer: None,
+            });
         }
         fn leaving_because(&mut self, why: Leaving) {
             leaving_because(&self.why, &self.background_tx, why);
@@ -27995,7 +28141,10 @@ mod leaving_the_runtime {
             matches!(
                 events[..],
                 [
-                    FromCompositor::Event(CompositorEvent::PromptAnswered { id: 7, typed: None }),
+                    FromCompositor::Event(CompositorEvent::PromptAnswered {
+                        id: 7,
+                        answer: None
+                    }),
                     ..,
                     FromCompositor::Event(CompositorEvent::QuitRequested)
                 ]
@@ -28059,7 +28208,8 @@ mod leaving_the_runtime {
     /// that is not a request.
     #[test]
     fn a_refused_frame_leaves_with_2() {
-        for said in [&[0xff; 8][..], b"\x02\0\0\0{}"] {
+        let over = u32::try_from(MAX_KUID_FRAME_LEN + 1).unwrap().to_le_bytes();
+        for said in [&over[..], b"\x02\0\0\0{}"] {
             let why = reason_after(said);
             assert_eq!(why, Leaving::Refused);
             let (_daemon, ours) = UnixStream::pair().expect("a socket pair");
@@ -29400,7 +29550,7 @@ mod pointer_moves_into_layers {
         shell.inner_mut().set_shell_provider(blitz.clone());
         // The installer the `Background` arm runs on the view `first_screen_window` returns,
         // over what blitz installed.
-        wear_desktop_shell(&mut shell.inner_mut(), wants.clone());
+        wear_desktop_shell(&mut shell.inner_mut(), wants.clone(), Arc::default());
         shell.inner_mut().resolve(0.0);
 
         let window = Pointer {
@@ -29861,6 +30011,276 @@ mod layer_media_queries {
     }
 }
 
+/// **A prompt in the app itself**: events go in at [`KuidApp::window_event`] and
+/// [`KuidApp::handle_kuid_event`], and what the daemon would be told comes out. There is no
+/// window behind it, so what is asked of one goes nowhere.
+#[cfg(all(test, feature = "kuid-desktop"))]
+mod prompt_in_the_app {
+    use super::*;
+    use kotton_wire::ipc::types::InputEventPayload;
+    use kotton_wire::ipc::SecretText;
+    use kotton_wire::PlatformPrompt;
+    use winit::application::ApplicationHandler as _;
+    use winit::event::{ElementState, Ime, WindowEvent};
+    use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+    use winit::keyboard::{Key, KeyCode, NamedKey};
+    use winit::window::WindowId;
+
+    #[derive(Debug)]
+    struct NoWake;
+    impl winit::event_loop::EventLoopProxyProvider for NoWake {
+        fn wake_up(&self) {}
+    }
+
+    /// An event loop that can only be asked to end.
+    #[derive(Debug, Default)]
+    struct Loop {
+        exited: std::cell::Cell<bool>,
+    }
+    impl ActiveEventLoop for Loop {
+        fn create_proxy(&self) -> EventLoopProxy {
+            unreachable!()
+        }
+        fn create_window(
+            &self,
+            _: winit::window::WindowAttributes,
+        ) -> Result<Box<dyn winit::window::Window>, winit::error::RequestError> {
+            unreachable!()
+        }
+        fn create_custom_cursor(
+            &self,
+            _: winit::cursor::CustomCursorSource,
+        ) -> Result<winit::cursor::CustomCursor, winit::error::RequestError> {
+            unreachable!()
+        }
+        fn available_monitors(&self) -> Box<dyn Iterator<Item = winit::monitor::MonitorHandle>> {
+            unreachable!()
+        }
+        fn primary_monitor(&self) -> Option<winit::monitor::MonitorHandle> {
+            unreachable!()
+        }
+        fn listen_device_events(&self, _: winit::event_loop::DeviceEvents) {}
+        fn system_theme(&self) -> Option<winit::window::Theme> {
+            None
+        }
+        fn set_control_flow(&self, _: ControlFlow) {}
+        fn control_flow(&self) -> ControlFlow {
+            ControlFlow::Wait
+        }
+        fn exit(&self) {
+            self.exited.set(true);
+        }
+        fn exiting(&self) -> bool {
+            self.exited.get()
+        }
+        fn owned_display_handle(&self) -> winit::event_loop::OwnedDisplayHandle {
+            unreachable!()
+        }
+        fn rwh_06_handle(&self) -> &dyn winit::raw_window_handle::HasDisplayHandle {
+            unreachable!()
+        }
+    }
+
+    struct Desk {
+        app: KuidApp,
+        events: Loop,
+        said: tokio::sync::mpsc::UnboundedReceiver<BackgroundMsg>,
+    }
+
+    impl Desk {
+        /// The app with a desktop open, bound to a window that is not there.
+        fn new() -> Self {
+            let (proxy, shell_events) =
+                blitz_shell::BlitzShellProxy::new(EventLoopProxy::new(std::sync::Arc::new(NoWake)));
+            let (background_tx, said) = tokio::sync::mpsc::unbounded_channel();
+            let mut app = KuidApp::new(
+                proxy,
+                Default::default(),
+                background_tx,
+                shell_events,
+                Why::default(),
+            );
+            let handle = SurfaceHandle::mint();
+            app.app_windows.insert(handle, WindowId::from_raw(1));
+            app.set_desktop(Some(handle));
+            Self {
+                app,
+                events: Loop::default(),
+                said,
+            }
+        }
+
+        fn raise(&mut self, id: u64, prompt: PlatformPrompt) {
+            self.app
+                .handle_kuid_event(KuidEvent::Prompt { id, prompt }, &self.events);
+        }
+
+        fn event(&mut self, event: WindowEvent) {
+            self.app
+                .window_event(&self.events, WindowId::from_raw(1), event);
+        }
+
+        fn key(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
+            let logical = match code {
+                KeyCode::Enter => Key::Named(NamedKey::Enter),
+                KeyCode::Tab => Key::Named(NamedKey::Tab),
+                _ => Key::Character("x".into()),
+            };
+            self.event(WindowEvent::KeyboardInput {
+                device_id: None,
+                event: winit::event::KeyEvent {
+                    physical_key: code.into(),
+                    logical_key: logical.clone(),
+                    text: None,
+                    location: winit::keyboard::KeyLocation::Standard,
+                    state,
+                    repeat,
+                    text_with_all_modifiers: None,
+                    key_without_modifiers: logical,
+                },
+                is_synthetic: false,
+            });
+        }
+
+        fn typed(&mut self, codes: &[KeyCode]) {
+            for code in codes {
+                self.key(*code, ElementState::Pressed, false);
+                self.key(*code, ElementState::Released, false);
+            }
+        }
+
+        /// What the daemon would be told next: the answer to a prompt.
+        fn answered(&mut self) -> Option<(u64, Option<PromptAnswer>)> {
+            match self.said.try_recv().ok()? {
+                BackgroundMsg::PromptAnswered { id, answer } => Some((id, answer)),
+                _ => panic!("something other than an answer was said"),
+            }
+        }
+
+        fn says_nothing(&mut self) -> bool {
+            self.said.try_recv().is_err()
+        }
+    }
+
+    fn unlock() -> PlatformPrompt {
+        PlatformPrompt::Unlock {
+            name: "Ana".into(),
+            refused: None,
+        }
+    }
+
+    /// **The key that answers a prompt is not the desk's while it is down, and every other key
+    /// is the desk's at once.** So is the input method's text, once it has said that it began.
+    #[test]
+    fn what_was_typed_at_a_prompt_stays_with_it_and_the_next_key_is_the_desks() {
+        use ElementState::{Pressed, Released};
+        let mut desk = Desk::new();
+        desk.raise(3, unlock());
+        desk.typed(&[KeyCode::KeyX]);
+        desk.key(KeyCode::Enter, Pressed, false);
+        let typed = PromptAnswer::Typed(SecretText::new("x"));
+        assert_eq!(desk.answered(), Some((3, Some(typed))));
+        assert!(desk.app.prompt.is_none());
+
+        desk.key(KeyCode::Enter, Pressed, true);
+        desk.event(WindowEvent::Ime(Ime::Commit("x".to_owned())));
+        assert!(desk.says_nothing(), "what is still arriving is consumed");
+        desk.key(KeyCode::KeyX, Pressed, false);
+        assert!(matches!(
+            desk.said.try_recv(),
+            Ok(BackgroundMsg::Input {
+                event: InputEventPayload::Key { .. },
+                ..
+            })
+        ));
+
+        // The app drops a window that is not there after any event it passes on.
+        let mut desk = Desk::new();
+        desk.raise(3, unlock());
+        desk.typed(&[KeyCode::KeyX]);
+        desk.key(KeyCode::Enter, Pressed, false);
+        desk.answered().expect("an answer");
+        desk.key(KeyCode::Enter, Released, false);
+        assert!(desk.says_nothing(), "its release is consumed");
+        desk.key(KeyCode::Enter, Pressed, false);
+        assert!(!desk.says_nothing(), "and it is the desk's again");
+    }
+
+    /// **A prompt that takes another's place takes none of the keys still down.**
+    #[test]
+    fn a_key_held_from_one_prompt_does_not_answer_the_next() {
+        use ElementState::Pressed;
+        let mut desk = Desk::new();
+        desk.raise(1, PlatformPrompt::RecoveryOffer);
+        desk.typed(&[KeyCode::Tab, KeyCode::Tab]);
+        desk.key(KeyCode::Enter, Pressed, false);
+        assert_eq!(desk.answered(), Some((1, Some(PromptAnswer::Now))));
+        let words = SecretText::new("amber basket candle");
+        desk.raise(2, PlatformPrompt::RecoveryWords { words });
+        desk.typed(&[KeyCode::Tab]);
+        desk.key(KeyCode::Enter, Pressed, true);
+        assert!(desk.says_nothing());
+        desk.key(KeyCode::Enter, ElementState::Released, false);
+        desk.key(KeyCode::Enter, Pressed, false);
+        assert_eq!(desk.answered(), Some((2, Some(PromptAnswer::Seen))));
+        assert!(desk.app.prompt.is_none(), "the words went with the prompt");
+    }
+
+    /// **The input method is asked for what a prompt needs as the prompt comes**, before a frame
+    /// is drawn, and is the desk's again when it ends and not when another takes its place.
+    #[test]
+    fn a_prompt_holds_the_input_method_from_its_arrival_to_its_end() {
+        let mut desk = Desk::new();
+        let held = |desk: &Desk| desk.app.shell_ime.update(|_| ()).held;
+        assert!(!held(&desk));
+        desk.raise(1, PlatformPrompt::Welcome { refused: None });
+        assert!(held(&desk));
+        assert!(matches!(
+            desk.app.prompt_ime,
+            Some(PromptIme::On {
+                prompt: 1,
+                field: 0,
+                ..
+            })
+        ));
+        desk.raise(2, unlock());
+        assert_eq!(desk.answered(), Some((1, None)));
+        assert!(held(&desk));
+        assert_eq!(desk.app.prompt_ime, Some(PromptIme::Off));
+        desk.app
+            .handle_kuid_event(KuidEvent::PromptWithdraw { id: 2 }, &desk.events);
+        assert!(!held(&desk));
+        assert_eq!(desk.app.prompt_ime, None);
+    }
+
+    /// **The prompt that says the window will close closes it**, once it is answered: the answer
+    /// goes first, and then the news that the person closed the window.
+    #[test]
+    fn the_missing_desks_button_closes_the_window() {
+        let mut desk = Desk::new();
+        desk.raise(9, PlatformPrompt::NoDesk);
+        desk.typed(&[KeyCode::KeyX, KeyCode::Enter]);
+        assert!(desk.says_nothing() && !desk.events.exiting());
+        desk.typed(&[KeyCode::Tab]);
+        desk.key(KeyCode::Enter, ElementState::Pressed, false);
+        assert_eq!(desk.answered(), Some((9, Some(PromptAnswer::Seen))));
+        assert!(matches!(desk.said.try_recv(), Ok(BackgroundMsg::Quit)));
+        assert!(desk.events.exiting());
+        assert_eq!(desk.app.why.get(), Some(&Leaving::Closed));
+    }
+
+    /// Nothing typed on the ground this process opened for itself is sent: no app has it.
+    #[test]
+    fn what_is_typed_on_kuids_own_ground_is_sent_nowhere() {
+        let mut desk = Desk::new();
+        desk.app.own_ground = desk.app.desktop;
+        desk.key(KeyCode::KeyX, ElementState::Pressed, false);
+        let told = std::iter::from_fn(|| desk.said.try_recv().ok())
+            .any(|msg| matches!(msg, BackgroundMsg::Input { .. }));
+        assert!(!told);
+    }
+}
+
 /// **The platform's prompt layer, in the part a machine with no adapter can prove on either
 /// build** (`DEC-0081`, `TASK-the-platforms-prompts-are-a-compositor-layer-over-a-dimmed-desk`):
 /// the dim's tokens, where the layer lies, what a key and a press do to it, and where a
@@ -29885,6 +30305,10 @@ mod prompt_layer {
         let mut form = prompt_form(prompt);
         form.key(&PromptKey::Text(text.into()));
         form
+    }
+
+    fn typed_back(name: &str) -> PromptAnswer {
+        PromptAnswer::Typed(kotton_wire::ipc::SecretText::new(name))
     }
 
     fn typed_into(layer: &PromptLayer) -> &str {
@@ -30178,7 +30602,7 @@ mod prompt_layer {
             "sam",
             "a control character and a named key type nothing"
         );
-        assert_eq!(p.key(named(NamedKey::Enter)), Some(Some("sam".into())));
+        assert_eq!(p.key(named(NamedKey::Enter)), Some(Some(typed_back("sam"))));
         assert_eq!(
             p.key(named(NamedKey::Escape)),
             Some(None),
@@ -30223,7 +30647,7 @@ mod prompt_layer {
             asking.key(PromptKey::Text(k.into()));
         }
         build(&mut asking);
-        assert_eq!(asking.press(act.0, act.1), Some(Some("sam".into())));
+        assert_eq!(asking.press(act.0, act.1), Some(Some(typed_back("sam"))));
         assert_eq!(
             asking.press(2.0, 2.0),
             None,
@@ -30234,7 +30658,10 @@ mod prompt_layer {
         asking.key(named(NamedKey::Tab));
         assert_eq!(asking.key(named(NamedKey::Enter)), Some(None));
         asking.key(named(NamedKey::Tab));
-        assert_eq!(asking.key(named(NamedKey::Enter)), Some(Some("sam".into())));
+        assert_eq!(
+            asking.key(named(NamedKey::Enter)),
+            Some(Some(typed_back("sam")))
+        );
     }
 
     /// **A shortcut types nothing**, V is the paste chord, and AltGr is not a shortcut.
@@ -30274,8 +30701,7 @@ mod prompt_layer {
     }
 
     /// **The window is asked for composed text while a field has the focus**, told where the
-    /// caret is when it moves, asked afresh for another field, and let go of on a button. A
-    /// prompt answered from that button gives the input method back to the desk's field.
+    /// caret is when it moves, asked afresh for another field, and let go of on a button.
     #[test]
     fn the_input_method_is_asked_for_while_a_field_has_the_focus() {
         use winit::window::{ImeHint, ImePurpose, ImeRequest};
@@ -30336,14 +30762,52 @@ mod prompt_layer {
             [ImeRequest::Disable]
         ));
         assert_eq!(p.key(PromptKey::Enter), Some(None));
-        assert!(matches!(
-            desk_ime_requests(true)[..],
-            [ImeRequest::Disable, ImeRequest::Enable(_)]
-        ));
-        assert!(matches!(
-            desk_ime_requests(false)[..],
-            [ImeRequest::Disable]
-        ));
+    }
+
+    /// What reaches the window of what is asked of the input method.
+    #[derive(Default)]
+    struct Asked(std::sync::Mutex<Vec<String>>);
+
+    impl blitz_traits::shell::ShellProvider for Asked {
+        fn set_ime_enabled(&self, on: bool) {
+            self.0.lock().unwrap().push(format!("enabled {on}"));
+        }
+        fn set_ime_cursor_area(&self, x: f32, _: f32, _: f32, _: f32) {
+            self.0.lock().unwrap().push(format!("area {x}"));
+        }
+    }
+
+    /// **While a prompt is up nothing the desk asks of the input method reaches the window**,
+    /// and what it asked for last is asked for when the prompt ends.
+    #[test]
+    fn the_desks_wish_for_the_input_method_waits_for_the_prompt() {
+        use blitz_traits::shell::ShellProvider as _;
+        let window = std::sync::Arc::new(Asked::default());
+        let ime = std::sync::Arc::new(ShellIme::default());
+        let shell = DesktopShellProvider {
+            inner: window.clone(),
+            wants: Default::default(),
+            ime: ime.clone(),
+        };
+        let heard = || std::mem::take(&mut *window.0.lock().unwrap());
+        shell.set_ime_enabled(true);
+        shell.set_ime_cursor_area(1.0, 0.0, 0.0, 0.0);
+        assert_eq!(heard(), ["enabled true", "area 1"]);
+
+        ime.hold();
+        shell.set_ime_enabled(false);
+        shell.set_ime_enabled(true);
+        shell.set_ime_cursor_area(2.0, 0.0, 0.0, 0.0);
+        assert_eq!(heard(), [""; 0]);
+        hand_back_ime(&shell, ime.let_go());
+        assert_eq!(heard(), ["enabled false", "enabled true", "area 2"]);
+
+        ime.hold();
+        shell.set_ime_enabled(false);
+        hand_back_ime(&shell, ime.let_go());
+        assert_eq!(heard(), ["enabled false"]);
+        shell.set_ime_enabled(true);
+        assert_eq!(heard(), ["enabled true"]);
     }
 
     /// **A masked field has no input method**: it is let go of even when the prompt had asked
@@ -30407,57 +30871,55 @@ mod prompt_layer {
         }
     }
 
-    /// **A key held as a prompt ends does not reach the desk**, nor one pressed before it is
-    /// up; the next fresh press does. The key that answered the prompt is such a key.
+    /// **A key held as a prompt ends does not reach the desk** until it is up, and every other
+    /// key does. The key that answered the prompt is such a key.
     #[test]
     fn a_key_held_as_a_prompt_ended_is_consumed_until_it_is_up() {
         use ElementState::{Pressed, Released};
         let mut typing = Typing::default();
         assert!(!typing.consumes(&key_event(KeyCode::KeyS, Pressed, false)));
         typing.prompt_ended();
-        for (code, state, repeat) in [
-            (KeyCode::KeyS, Pressed, true),
-            (KeyCode::KeyA, Pressed, false),
-            (KeyCode::KeyS, Released, false),
-            (KeyCode::KeyA, Pressed, true),
-            (KeyCode::KeyA, Released, false),
+        for (code, state, repeat, consumed) in [
+            (KeyCode::KeyS, Pressed, true, true),
+            (KeyCode::KeyA, Pressed, false, false),
+            (KeyCode::KeyS, Released, false, true),
+            (KeyCode::KeyA, Pressed, true, false),
+            (KeyCode::KeyA, Released, false, false),
+            (KeyCode::KeyS, Pressed, false, false),
+            (KeyCode::KeyS, Released, false, false),
         ] {
             let event = key_event(code, state, repeat);
-            assert!(typing.consumes(&event), "{event:?}");
+            assert_eq!(typing.consumes(&event), consumed, "{event:?}");
         }
-        assert!(!typing.consumes(&key_event(KeyCode::KeyA, Pressed, false)));
-        assert!(!typing.consumes(&key_event(KeyCode::KeyA, Released, false)));
-
-        typing.prompt_ended();
-        assert!(
-            !typing.consumes(&key_event(KeyCode::KeyA, Pressed, false)),
-            "no key was down"
-        );
     }
 
-    /// **A release that is never delivered does not leave the desk without a keyboard**: the
-    /// window losing the keyboard, that key pressed again, and text being composed each end it.
+    /// **A release that is never delivered does not leave the desk without that key**: the
+    /// window losing the keyboard, a key pressed again, and text being composed each end it, for
+    /// every key that was held.
     #[test]
     fn a_release_that_never_came_does_not_hold_the_keyboard() {
         use ElementState::Pressed;
         let s = key_event(KeyCode::KeyS, Pressed, false);
         let a = key_event(KeyCode::KeyA, Pressed, false);
         let composing = WindowEvent::Ime(Ime::Preedit("sa".to_owned(), None));
+        let held = || {
+            let mut typing = Typing::default();
+            typing.consumes(&s);
+            typing.consumes(&a);
+            typing
+        };
 
-        let mut typing = Typing::default();
-        typing.consumes(&s);
+        let mut typing = held();
         typing.prompt_ended();
         assert!(!typing.consumes(&WindowEvent::Focused(false)));
         assert!(!typing.consumes(&a));
 
-        let mut typing = Typing::default();
-        typing.consumes(&s);
+        let mut typing = held();
         typing.prompt_ended();
         assert!(!typing.consumes(&s));
         assert!(!typing.consumes(&a));
 
-        let mut typing = Typing::default();
-        typing.consumes(&s);
+        let mut typing = held();
         assert!(!typing.consumes(&composing));
         typing.prompt_ended();
         assert!(!typing.consumes(&a));
@@ -30490,7 +30952,7 @@ mod prompt_layer {
             }
         }
         assert_eq!(typed_into(&p), "sam");
-        assert_eq!(p.key(PromptKey::Enter), Some(Some("sam".into())));
+        assert_eq!(p.key(PromptKey::Enter), Some(Some(typed_back("sam"))));
         assert_eq!(
             typed_at_prompt(&WindowEvent::RedrawRequested, ModifiersState::empty()),
             None,
@@ -30528,7 +30990,7 @@ mod prompt_layer {
         for ch in ["A", "n", "a"] {
             layer.key(PromptKey::Text(ch.into()));
         }
-        assert_eq!(layer.key(PromptKey::Enter), Some(Some("Ana".into())));
+        assert_eq!(layer.key(PromptKey::Enter), Some(Some(typed_back("Ana"))));
         let markup = kotton_wire::PlatformPrompt::RemoveOperator {
             name: "<i>x</i>".into(),
         };

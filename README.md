@@ -17,11 +17,33 @@ kottonllc/kotton is the page it is held to.
 
 The daemon starts `kuid` and holds the other end of its standard input and output. Those two
 pipes are the whole conversation: `kuid` opens no socket to the daemon, and no path or token is handed to
-it. It opens a window when the daemon asks for the desktop surface, and logs to standard error.
+it. It opens a window when the daemon asks for the desktop surface or asks a person something,
+and logs to standard error. A frame in either direction is at most `MAX_KUID_FRAME_LEN` bytes.
 
 Closing the window quits Kotton. `kuid` tells the daemon that the person closed it, waits until
 that is written or for two seconds, and exits. Starting Kotton again brings the window back.
 There is no tray.
+
+## What it asks a person
+
+The daemon asks one question at a time, and `kuid` draws it on a card of its own above every
+app's window. Until it is answered every key and click is the question's. Before a desk is open
+`kuid` opens its window for it, and the desk opens in that window later.
+
+| Question | What is on the card | What answers it |
+|---|---|---|
+| Welcome | a name, and a passphrase twice | "Continue", once there is a name and the two are the same |
+| Unlock | the person's name, and their passphrase | "Unlock" |
+| The recovery offer | what the words are for, and that they are shown once | "Show them now" or "Later" |
+| The recovery words | the words, numbered | "I have written them down" |
+| No desk | that the desk could not be found | "Close", which closes the window |
+
+A welcome or an unlock that is asked again says why. Escape answers none of these. A passphrase
+is drawn as dots and is typed with no input method. The words are in no log line, and `kuid` lets
+go of them when they are answered.
+
+`kuid` can draw two more, dropping a pool and removing an operator, and nothing in the daemon
+asks them.
 
 | Exit status | Why `kuid` left |
 |---|---|
@@ -56,8 +78,7 @@ it has none. The spot does nothing when it is clicked.
 `just desk` builds it to `desk/target/wasm32-wasip2/release/desk.wasm` and runs its checks. It
 fetches kotton-sdk at the commit `desk/Cargo.toml` names; `rust-toolchain.toml` names the target. `desk/` is a workspace of its own, so building `kuid` fetches no kit.
 
-The daemon is to look for `desk/app.wasm` and `desk/manifest.toml` beside its own executable
-(kottonllc/kotton issue 1137; not built yet). The first is that component under another name,
+The daemon looks for `desk/app.wasm` and `desk/manifest.toml` beside its own executable. The first is that component under another name,
 and the second is `desk/manifest.toml` here.
 
 Every colour, length and type size is named once, in `desk/src/tokens.rs`. Every start is light:
@@ -73,7 +94,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
 - `just window` opens an empty window on a virtual display, with no daemon. It types into a
   prompt and reads the answer, and holds the status `kuid` leaves with when its input closes,
   with a window open and with none, when an answer cannot be written, and when it is sent a
-  frame it cannot read. It needs `xvfb`, `xdotool`,
+  frame it cannot read. It asks the front door's five questions, holds that each is drawn, and
+  answers them from the keyboard. It needs `xvfb`, `xdotool`,
   `x11-utils`, `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
 - `just desk` runs the desk's checks. It is not part of `just lint`; GitHub's `lint` job runs
   both. It checks formatting, clippy for the component and for
@@ -99,7 +121,8 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 
 ## Not built yet
 
-- No screen before a person is unlocked: no welcome, no way to make an identity, no unlock.
+- Nothing on the unlock card leads to a recovery sheet or to a new identity.
+- A question taller than the window is cut off: a card does not scroll.
 - The dock lists no apps and opens none: the contract has no call that says what is installed.
 - No daemon that ships starts `kuid`: `display-server.enabled` is off in kotton.
 - Nothing in the window reopens a closed desk.

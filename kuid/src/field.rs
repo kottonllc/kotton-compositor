@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a person types into the compositor's own questions: one field, and the form that holds
-//! a prompt's fields and its two buttons.
+//! a prompt's fields and its buttons.
 //!
 //! Nothing here knows a window. A key, a press and composed text arrive as values, and what is
 //! drawn leaves as markup, so every rule is tested without one.
@@ -8,6 +8,7 @@
 //! A *character* is what a person sees as one: an extended grapheme cluster.
 
 use blitz_dom::BaseDocument;
+use kotton_wire::ipc::SecretText;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
 
@@ -18,6 +19,20 @@ pub(crate) const FIELD_MAX: usize = 256;
 /// many code points, and it lets a field's buffer be allocated once: a buffer that grew would
 /// leave a copy of what was typed in the memory it moved out of.
 const BYTES_PER_CHAR: usize = 32;
+
+/// What draws the inside of a field, in the terms of `ui/tokens.css`. The well round it is the
+/// card's own.
+pub(crate) const FIELD_STYLE: &str = "
+.line { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-all; }
+.composing { text-decoration: underline; }
+.show { margin-left: auto; padding-left: var(--space-3); font-family: var(--font-ui);
+  font-size: var(--text-footnote); color: var(--color-text-secondary); }
+.hint { color: var(--color-text-tertiary); }
+.caret { display: inline-block; width: var(--border-hairline); height: 1.15em;
+  margin-right: calc(-1 * var(--border-hairline)); vertical-align: text-bottom;
+  background: var(--color-text); }
+.hidden { background: transparent; }
+";
 
 /// What a masked field draws for one character.
 const DOT: &str = "\u{2022}";
@@ -39,15 +54,13 @@ const SHOW_ID: &str = "prompt-show-";
 /// dropped.
 ///
 /// It covers what a field holds, the text being composed in it, text pasted into it, and the
-/// answer until it becomes the wire's `String` ([`Self::into_wire`]). The channel's writer
-/// zeroes that `String` once it has tried to write it.
+/// answer until it becomes the wire's own [`SecretText`] ([`Self::secret`]), which is zeroed
+/// when it is dropped too, as the frame it is written in is.
 ///
 /// It does not cover:
 /// - what the window system and winit hold while they deliver a key or composed text;
 /// - the escaped text, the HTML and the document that draw a plain field, or a masked one
-///   while a person holds its control to see it;
-/// - the wire's `String` when it is dropped without a write being tried;
-/// - the frame that `kotton_ipc::write_frame` encodes the answer into.
+///   while a person holds its control to see it.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Held(Zeroizing<String>);
 
@@ -56,9 +69,9 @@ impl Held {
         &self.0
     }
 
-    /// The text as the wire's own type, for the moment the answer is sent.
-    pub(crate) fn into_wire(mut self) -> String {
-        std::mem::take(&mut *self.0)
+    /// The text as the wire's own type, for the answer.
+    pub(crate) fn secret(&self) -> SecretText {
+        SecretText::new(self.as_str())
     }
 }
 
@@ -149,7 +162,6 @@ impl Field {
     }
 
     /// A field that draws a dot for each character.
-    #[cfg_attr(not(test), allow(dead_code))] // No prompt on the wire asks for a secret yet.
     pub(crate) fn masked(label: impl Into<String>, max: usize) -> Self {
         Self {
             masked: true,
@@ -297,7 +309,14 @@ impl Field {
             None => String::new(),
         };
         let hint = if value.is_empty() && self.composing.is_none() {
-            format!("<span class=\"hint\">{}</span>", crate::escaped(&self.hint))
+            // A line with nothing in it is laid out with no width, and the control beside it
+            // would stand in its place.
+            let hint = if self.hint.is_empty() {
+                "\u{a0}"
+            } else {
+                &self.hint
+            };
+            format!("<span class=\"hint\">{}</span>", crate::escaped(hint))
         } else {
             String::new()
         };
@@ -308,9 +327,10 @@ impl Field {
         };
         format!(
             "<div class=\"field\"><p class=\"label\">{label}</p>\
-             <div class=\"well\" id=\"{FIELD_ID}{number}\">\
+             <div class=\"well{on}\" id=\"{FIELD_ID}{number}\">\
              <div class=\"line\" id=\"{LINE_ID}{number}\">{head}{at_caret}{tail}{hint}</div>\
              {show}</div></div>",
+            on = if focused { " on" } else { "" },
             label = crate::escaped(&self.label),
             head = typed(head),
             tail = typed(tail),
@@ -318,9 +338,11 @@ impl Field {
     }
 }
 
-/// What has the focus: a field by its number, or one of the two buttons after them.
+/// What has the focus: a field by its number, or one of the buttons after them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Focus {
+    /// Nothing, until Tab: where a prompt with no field starts.
+    Nowhere,
     Field(usize),
     Decline,
     Act,
@@ -330,33 +352,48 @@ pub(crate) enum Focus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Said {
     Nothing,
+    /// The button that declines.
     Decline,
+    /// Escape.
+    Escape,
     /// Answer with what the fields hold. Whether they hold an answer is the prompt's to say.
     Act,
 }
 
-/// **The fields of one prompt, in order, and its two buttons.** It holds which of them has the
+/// **The fields of one prompt, in order, and its buttons.** It holds which of them has the
 /// focus, and whether a masked field is being shown.
 pub(crate) struct Form {
     fields: Vec<Field>,
     focus: Focus,
+    /// Whether there is a button that declines beside the one that acts.
+    declines: bool,
     /// The masked field whose control is held down.
     shown: Option<usize>,
     revision: u64,
 }
 
 impl Form {
-    /// The first field has the focus; with no field, the button that declines does.
+    /// The first field has the focus. With no field nothing has: the key that answered one
+    /// prompt, pressed twice, does not answer the next.
     pub(crate) fn new(fields: Vec<Field>) -> Self {
         Self {
             focus: if fields.is_empty() {
-                Focus::Decline
+                Focus::Nowhere
             } else {
                 Focus::Field(0)
             },
             fields,
+            declines: true,
             shown: None,
             revision: 0,
+        }
+    }
+
+    /// The same with one button, the one that acts.
+    pub(crate) fn only_acts(self) -> Self {
+        Self {
+            declines: false,
+            ..self
         }
     }
 
@@ -400,22 +437,23 @@ impl Form {
     }
 
     fn step(&self, back: bool) -> Focus {
-        let last = self.fields.len().checked_sub(1).map(Focus::Field);
-        match (self.focus, back) {
-            (Focus::Field(n), false) if n + 1 < self.fields.len() => Focus::Field(n + 1),
-            (Focus::Field(_), false) => Focus::Decline,
-            (Focus::Decline, false) => Focus::Act,
-            (Focus::Act, false) if last.is_some() => Focus::Field(0),
-            (Focus::Act, _) => Focus::Decline,
-            (Focus::Decline, true) => last.unwrap_or(Focus::Act),
-            (Focus::Field(0), true) => Focus::Act,
-            (Focus::Field(n), true) => Focus::Field(n - 1),
-        }
+        let order: Vec<Focus> = (0..self.fields.len())
+            .map(Focus::Field)
+            .chain(self.declines.then_some(Focus::Decline))
+            .chain([Focus::Act])
+            .collect();
+        let at = order.iter().position(|f| *f == self.focus);
+        order[match (at, back) {
+            (Some(at), false) => (at + 1) % order.len(),
+            (Some(at), true) => (at + order.len() - 1) % order.len(),
+            (None, false) => 0,
+            (None, true) => order.len() - 1,
+        }]
     }
 
     /// **A key.** Tab and Shift+Tab move the focus round the fields and the buttons. Enter in a
     /// field goes to the next, and in the last field acts; Enter or a space on a button presses
-    /// it; Escape declines. Every other key is the focused field's.
+    /// it; Escape is the prompt's to read. Every other key is the focused field's.
     pub(crate) fn key(&mut self, key: &PromptKey) -> Said {
         if matches!(key, PromptKey::Other) {
             return Said::Nothing;
@@ -427,12 +465,12 @@ impl Form {
             _ => false,
         };
         match (key, self.focus) {
-            (PromptKey::Escape, _) => return Said::Decline,
+            (PromptKey::Escape, _) => return Said::Escape,
             (PromptKey::Tab { back }, _) => self.set_focus(self.step(*back)),
             (_, Focus::Decline) if pressed => return Said::Decline,
             (_, Focus::Act) if pressed => return Said::Act,
             (PromptKey::Enter, Focus::Field(n)) if n + 1 == self.fields.len() => return Said::Act,
-            (PromptKey::Enter, _) => self.set_focus(self.step(false)),
+            (PromptKey::Enter, Focus::Field(_)) => self.set_focus(self.step(false)),
             _ => {
                 if let Some(field) = self.focused_mut() {
                     field.key(key);
@@ -676,7 +714,27 @@ mod tests {
             assert_eq!(form.key(&text(" ")), said);
         }
         assert_eq!((value(&form, 0), value(&form, 1)), ("axb", "cd"));
-        assert_eq!(form.key(&PromptKey::Escape), Said::Decline);
+        assert_eq!(form.key(&PromptKey::Escape), Said::Escape);
+    }
+
+    /// A prompt with no field answers no key until Tab has gone to a button, and Tab goes round
+    /// the buttons there are.
+    #[test]
+    fn with_no_field_nothing_has_the_focus_until_tab() {
+        let tab = |back| PromptKey::Tab { back };
+        for back in [false, true] {
+            let mut form = Form::new(Vec::new()).only_acts();
+            keys(&mut form, &[PromptKey::Enter, text(" "), text("x")]);
+            assert_eq!(form.focus(), Focus::Nowhere);
+            keys(&mut form, &[tab(back), tab(back)]);
+            assert_eq!(form.focus(), Focus::Act);
+            assert_eq!(form.key(&PromptKey::Enter), Said::Act);
+        }
+        let mut form = Form::new(Vec::new());
+        for to in [Focus::Decline, Focus::Act, Focus::Decline] {
+            keys(&mut form, &[tab(false)]);
+            assert_eq!(form.focus(), to);
+        }
     }
 
     #[test]
@@ -809,7 +867,8 @@ mod tests {
             assert!(!printed.contains("correct"), "Debug prints what was typed");
         }
         assert!(!form.html().contains("correct"), "the mask is off");
-        assert_eq!(held.clone().into_wire().len(), 13);
+        assert_eq!(held.secret().expose(), "correct horse");
+        assert_eq!(format!("{:?}", held.secret()), "<redacted>");
     }
 
     /// The card at [`SIZE`], as pixels from the CPU renderer.
