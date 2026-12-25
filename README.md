@@ -25,6 +25,7 @@ There is no tray.
 | Exit status | Why `kuid` left |
 |---|---|
 | 0 | the person closed the window, or the machine has no graphics card |
+| 1 | the event loop ended with no reason given |
 | 2 | the daemon sent a frame `kuid` cannot read |
 | 3 | the daemon's channel ended, or a write to it failed, and nobody closed the window; the daemon is to start `kuid` again |
 

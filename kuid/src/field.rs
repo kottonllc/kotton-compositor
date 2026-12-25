@@ -38,9 +38,16 @@ const SHOW_ID: &str = "prompt-show-";
 /// **Text a person typed.** Its `Debug` is one fixed word, and its memory is zeroed when it is
 /// dropped.
 ///
-/// It covers the copies this process makes of a value on its way to the answer. It does not
-/// cover what the window system holds while it delivers a key, nor the document that draws a
-/// masked field's text while a person holds its control to see it.
+/// It covers what a field holds, the text being composed in it, text pasted into it, and the
+/// answer until it becomes the wire's `String` ([`Self::into_wire`]). The channel's writer
+/// zeroes that `String` once it has tried to write it.
+///
+/// It does not cover:
+/// - what the window system and winit hold while they deliver a key or composed text;
+/// - the escaped text, the HTML and the document that draw a plain field, or a masked one
+///   while a person holds its control to see it;
+/// - the wire's `String` when it is dropped without a write being tried;
+/// - the frame that `kotton_ipc::write_frame` encodes the answer into.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Held(Zeroizing<String>);
 

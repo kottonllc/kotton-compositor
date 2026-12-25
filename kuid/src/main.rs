@@ -774,8 +774,10 @@ struct KuidApp {
     /// Why this process is leaving, once it is ([`leaving_because`]).
     why: Why,
     /// What the window was last asked of the input method for the prompt's sake
-    /// ([`ime_requests`]).
+    /// ([`ime_requests`]). `None` until the prompt that is up has been drawn once.
     prompt_ime: Option<PromptIme>,
+    /// The keys that are down, and what is still to be consumed after a prompt ended.
+    typing: Typing,
     /// The OS clipboard bridge (RFC-0032). The compositor owns the clipboard.
     clipboard: Box<dyn ClipboardBridge>,
     /// The surface that is the desktop. Composited guests render INTO its window
@@ -14976,62 +14978,139 @@ fn typed_at_prompt(
     }
 }
 
-/// **What the window is asked of the input method while a prompt's field has the focus**: which
-/// field it is for, whether what is typed there is a secret, and where the caret is in the
-/// window, in logical pixels.
+/// **What the window is asked of the input method while a prompt is up.**
 #[cfg(feature = "kuid-desktop")]
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PromptIme {
-    prompt: u64,
-    field: usize,
-    masked: bool,
-    caret: kurbo::Rect,
+enum PromptIme {
+    /// No input method: a masked field or a button has the focus.
+    Off,
+    /// Composed text for a plain field: which field it is for, and where the caret is in the
+    /// window, in logical pixels.
+    On {
+        prompt: u64,
+        field: usize,
+        caret: kurbo::Rect,
+    },
 }
 
-/// The requests that take the window from `asked` to `wanted`.
+/// The requests that take the window from `asked` to `wanted`. `None` is a prompt that has
+/// asked for nothing yet; the desk's own field may have left the input method on.
 ///
 /// A caret that moved is an update. Another field, or another prompt, starts the input method
-/// afresh, so that text composed for one is never committed to the other. A masked field is
-/// said to be one, so that an input method that learns does not learn from it.
+/// afresh, so that text composed for one is never committed to the other.
 #[cfg(feature = "kuid-desktop")]
-fn ime_requests(
-    asked: Option<PromptIme>,
-    wanted: Option<PromptIme>,
-) -> Vec<winit::window::ImeRequest> {
+fn ime_requests(asked: Option<PromptIme>, wanted: PromptIme) -> Vec<winit::window::ImeRequest> {
     use winit::window::{
         ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData,
     };
-    let Some(w) = wanted else {
-        return asked.map(|_| ImeRequest::Disable).into_iter().collect();
-    };
-    if asked == wanted {
+    if asked == Some(wanted) {
         return Vec::new();
     }
+    let PromptIme::On {
+        prompt,
+        field,
+        caret,
+    } = wanted
+    else {
+        return vec![ImeRequest::Disable];
+    };
     let data = ImeRequestData::default().with_cursor_area(
-        winit::dpi::LogicalPosition::new(w.caret.x0, w.caret.y0).into(),
-        winit::dpi::LogicalSize::new(w.caret.width(), w.caret.height()).into(),
+        winit::dpi::LogicalPosition::new(caret.x0, caret.y0).into(),
+        winit::dpi::LogicalSize::new(caret.width(), caret.height()).into(),
     );
-    if asked.is_some_and(|a| (a.prompt, a.field, a.masked) == (w.prompt, w.field, w.masked)) {
+    if matches!(asked, Some(PromptIme::On { prompt: p, field: f, .. }) if (p, f) == (prompt, field))
+    {
         return vec![ImeRequest::Update(data)];
     }
-    let (hint, purpose) = if w.masked {
-        (
-            ImeHint::HIDDEN_TEXT | ImeHint::SENSITIVE_DATA,
-            ImePurpose::Password,
-        )
-    } else {
-        (ImeHint::NONE, ImePurpose::Normal)
-    };
     let enable = ImeEnableRequest::new(
         ImeCapabilities::new()
             .with_hint_and_purpose()
             .with_cursor_area(),
-        data.with_hint_and_purpose(hint, purpose),
+        data.with_hint_and_purpose(ImeHint::NONE, ImePurpose::Normal),
     );
-    // Disabled first even when nothing was asked for: the shell's own field may have.
     std::iter::once(ImeRequest::Disable)
         .chain(enable.map(ImeRequest::Enable))
         .collect()
+}
+
+/// The requests that end a prompt's hold on the input method. It is let go of, which drops
+/// what was being composed, and asked for again as blitz asks when the desk is `editing` a
+/// field of its own.
+#[cfg(feature = "kuid-desktop")]
+fn desk_ime_requests(editing: bool) -> Vec<winit::window::ImeRequest> {
+    use winit::window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData};
+    let enable = editing
+        .then(|| ImeEnableRequest::new(ImeCapabilities::new(), ImeRequestData::default()))
+        .flatten();
+    std::iter::once(ImeRequest::Disable)
+        .chain(enable.map(ImeRequest::Enable))
+        .collect()
+}
+
+/// **What was typed at a prompt that has ended is consumed**, and reaches neither the desk nor
+/// a guest nor the prompt that replaced it.
+///
+/// Keys are consumed until every key that was down when the prompt ended is up, with any
+/// pressed meanwhile. An input method's events are consumed until it next says that it is
+/// enabled or disabled, which it does before it composes anything new.
+#[cfg(feature = "kuid-desktop")]
+#[derive(Default)]
+struct Typing {
+    down: std::collections::HashSet<winit::keyboard::PhysicalKey>,
+    swallow_keys: bool,
+    swallow_ime: bool,
+}
+
+#[cfg(feature = "kuid-desktop")]
+impl Typing {
+    fn prompt_ended(&mut self) {
+        self.swallow_keys = !self.down.is_empty();
+        self.swallow_ime = true;
+    }
+
+    fn all_up(&mut self) {
+        self.down.clear();
+        self.swallow_keys = false;
+    }
+
+    /// Note `event`, which is the desktop window's, and say whether it is consumed.
+    fn consumes(&mut self, event: &winit::event::WindowEvent) -> bool {
+        use winit::event::{ElementState, Ime, WindowEvent};
+        match event {
+            WindowEvent::KeyboardInput { event: ke, .. } => {
+                if ke.state == ElementState::Released {
+                    let consumed = self.swallow_keys;
+                    self.down.remove(&ke.physical_key);
+                    self.swallow_keys &= !self.down.is_empty();
+                    return consumed;
+                }
+                // Pressed afresh while it is held to be down: its release was not delivered,
+                // and neither, it may be, was another's.
+                if !ke.repeat && self.down.contains(&ke.physical_key) {
+                    self.all_up();
+                }
+                self.down.insert(ke.physical_key);
+                self.swallow_keys
+            }
+            // Releases are not delivered to a window without the keyboard, nor on every
+            // platform while text is being composed.
+            WindowEvent::Focused(false) => {
+                self.all_up();
+                false
+            }
+            WindowEvent::Ime(Ime::Enabled | Ime::Disabled) => {
+                self.swallow_ime = false;
+                false
+            }
+            WindowEvent::Ime(ime) => {
+                if !self.swallow_ime && matches!(ime, Ime::Preedit(text, _) if !text.is_empty()) {
+                    self.all_up();
+                }
+                self.swallow_ime
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(feature = "kuid-desktop")]
@@ -15075,15 +15154,16 @@ impl PromptLayer {
     }
 
     /// What to ask of the input method, for a layer whose corner is at `origin` in the window.
-    fn ime(&self, origin: kurbo::Point) -> Option<PromptIme> {
-        let (field, masked) = self.form.focused()?;
-        let (x, y, w, h) = self.form.caret(&self.doc.as_ref()?.inner())?;
-        Some(PromptIme {
-            prompt: self.id,
-            field,
-            masked,
-            caret: kurbo::Rect::from_origin_size((origin.x + x, origin.y + y), (w, h)),
-        })
+    fn ime(&self, origin: kurbo::Point) -> PromptIme {
+        let caret = || self.form.caret(&self.doc.as_ref()?.inner());
+        match (self.form.focused(), caret()) {
+            (Some((field, false)), Some((x, y, w, h))) => PromptIme::On {
+                prompt: self.id,
+                field,
+                caret: kurbo::Rect::from_origin_size((origin.x + x, origin.y + y), (w, h)),
+            },
+            _ => PromptIme::Off,
+        }
     }
 }
 
@@ -16020,6 +16100,7 @@ impl KuidApp {
             last_move_at: std::time::Instant::now(),
             why,
             prompt_ime: None,
+            typing: Typing::default(),
             clipboard: Box::new(ArboardBridge),
             // Nobody has opened a `Background` yet. Whichever one does is
             // the desktop, and `kuserd` decides which that is from the person's
@@ -16544,30 +16625,22 @@ impl KuidApp {
             .send(BackgroundMsg::PromptAnswered { id, typed });
     }
 
-    /// The prompt that was up is gone, so the input method is no longer its: what was being
-    /// composed for it is dropped, and is not committed to the shell or to a guest. The shell's
-    /// own field, when one has the focus, is asked for again as blitz asked.
+    /// The prompt that was up has ended, however it ended: what is still arriving of what was
+    /// typed at it is consumed ([`Typing`]), and the input method goes back to the desk's own
+    /// field when one has the focus ([`desk_ime_requests`]). When another prompt has taken its
+    /// place, that one asks for itself as it is drawn.
     fn release_prompt_ime(&mut self) {
-        use winit::window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData};
-        let Some(asked) = self.prompt_ime.take() else {
-            return;
-        };
+        self.typing.prompt_ended();
+        self.prompt_ime = None;
         let Some(wid) = self.desktop_window() else {
             return;
         };
-        let editing = self.focused_editable(wid).is_some();
+        let editing = self.prompt.is_none() && self.focused_editable(wid).is_some();
         let Some(view) = self.inner.windows.get(&wid) else {
             return;
         };
-        for request in ime_requests(Some(asked), None) {
+        for request in desk_ime_requests(editing) {
             let _ = view.window.request_ime_update(request);
-        }
-        if editing {
-            if let Some(enable) =
-                ImeEnableRequest::new(ImeCapabilities::new(), ImeRequestData::default())
-            {
-                let _ = view.window.request_ime_update(ImeRequest::Enable(enable));
-            }
         }
     }
 
@@ -18091,7 +18164,7 @@ impl KuidApp {
                 for request in ime_requests(self.prompt_ime, wanted) {
                     let _ = view.window.request_ime_update(request);
                 }
-                self.prompt_ime = wanted;
+                self.prompt_ime = Some(wanted);
             }
             // Anything still animating — in the shell or in any composited guest —
             // keeps the paced frame loop alive. A minimised guest is not painted, so its
@@ -18648,12 +18721,11 @@ impl KuidApp {
             // up is answered *declined* before the new one replaces it, so no asker is left
             // waiting on a question the desk no longer shows.
             KuidEvent::Prompt { id, prompt } => {
-                if let Some(old) = self.prompt.take() {
+                if let Some(old) = self.prompt.replace(PromptLayer::new(id, prompt)) {
                     self.release_prompt_ime();
                     self.answer_prompt(old.id, None);
                 }
                 tracing::info!(id, "kuid: the platform is asking — the desk is dimmed");
-                self.prompt = Some(PromptLayer::new(id, prompt));
                 // Whatever the pointer was doing to a window, it stops: the desk is the
                 // prompt's now.
                 self.end_drag();
@@ -19029,6 +19101,11 @@ impl winit::application::ApplicationHandler for KuidApp {
             if Some(window_id) == self.desktop_window() {
                 self.show_desktop_cursor();
             }
+            return;
+        }
+
+        // What was typed at a prompt that has ended goes nowhere else.
+        if Some(window_id) == self.desktop_window() && self.typing.consumes(&event) {
             return;
         }
 
@@ -29791,7 +29868,8 @@ mod prompt_layer {
     use super::chrome_tests::layer_at;
     use super::*;
 
-    use winit::keyboard::ModifiersState;
+    use winit::event::{ElementState, Ime, WindowEvent};
+    use winit::keyboard::{KeyCode, ModifiersState};
 
     fn drop_sam() -> kotton_wire::PlatformPrompt {
         kotton_wire::PlatformPrompt::DropTenant {
@@ -30194,8 +30272,8 @@ mod prompt_layer {
     }
 
     /// **The window is asked for composed text while a field has the focus**, told where the
-    /// caret is when it moves, asked afresh for another field, and let go of afterwards; and a
-    /// masked field is said to be one.
+    /// caret is when it moves, asked afresh for another field, and let go of on a button. A
+    /// prompt answered from that button gives the input method back to the desk's field.
     #[test]
     fn the_input_method_is_asked_for_while_a_field_has_the_focus() {
         use winit::window::{ImeHint, ImePurpose, ImeRequest};
@@ -30208,9 +30286,12 @@ mod prompt_layer {
         };
         let origin = kurbo::Point::new(0.0, 32.0);
         build(&mut p);
-        let first = p.ime(origin).expect("the field has the focus");
-        assert!(first.caret.y0 > 32.0 && first.caret.height() > 0.0);
-        match &ime_requests(None, Some(first))[..] {
+        let first = p.ime(origin);
+        let PromptIme::On { caret: at, .. } = first else {
+            panic!("the field has the focus")
+        };
+        assert!(at.y0 > 32.0 && at.height() > 0.0);
+        match &ime_requests(None, first)[..] {
             [ImeRequest::Disable, ImeRequest::Enable(enable)] => {
                 assert!(enable.capabilities().cursor_area());
                 let data = enable.request_data();
@@ -30222,41 +30303,162 @@ mod prompt_layer {
             }
             other => panic!("{other:?}"),
         }
-        assert!(ime_requests(Some(first), Some(first)).is_empty());
+        assert!(ime_requests(Some(first), first).is_empty());
 
         p.key(PromptKey::Text("sa".into()));
         build(&mut p);
-        let moved = p.ime(origin).unwrap();
-        assert!(moved.caret.x0 > first.caret.x0, "{first:?} {moved:?}");
+        let moved = p.ime(origin);
+        let PromptIme::On { caret, .. } = moved else {
+            panic!("the field has the focus")
+        };
+        assert!(caret.x0 > at.x0, "{first:?} {moved:?}");
         assert!(matches!(
-            ime_requests(Some(first), Some(moved))[..],
+            ime_requests(Some(first), moved)[..],
             [ImeRequest::Update(_)]
         ));
-
-        let secret = PromptIme {
+        let another = PromptIme::On {
+            prompt: 7,
             field: 1,
-            masked: true,
-            ..moved
+            caret,
         };
-        match &ime_requests(Some(moved), Some(secret))[..] {
-            [ImeRequest::Disable, ImeRequest::Enable(enable)] => assert_eq!(
-                enable.request_data().hint_and_purpose,
-                Some((
-                    ImeHint::HIDDEN_TEXT | ImeHint::SENSITIVE_DATA,
-                    ImePurpose::Password
-                ))
-            ),
-            other => panic!("{other:?}"),
-        }
+        assert!(matches!(
+            ime_requests(Some(moved), another)[..],
+            [ImeRequest::Disable, ImeRequest::Enable(_)]
+        ));
 
         p.key(PromptKey::Tab { back: false });
         build(&mut p);
-        assert_eq!(p.ime(origin), None, "a button has the focus");
+        assert_eq!(p.ime(origin), PromptIme::Off, "a button has the focus");
         assert!(matches!(
-            ime_requests(Some(moved), None)[..],
+            ime_requests(Some(moved), PromptIme::Off)[..],
             [ImeRequest::Disable]
         ));
-        assert!(ime_requests(None, None).is_empty());
+        assert_eq!(p.key(PromptKey::Enter), Some(None));
+        assert!(matches!(
+            desk_ime_requests(true)[..],
+            [ImeRequest::Disable, ImeRequest::Enable(_)]
+        ));
+        assert!(matches!(
+            desk_ime_requests(false)[..],
+            [ImeRequest::Disable]
+        ));
+    }
+
+    /// **A masked field has no input method**: it is let go of even when the prompt had asked
+    /// for nothing, and is not asked for.
+    #[test]
+    fn a_masked_field_lets_go_of_the_input_method_and_never_asks_for_it() {
+        use winit::window::ImeRequest;
+        let mut p = PromptLayer::new(7, drop_sam());
+        p.form = Form::new(vec![Field::masked("Passphrase", FIELD_MAX)]);
+        let html = prompt_html(&p.prompt, &p.form, Theme::Dark, Contrast::Standard);
+        let mut doc = document_at(&html, (900, 700), 1.0);
+        doc.inner_mut().resolve(0.0);
+        p.doc = Some(doc);
+        assert!(p.form.caret(&p.doc.as_ref().unwrap().inner()).is_some());
+        let wanted = p.ime(kurbo::Point::ZERO);
+        let plain = PromptIme::On {
+            prompt: 7,
+            field: 1,
+            caret: kurbo::Rect::ZERO,
+        };
+        for asked in [None, Some(plain)] {
+            assert!(matches!(
+                ime_requests(asked, wanted)[..],
+                [ImeRequest::Disable]
+            ));
+        }
+        assert!(ime_requests(Some(wanted), wanted).is_empty());
+    }
+
+    fn key_event(code: KeyCode, state: ElementState, repeat: bool) -> WindowEvent {
+        WindowEvent::KeyboardInput {
+            device_id: None,
+            event: winit::event::KeyEvent {
+                physical_key: code.into(),
+                logical_key: winit::keyboard::Key::Character("x".into()),
+                text: None,
+                location: winit::keyboard::KeyLocation::Standard,
+                state,
+                repeat,
+                text_with_all_modifiers: None,
+                key_without_modifiers: winit::keyboard::Key::Character("x".into()),
+            },
+            is_synthetic: false,
+        }
+    }
+
+    /// **Text composed for a prompt that has ended is consumed**, until the input method says
+    /// that it is enabled or disabled; that notice and what follows it are the desk's.
+    #[test]
+    fn a_commit_after_a_prompt_ended_is_consumed() {
+        let commit = WindowEvent::Ime(Ime::Commit("sam".to_owned()));
+        for notice in [Ime::Enabled, Ime::Disabled] {
+            let mut typing = Typing::default();
+            assert!(!typing.consumes(&commit), "no prompt has ended");
+            typing.prompt_ended();
+            assert!(typing.consumes(&WindowEvent::Ime(Ime::Preedit("sa".to_owned(), None))));
+            assert!(typing.consumes(&commit));
+            assert!(typing.consumes(&commit));
+            assert!(!typing.consumes(&WindowEvent::Ime(notice)));
+            assert!(!typing.consumes(&commit));
+        }
+    }
+
+    /// **A key held as a prompt ends does not reach the desk**, nor one pressed before it is
+    /// up; the next fresh press does. The key that answered the prompt is such a key.
+    #[test]
+    fn a_key_held_as_a_prompt_ended_is_consumed_until_it_is_up() {
+        use ElementState::{Pressed, Released};
+        let mut typing = Typing::default();
+        assert!(!typing.consumes(&key_event(KeyCode::KeyS, Pressed, false)));
+        typing.prompt_ended();
+        for (code, state, repeat) in [
+            (KeyCode::KeyS, Pressed, true),
+            (KeyCode::KeyA, Pressed, false),
+            (KeyCode::KeyS, Released, false),
+            (KeyCode::KeyA, Pressed, true),
+            (KeyCode::KeyA, Released, false),
+        ] {
+            let event = key_event(code, state, repeat);
+            assert!(typing.consumes(&event), "{event:?}");
+        }
+        assert!(!typing.consumes(&key_event(KeyCode::KeyA, Pressed, false)));
+        assert!(!typing.consumes(&key_event(KeyCode::KeyA, Released, false)));
+
+        typing.prompt_ended();
+        assert!(
+            !typing.consumes(&key_event(KeyCode::KeyA, Pressed, false)),
+            "no key was down"
+        );
+    }
+
+    /// **A release that is never delivered does not leave the desk without a keyboard**: the
+    /// window losing the keyboard, that key pressed again, and text being composed each end it.
+    #[test]
+    fn a_release_that_never_came_does_not_hold_the_keyboard() {
+        use ElementState::Pressed;
+        let s = key_event(KeyCode::KeyS, Pressed, false);
+        let a = key_event(KeyCode::KeyA, Pressed, false);
+        let composing = WindowEvent::Ime(Ime::Preedit("sa".to_owned(), None));
+
+        let mut typing = Typing::default();
+        typing.consumes(&s);
+        typing.prompt_ended();
+        assert!(!typing.consumes(&WindowEvent::Focused(false)));
+        assert!(!typing.consumes(&a));
+
+        let mut typing = Typing::default();
+        typing.consumes(&s);
+        typing.prompt_ended();
+        assert!(!typing.consumes(&s));
+        assert!(!typing.consumes(&a));
+
+        let mut typing = Typing::default();
+        typing.consumes(&s);
+        assert!(!typing.consumes(&composing));
+        typing.prompt_ended();
+        assert!(!typing.consumes(&a));
     }
 
     /// **While a prompt is up it takes composed text as it takes keys.** Every event of an
@@ -30264,7 +30466,6 @@ mod prompt_layer {
     /// what it commits is typed, and what it is still composing is drawn and is not.
     #[test]
     fn a_prompt_takes_composed_text_as_it_takes_keys() {
-        use winit::event::{Ime, WindowEvent};
         let mut p = PromptLayer::new(7, drop_sam());
         for ime in [
             Ime::Enabled,
