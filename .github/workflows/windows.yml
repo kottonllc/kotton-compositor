@@ -75,7 +75,7 @@ jobs:
           grep -q 'kuid: this machine has no GPU' kuid.err
           [ "$(wc -l < kuid.err)" -eq 1 ]
       - name: Keep what this run compiled
-        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ success() && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
