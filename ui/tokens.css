@@ -460,8 +460,8 @@
   --desk-grain:     0.02;                 /* peak-to-peak, added by the compositor */
 
   /* OWN GROUND — the one flat colour the compositor's window shows while no desk is open,
-     under a prompt or under nothing. Here it is the desk's dark ground (`desk/src/tokens.rs`,
-     which a test holds equal); on paper it is the canvas. */
+     under a prompt or under nothing. In each theme it is the desk's ground
+     (`desk/src/tokens.rs`, which a test holds equal). */
   --own-ground:     #0E211C;
 
   /* Text — four stops, measured against the worst ground in-theme,
@@ -824,7 +824,7 @@
   --desk-glow-cool: var(--violet-100);    /* #F1ECF7 — upper right */
   --desk-grain:     0.015;                /* less than dark: a dark speck on linen reads louder */
 
-  --own-ground:     var(--color-bg);      /* #EDEAE7 */
+  --own-ground:     #1F4A3F;
 
   /* 17.64 AAA / 7.19 AAA / 5.21 AA. */
   --color-text:           var(--neutral-820);

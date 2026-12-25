@@ -22803,15 +22803,11 @@ mod own_ground {
         (buf[i], buf[i + 1], buf[i + 2], buf[i + 3])
     }
 
-    /// Every pixel is `--own-ground` and opaque: the theme's background in light, and the
-    /// desk's own ground in dark, which `desk.rs` holds.
+    /// Every pixel is `--own-ground` and opaque: the desk's ground in each theme, which
+    /// `desk.rs` holds.
     #[test]
     fn the_ground_is_one_token_from_corner_to_corner() {
         let light = super::light_tokens(TOKENS_CSS);
-        assert_eq!(
-            super::resolve_token(&light, "--own-ground"),
-            super::resolve_token(&light, "--color-bg")
-        );
         for (theme, tokens) in [
             (Theme::Light, light),
             (Theme::Dark, super::root_tokens(TOKENS_CSS)),
