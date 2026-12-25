@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Opens an empty window on a virtual X display and holds that it is there: the CPU build of
-# kuid, asked for the desktop surface by the one frame the daemon would send. Then closes the
-# daemon's end and holds that kuid leaves with exit 0, with that window open and, run a second
-# time, with none ever opened. A third run holds that it leaves when one answer cannot be
-# written, with its input still open. No daemon and no graphics card.
+# kuid, asked for the desktop surface by the one frame the daemon would send. Raises a prompt,
+# types into it with xdotool, and holds that the answer kuid writes is what was typed. Then
+# closes the daemon's end and holds that kuid leaves with exit 3, the status of a channel that
+# ended with nobody closing the window: with that window open and, run a second time, with none
+# ever opened. A third run holds the same when one answer cannot be written, with its input
+# still open, and a fourth that it leaves with exit 2 when it is sent a frame it cannot read.
+# No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
 set -euo pipefail
@@ -17,8 +20,8 @@ pid=""
 trap '[ -z "$pid" ] || kill "$pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 # A frame is a little-endian u32 length and that many bytes of JSON.
-json='{"SurfaceOpen":{"handle":"00000000-0000-4000-8000-000000000001","role":"Background","title":"kuid window check","edge":null,"width":640,"height":400}}'
-n=${#json}
+open='{"SurfaceOpen":{"handle":"00000000-0000-4000-8000-000000000001","role":"Background","title":"kuid window check","edge":null,"width":640,"height":400}}'
+raise='{"PromptRaise":{"id":7,"prompt":{"DropTenant":{"vault":"kotton","pool":"sam"}}}}'
 
 fail() {
     echo "window: $1" >&2
@@ -35,26 +38,27 @@ start() {
     exec 3> "$work/in"
 }
 
-# Closes the daemon's end, and holds that kuid exits 0 within ten seconds.
+# Closes the daemon's end, and holds that kuid exits 3 within ten seconds.
 leaves() {
     exec 3>&-
-    gone "after its input closed $1"
+    gone 3 "after its input closed $1"
 }
 
-# Holds that kuid exits 0 within ten seconds.
+# gone <status> <when>: holds that kuid exits with that status within ten seconds.
 gone() {
+    local expected="$1" when="$2"
     for _ in $(seq 100); do
         if ! kill -0 "$pid" 2>/dev/null; then
             local status=0
             wait "$pid" || status=$?
             pid=""
-            [ "$status" -eq 0 ] || fail "kuid left with exit $status, $1"
-            echo "window: kuid left with exit 0, $1"
+            [ "$status" -eq "$expected" ] || fail "kuid left with exit $status, not $expected, $when"
+            echo "window: kuid left with exit $status, $when"
             return
         fi
         sleep 0.1
     done
-    fail "kuid was still running ten seconds $1"
+    fail "kuid was still running ten seconds $when"
 }
 
 opens() {
@@ -71,13 +75,41 @@ opens() {
     fail "no window after ten seconds"
 }
 
+# ask <json>: sends one frame.
 ask() {
+    local json="$1"
+    local n=${#json}
     printf "\\x$(printf %02x $((n & 255)))\\x$(printf %02x $((n >> 8)))\\x00\\x00%s" "$json" >&3
 }
 
+# Types into a raised prompt as a person would, with a slip taken back in the middle of the
+# word, and holds that the answer is the word. No window manager runs here, so the window is
+# given the keyboard by name.
+answers() {
+    ask "$raise"
+    for _ in $(seq 100); do
+        ! grep -q 'the platform is asking' "$work/err" || break
+        sleep 0.1
+    done
+    xdotool search --name "kuid window check" windowfocus --sync
+    xdotool type --delay 20 sxm
+    xdotool key --delay 20 Left BackSpace a Return
+    for _ in $(seq 100); do
+        if grep -qa '"PromptAnswered":{"id":7,' "$work/out"; then
+            grep -qa '"PromptAnswered":{"id":7,"typed":"sam"}' "$work/out" \
+                || fail "the prompt was answered with something other than what was typed"
+            echo "window: a prompt was answered with what was typed into it"
+            return
+        fi
+        sleep 0.1
+    done
+    fail "no answer to the prompt after ten seconds"
+}
+
 start
-ask
+ask "$open"
 opens
+answers
 leaves "with a window open"
 
 start
@@ -92,6 +124,11 @@ pid=$!
 exec 3> "$work/in"
 exec 4< "$work/deaf"
 exec 4<&-
-ask
-gone "after one answer could not be written"
+ask "$open"
+gone 3 "after one answer could not be written"
+exec 3>&-
+
+start
+ask '{}'
+gone 2 "after a frame it cannot read"
 exec 3>&-

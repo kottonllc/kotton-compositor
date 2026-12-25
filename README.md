@@ -17,7 +17,16 @@ kottonllc/kotton is the page it is held to.
 The daemon starts `kuid` and holds the other end of its standard input and output. Those two
 pipes are the whole conversation: `kuid` opens no socket to the daemon, and no path or token is handed to
 it. It opens a window when the daemon asks for the desktop surface, and logs to standard error.
-When the daemon closes its end, `kuid` closes the window if one is open and exits with status 0.
+
+Closing the window quits Kotton. `kuid` tells the daemon that the person closed it, waits until
+that is written or for two seconds, and exits. Starting Kotton again brings the window back.
+There is no tray.
+
+| Exit status | Why `kuid` left |
+|---|---|
+| 0 | the person closed the window, or the machine has no graphics card |
+| 2 | the daemon sent a frame `kuid` cannot read |
+| 3 | the daemon's channel ended, or a write to it failed, and nobody closed the window; the daemon is to start `kuid` again |
 
 ## Build
 
@@ -41,9 +50,10 @@ workflows: the text rules in `scripts/hygiene.sh`, formatting, clippy for each r
 table above, the tests with and without the graphics-card renderer, and `just window`. Install
 `just` with `cargo install just --locked --version 1.60.0`.
 
-- `just window` opens an empty window on a virtual display, with no daemon, and holds that
-  `kuid` leaves when its input closes, with a window open and with none, and when an
-  answer cannot be written. It needs `xvfb`,
+- `just window` opens an empty window on a virtual display, with no daemon. It types into a
+  prompt and reads the answer, and holds the status `kuid` leaves with when its input closes,
+  with a window open and with none, when an answer cannot be written, and when it is sent a
+  frame it cannot read. It needs `xvfb`, `xdotool`,
   `x11-utils`, `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
 - No test in the gate needs a graphics card. The one that follows a frame from a document to
   pixels is
@@ -66,8 +76,8 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 - No screen before a person is unlocked: no welcome, no way to make an identity, no unlock.
 - No desk and no dock.
 - No daemon that ships starts `kuid`: `display-server.enabled` is off in kotton.
-- Nothing in the window reopens a closed desk or stops the daemon. Closing the window leaves
-  the daemon running.
+- Nothing in the window reopens a closed desk.
+- A field has no selection, and nothing is copied out of one.
 - Only the desk's own setting reduces motion. The operating system's is not read.
 - It has not been run from this repository on a real Windows PC.
 

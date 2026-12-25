@@ -38,6 +38,8 @@
 // `kuid-desktop` feature this binary is a no-op that exits 0, so these look
 // unused to a default build and are load-bearing to a featured one.
 #[cfg(feature = "kuid-desktop")]
+use field::{Field, Form, Held, PromptKey, Said, FIELD_MAX, PROMPT_ACT_ID, PROMPT_DECLINE_ID};
+#[cfg(feature = "kuid-desktop")]
 use kotton_wire::{CompositorEvent, FromCompositor, KuidRequest, KuidResponse};
 #[cfg(feature = "kuid-desktop")]
 use kotton_wire::{SurfaceHandle, SurfaceRole};
@@ -45,6 +47,8 @@ use kotton_wire::{SurfaceHandle, SurfaceRole};
 use std::io;
 use tracing_subscriber::{fmt, EnvFilter};
 
+#[cfg(feature = "kuid-desktop")]
+mod field;
 #[cfg(any(feature = "kuid-desktop", test))]
 mod fonts;
 #[cfg(feature = "kuid-desktop")]
@@ -139,8 +143,10 @@ fn wants_client_decorations() -> bool {
 /// 2. Start the tasks that read and write the two pipes inside `block_on` (still the main
 ///    thread). There is nothing to authenticate: holding the pipes is what admits us.
 /// 3. Proceed straight to `run_rendering_loop` — also on the main thread.
+///
+/// The status it ends with is [`Leaving`]'s.
 #[cfg(feature = "kuid-desktop")]
-fn main() -> io::Result<()> {
+fn main() -> io::Result<std::process::ExitCode> {
     // stderr, not stdout: stdout is the surface channel's wire now (kuserd
     // passes one socketpair end as both our standard streams), so a log line on
     // stdout would be a corrupt frame.
@@ -166,7 +172,7 @@ fn main() -> io::Result<()> {
     // half-way through building a device.
     if let Some(line) = refuse_without_a_gpu() {
         tracing::warn!("{line}");
-        return Ok(());
+        return Ok(std::process::ExitCode::SUCCESS);
     }
     let event_loop = blitz_shell::create_default_event_loop();
     // 0.3: the proxy is a BlitzShellProxy wrapping winit's proxy; it owns the
@@ -174,7 +180,7 @@ fn main() -> io::Result<()> {
     let (proxy, event_queue) = blitz_shell::BlitzShellProxy::new(event_loop.create_proxy());
 
     let rt = HeldRuntime(Some(tokio::runtime::Runtime::new()?));
-    let (queue, background_tx) = rt.block_on(async_setup(proxy.clone()))?;
+    let (queue, background_tx, writer_done) = rt.block_on(async_setup(proxy.clone()))?;
 
     // **The runtime stays here, and its last drop with it**, which is what this unit is about
     // (`TASK-leaving-hangs-on-a-read-that-kuserd-will-not-end-until-kuid-has-left`). `run_app`
@@ -184,11 +190,85 @@ fn main() -> io::Result<()> {
     // that ends only when `kuserd` closes its end of the pair, which `supervise_kuid` does
     // only after `child.wait()` returns. The runtime's fate is [`leave_the_runtime`]'s, below,
     // and [`HeldRuntime`]'s when a panic unwinds past it.
-    let outcome = run_rendering_loop(event_loop, proxy, queue, background_tx, event_queue);
-    // `main` still returns `outcome` — status 0 on the ordinary path — because that is what
-    // `kuserd` reads as *stop supervising* rather than *restart with backoff* ([`leave`]).
+    let why = Why::default();
+    let outcome = run_rendering_loop(
+        event_loop,
+        proxy,
+        queue,
+        background_tx,
+        event_queue,
+        why.clone(),
+    );
+    left(rt, &writer_done, outcome, why.get().copied()).map(std::process::ExitCode::from)
+}
+
+/// **Why this process is leaving**, which is what its exit status tells the daemon.
+#[cfg(feature = "kuid-desktop")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leaving {
+    /// The person closed the window: they are done with Kotton.
+    Closed,
+    /// The daemon's channel ended, or a write to it failed. Nobody chose it, so the daemon is
+    /// to start the compositor again.
+    ChannelEnded,
+    /// The daemon sent a frame this process will not read.
+    Refused,
+}
+
+#[cfg(feature = "kuid-desktop")]
+impl Leaving {
+    /// The exit status. A machine with no graphics card also ends with 0
+    /// ([`refuse_without_a_gpu`]).
+    fn status(self) -> u8 {
+        match self {
+            Self::Closed => 0,
+            Self::Refused => 2,
+            Self::ChannelEnded => 3,
+        }
+    }
+}
+
+/// The first reason to leave, held by [`KuidApp`] and by `main`, which outlives it. The first
+/// one stands: a person who closes the window is answered by a daemon that closes the channel.
+#[cfg(feature = "kuid-desktop")]
+type Why = std::sync::Arc<std::sync::OnceLock<Leaving>>;
+
+/// Record why this process is leaving, and tell the daemon when it is because the person closed
+/// the window.
+#[cfg(feature = "kuid-desktop")]
+fn leaving_because(why: &Why, background_tx: &BackgroundSender, reason: Leaving) {
+    if why.set(reason).is_ok() && reason == Leaving::Closed {
+        let _ = background_tx.send(BackgroundMsg::Quit);
+    }
+}
+
+/// How long a closed window waits for the daemon to take the news.
+#[cfg(feature = "kuid-desktop")]
+const QUIT_WRITTEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// **What is left to do once the event loop has returned**, and the status to end with.
+///
+/// When the person closed the window, wait until [`CompositorEvent::QuitRequested`] is written,
+/// for at most [`QUIT_WRITTEN_WITHIN`]. The window is already gone, so nothing on the screen
+/// waits. `writer_done` disconnects when the channel's writer has ended, which it does after
+/// that event and after a write that failed.
+#[cfg(feature = "kuid-desktop")]
+fn left(
+    rt: HeldRuntime,
+    writer_done: &std::sync::mpsc::Receiver<()>,
+    outcome: io::Result<()>,
+    why: Option<Leaving>,
+) -> io::Result<u8> {
+    if why == Some(Leaving::Closed)
+        && writer_done.recv_timeout(QUIT_WRITTEN_WITHIN)
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    {
+        tracing::warn!("kuid: the daemon did not take the news that the window was closed");
+    }
     rt.leave();
-    outcome
+    outcome?;
+    why.map(Leaving::status)
+        .ok_or_else(|| io::Error::other("the event loop ended with no reason to leave"))
 }
 
 /// `main`'s hold on the runtime, which gives it up without waiting however `main` ends.
@@ -270,7 +350,9 @@ enum BackgroundMsg {
     /// The person answered the platform's prompt `id` — what they typed, or `None` for
     /// declined, replaced, or taken down with the desk (`DEC-0081`). Carried up as it is:
     /// whether it is the answer the verb needs is the daemon's door's to decide.
-    PromptAnswered { id: u64, typed: Option<String> },
+    PromptAnswered { id: u64, typed: Option<Held> },
+    /// The person closed the window. The last thing this process says.
+    Quit,
 }
 
 /// Channel carrying [`BackgroundMsg`] from the winit thread to the
@@ -284,6 +366,7 @@ async fn async_setup(
 ) -> io::Result<(
     std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<KuidEvent>>>,
     BackgroundSender,
+    std::sync::mpsc::Receiver<()>,
 )> {
     // -- Shared queue: IPC → winit --------------------------------------------
     let queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<KuidEvent>>> =
@@ -301,44 +384,21 @@ async fn async_setup(
             (),
         )));
     };
-    tokio::spawn(write_surface_channel(
-        out_rx,
-        tokio::io::stdout(),
-        queue.clone(),
-        wake.clone(),
-    ));
+    // Nothing is sent on this one: its other end hears the writer end ([`left`]).
+    let (writing, writer_done) = std::sync::mpsc::channel::<()>();
+    let writer = write_surface_channel(out_rx, tokio::io::stdout(), queue.clone(), wake.clone());
+    tokio::spawn(async move {
+        writer.await;
+        drop(writing);
+    });
 
     // -- Background forwarding: winit → kuserd --------------------------------
     // The winit thread cannot await, so it pushes onto this channel and we
     // translate to `CompositorEvent` here. Previously this task held an
     // authenticated client to kuserd's named socket; now it just relabels onto
     // the pair we were handed.
-    let (background_tx, mut background_rx) =
-        tokio::sync::mpsc::unbounded_channel::<BackgroundMsg>();
-    let event_tx = out_tx.clone();
-    tokio::spawn(async move {
-        while let Some(msg) = background_rx.recv().await {
-            let event = match msg {
-                BackgroundMsg::Input { handle, event } => {
-                    CompositorEvent::SurfaceInputEvent { handle, event }
-                }
-                BackgroundMsg::SurfaceError { handle, reason } => {
-                    CompositorEvent::SurfaceError { handle, reason }
-                }
-                BackgroundMsg::Closed { handle } => CompositorEvent::SurfaceClosed { handle },
-                BackgroundMsg::WindowsChanged { windows } => {
-                    CompositorEvent::WindowsChanged { windows }
-                }
-                BackgroundMsg::PromptAnswered { id, typed } => {
-                    CompositorEvent::PromptAnswered { id, typed }
-                }
-            };
-            if event_tx.send(FromCompositor::Event(event)).is_err() {
-                tracing::warn!("kuid: surface channel writer is gone; dropping event");
-                break;
-            }
-        }
-    });
+    let (background_tx, background_rx) = tokio::sync::mpsc::unbounded_channel::<BackgroundMsg>();
+    tokio::spawn(forward_events(background_rx, out_tx.clone()));
 
     // -- Serve kuserd's requests ----------------------------------------------
     tokio::spawn(serve_surface_channel(
@@ -348,7 +408,38 @@ async fn async_setup(
         out_tx,
     ));
 
-    Ok((queue, background_tx))
+    Ok((queue, background_tx, writer_done))
+}
+
+/// Relabel what the winit thread says as the wire's own events, and hand each to the writer.
+#[cfg(feature = "kuid-desktop")]
+async fn forward_events(
+    mut background_rx: tokio::sync::mpsc::UnboundedReceiver<BackgroundMsg>,
+    event_tx: tokio::sync::mpsc::UnboundedSender<FromCompositor>,
+) {
+    while let Some(msg) = background_rx.recv().await {
+        let event = match msg {
+            BackgroundMsg::Input { handle, event } => {
+                CompositorEvent::SurfaceInputEvent { handle, event }
+            }
+            BackgroundMsg::SurfaceError { handle, reason } => {
+                CompositorEvent::SurfaceError { handle, reason }
+            }
+            BackgroundMsg::Closed { handle } => CompositorEvent::SurfaceClosed { handle },
+            BackgroundMsg::WindowsChanged { windows } => {
+                CompositorEvent::WindowsChanged { windows }
+            }
+            BackgroundMsg::PromptAnswered { id, typed } => CompositorEvent::PromptAnswered {
+                id,
+                typed: typed.map(Held::into_wire),
+            },
+            BackgroundMsg::Quit => CompositorEvent::QuitRequested,
+        };
+        if event_tx.send(FromCompositor::Event(event)).is_err() {
+            tracing::warn!("kuid: surface channel writer is gone; dropping event");
+            break;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -412,8 +503,9 @@ enum KuidEvent {
     PromptWithdraw {
         id: u64,
     },
-    /// The surface channel ended, so nothing more can be asked of this process: [`leave`].
-    ChannelClosed,
+    /// The surface channel is of no more use, so nothing more can be asked of this process:
+    /// [`leave`], for this reason.
+    Leave(Leaving),
 }
 
 // ---------------------------------------------------------------------------
@@ -436,9 +528,9 @@ enum KuidEvent {
 /// `unsafe`. Passing one socket as both standard streams reaches the same place
 /// with safe APIs, and it is the shape the guest runner has always used. kuid's
 /// logs go to stderr for the same reason: stdout is the wire now.
-/// Read kuserd's `KuidRequest`s until the pair closes, then queue
-/// [`KuidEvent::ChannelClosed`]: a compositor with no daemon has nothing to draw for and
-/// nobody to tell, so it leaves, from inside the pump and with status 0.
+/// Read kuserd's `KuidRequest`s until the pair closes or a frame is refused, then queue
+/// [`KuidEvent::Leave`]: a compositor with no daemon has nothing to draw for and nobody to
+/// tell, so it leaves, from inside the pump and with [`Leaving`]'s status.
 ///
 /// `requests` is stdin and `wake` prods the winit loop to drain the queue; both are handed
 /// in so that a test can stand where they do.
@@ -456,13 +548,13 @@ async fn serve_surface_channel(
 ) {
     tracing::info!("kuid: serving the surface channel inherited from kuserd");
 
-    loop {
+    let why = loop {
         let request = match kotton_ipc::read_frame::<KuidRequest, _>(&mut requests).await {
             kotton_ipc::FrameRead::Frame(request) => request,
             // A read error arrives here too: `read_frame` answers both the same way.
             kotton_ipc::FrameRead::EndOfStream => {
                 tracing::info!("kuid: surface channel closed by kuserd");
-                break;
+                break Leaving::ChannelEnded;
             }
             // kuserd is still there and said something this process will not
             // read. The frame boundary is lost, so there is nothing to carry
@@ -470,8 +562,8 @@ async fn serve_surface_channel(
             // has broken, so it leaves, loudly, with a code its supervisor can
             // tell from a clean stop (`TASK-a-refused-frame-reads-as-a-clean-exit`).
             kotton_ipc::FrameRead::Refused(refusal) => {
-                tracing::error!("kuid: {refusal}; exiting {EXIT_REFUSED}");
-                std::process::exit(EXIT_REFUSED);
+                tracing::error!("kuid: {refusal}; leaving");
+                break Leaving::Refused;
             }
         };
         let event = match request {
@@ -519,17 +611,21 @@ async fn serve_surface_channel(
             .is_err()
         {
             tracing::warn!("kuid: surface channel writer is gone; stopping reader");
-            break;
+            break Leaving::ChannelEnded;
         }
-    }
-    queue.lock().unwrap().push_back(KuidEvent::ChannelClosed);
+    };
+    queue.lock().unwrap().push_back(KuidEvent::Leave(why));
     wake();
 }
 
 /// Write what the compositor says to kuserd, one frame at a time, until there is no more to
-/// say or the pair stops taking it. A write that fails queues [`KuidEvent::ChannelClosed`]
-/// itself and wakes the pump: the daemon may be waiting on the very reply that could not be
-/// written, and then no further request comes for the reader to notice by.
+/// say or the pair stops taking it. A write that fails queues [`KuidEvent::Leave`] itself and
+/// wakes the pump: the daemon may be waiting on the very reply that could not be written, and
+/// then no further request comes for the reader to notice by. It ends after
+/// [`CompositorEvent::QuitRequested`], which is the last thing there is to say.
+///
+/// A frame over [`kotton_ipc::MAX_FRAME_LEN`] is not written: the far end refuses one and drops
+/// the channel over it.
 ///
 /// `replies` is stdout; it and `wake` are handed in so that a test can stand where they do.
 #[cfg(feature = "kuid-desktop")]
@@ -539,26 +635,57 @@ async fn write_surface_channel(
     queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<KuidEvent>>>,
     wake: impl Fn(),
 ) {
-    while let Some(msg) = out_rx.recv().await {
-        if let Err(e) = kotton_ipc::write_frame(&mut replies, &msg).await {
+    while let Some(mut msg) = out_rx.recv().await {
+        let what = match &msg {
+            FromCompositor::Response(_) => "a reply",
+            FromCompositor::Event(event) => event.variant_name(),
+        };
+        let len = encoded_len(&msg);
+        if len > kotton_ipc::MAX_FRAME_LEN {
+            tracing::error!(what, len, "kuid: over the frame ceiling; not written");
+            continue;
+        }
+        let wrote = kotton_ipc::write_frame(&mut replies, &msg).await;
+        // What a person typed is not left in the memory the event held it in.
+        if let FromCompositor::Event(CompositorEvent::PromptAnswered {
+            typed: Some(typed), ..
+        }) = &mut msg
+        {
+            zeroize::Zeroize::zeroize(typed);
+        }
+        if let Err(e) = wrote {
             tracing::warn!(error = %e, "kuid: surface channel closed; stopping writer");
-            queue.lock().unwrap().push_back(KuidEvent::ChannelClosed);
+            queue
+                .lock()
+                .unwrap()
+                .push_back(KuidEvent::Leave(Leaving::ChannelEnded));
             wake();
+            break;
+        }
+        if matches!(msg, FromCompositor::Event(CompositorEvent::QuitRequested)) {
             break;
         }
     }
 }
 
-/// The exit code for *kuserd said something this process will not accept*.
-///
-/// The same code `kinferd` uses, and for the same reason: a supervisor reading
-/// only the status can tell a refused frame from a crash, and neither of them
-/// from the clean 0 that stops supervision. Kept as a literal in each sidecar
-/// rather than shared — a sidecar's exit codes are its own contract with the
-/// thing that started it, and `kotton_ipc` frames bytes, it does not run
-/// processes.
+/// How many bytes `msg` is on the wire, less the length that goes before it. Counted, not kept.
 #[cfg(feature = "kuid-desktop")]
-const EXIT_REFUSED: i32 = 2;
+fn encoded_len(msg: &FromCompositor) -> usize {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A message that will not encode is `write_frame`'s to report.
+    let _ = serde_json::to_writer(&mut count, msg);
+    count.0
+}
 
 // ---------------------------------------------------------------------------
 // Rendering loop (main thread)
@@ -571,8 +698,9 @@ fn run_rendering_loop(
     queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<KuidEvent>>>,
     background_tx: BackgroundSender,
     event_queue: std::sync::mpsc::Receiver<blitz_shell::BlitzShellEvent>,
+    why: Why,
 ) -> io::Result<()> {
-    let app = KuidApp::new(proxy, queue, background_tx, event_queue);
+    let app = KuidApp::new(proxy, queue, background_tx, event_queue, why);
     // 0.31: run_app takes the handler by value (must be 'static).
     event_loop
         .run_app(app)
@@ -643,6 +771,11 @@ struct KuidApp {
     /// When the last drag-move was forwarded. Throttles moves to ~60fps so the
     /// runner round-trips can't back up and stutter the drag.
     last_move_at: std::time::Instant,
+    /// Why this process is leaving, once it is ([`leaving_because`]).
+    why: Why,
+    /// What the window was last asked of the input method for the prompt's sake
+    /// ([`ime_requests`]).
+    prompt_ime: Option<PromptIme>,
     /// The OS clipboard bridge (RFC-0032). The compositor owns the clipboard.
     clipboard: Box<dyn ClipboardBridge>,
     /// The surface that is the desktop. Composited guests render INTO its window
@@ -14763,164 +14896,231 @@ fn prompt_backdrop_with(
 #[cfg(feature = "kuid-desktop")]
 const PROMPT_ASKER: &str = "Kotton is asking";
 
-/// How much a person can type into a prompt's field. A pool's name is short; the bound is so
-/// that a held key cannot grow a document without end.
-#[cfg(feature = "kuid-desktop")]
-const PROMPT_TYPED_MAX: usize = 128;
-
 /// **One question the platform is asking, and what has been typed toward it.**
 ///
 /// The compositor's own state, on no layer and in no stack: nothing addresses it but the id
 /// the daemon minted, and it is drawn over every layer by [`compose_frame`]. Its document is
 /// the compositor's ([`prompt_html`]), sized to the layer's rect and rebuilt only when the
-/// size, the appearance or the typed words change.
+/// size, the appearance or the form changes.
 #[cfg(feature = "kuid-desktop")]
 struct PromptLayer {
     id: u64,
     prompt: kotton_wire::PlatformPrompt,
-    typed: String,
+    form: Form,
     doc: Option<Box<dyn blitz_dom::Document>>,
     /// What [`Self::doc`] was built from — a rebuild is a document, and a document is the
-    /// expensive thing on this path, so a frame where none of these moved builds none.
-    built: Option<((u32, u32), Theme, Contrast, String)>,
+    /// expensive thing on this path, so a frame where none of these moved builds none. The
+    /// form is its [`Form::revision`], so this keeps no copy of what was typed.
+    built: Option<((u32, u32), Theme, Contrast, u64)>,
     raster: SurfaceBuffer,
 }
 
 /// **What a key or a press at the glass does to a prompt**: nothing yet, or an answer that ends
 /// it — what was typed, or `None` for declined.
 #[cfg(feature = "kuid-desktop")]
-type PromptEnd = Option<Option<String>>;
+type PromptEnd = Option<Option<Held>>;
 
-/// **A key as the prompt reads it** — text, or one of the three keys it answers to, or
-/// something it ignores. Taken from winit's own distinction between a character and a named
-/// key ([`prompt_key`]), so *Tab* is a key and never the three letters.
+/// winit's key, as the prompt reads it. With Ctrl held (Cmd, on macOS) a character is a
+/// shortcut and types nothing: V is the paste chord and every other one is ignored. Ctrl with
+/// Alt is AltGr on Windows, and types.
 #[cfg(feature = "kuid-desktop")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PromptKey {
-    Text(String),
-    Enter,
-    Escape,
-    Backspace,
-    Other,
-}
-
-/// winit's key, as the prompt reads it.
-#[cfg(feature = "kuid-desktop")]
-fn prompt_key(key: &winit::keyboard::Key) -> PromptKey {
+fn prompt_key(key: &winit::keyboard::Key, mods: winit::keyboard::ModifiersState) -> PromptKey {
     use winit::keyboard::{Key, NamedKey};
+    let shortcut = (mods.control_key() && !mods.alt_key()) || mods.meta_key();
+    let pastes =
+        (mods.control_key() && !mods.alt_key()) || (cfg!(target_os = "macos") && mods.meta_key());
     match key {
-        Key::Character(s) => PromptKey::Text(s.to_string()),
+        Key::Character(s) if pastes && s.eq_ignore_ascii_case("v") => PromptKey::Paste,
+        Key::Character(_) if shortcut => PromptKey::Other,
+        Key::Character(s) => PromptKey::Text(s.as_str().into()),
         Key::Named(NamedKey::Enter) => PromptKey::Enter,
         Key::Named(NamedKey::Escape) => PromptKey::Escape,
         Key::Named(NamedKey::Backspace) => PromptKey::Backspace,
+        Key::Named(NamedKey::Delete) => PromptKey::Delete,
+        Key::Named(NamedKey::ArrowLeft) => PromptKey::Left,
+        Key::Named(NamedKey::ArrowRight) => PromptKey::Right,
+        Key::Named(NamedKey::Home) => PromptKey::Home,
+        Key::Named(NamedKey::End) => PromptKey::End,
+        Key::Named(NamedKey::Tab) => PromptKey::Tab {
+            back: mods.shift_key(),
+        },
         _ => PromptKey::Other,
     }
 }
 
-/// **What an event types toward the prompt**: a key, or text an input method composed, which
-/// a prompt takes as it takes keys. `None` for an event that types nothing at all.
+/// **What an event types toward the prompt**: a key, or text from an input method, which a
+/// prompt takes as it takes keys. `None` for an event that types nothing at all.
 ///
-/// Composed text is typed when it is committed. The text still being composed, a key's
-/// release and an input method's other notices are [`PromptKey::Other`]: the prompt's, and
-/// they change nothing in it.
+/// Composed text is typed when it is committed. The text still being composed is drawn at the
+/// caret and typed nowhere. A key's release and an input method's other notices are
+/// [`PromptKey::Other`]: the prompt's, and they change nothing in it.
 #[cfg(feature = "kuid-desktop")]
-fn typed_at_prompt(event: &winit::event::WindowEvent) -> Option<PromptKey> {
+fn typed_at_prompt(
+    event: &winit::event::WindowEvent,
+    mods: winit::keyboard::ModifiersState,
+) -> Option<PromptKey> {
     use winit::event::{ElementState, Ime, WindowEvent};
     match event {
         WindowEvent::KeyboardInput { event: ke, .. } => Some(match ke.state {
-            ElementState::Pressed => prompt_key(&ke.logical_key),
+            ElementState::Pressed => prompt_key(&ke.logical_key, mods),
             ElementState::Released => PromptKey::Other,
         }),
-        WindowEvent::Ime(Ime::Commit(text)) => Some(PromptKey::Text(text.clone())),
+        WindowEvent::Ime(Ime::Commit(text)) => Some(PromptKey::Text(text.as_str().into())),
+        WindowEvent::Ime(Ime::Preedit(text, caret)) => Some(PromptKey::Composing(
+            text.as_str().into(),
+            caret.map(|(at, _)| at),
+        )),
+        WindowEvent::Ime(Ime::Disabled) => Some(PromptKey::Composing(Held::default(), None)),
         WindowEvent::Ime(_) => Some(PromptKey::Other),
         _ => None,
     }
 }
 
+/// **What the window is asked of the input method while a prompt's field has the focus**: which
+/// field it is for, whether what is typed there is a secret, and where the caret is in the
+/// window, in logical pixels.
+#[cfg(feature = "kuid-desktop")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PromptIme {
+    prompt: u64,
+    field: usize,
+    masked: bool,
+    caret: kurbo::Rect,
+}
+
+/// The requests that take the window from `asked` to `wanted`.
+///
+/// A caret that moved is an update. Another field, or another prompt, starts the input method
+/// afresh, so that text composed for one is never committed to the other. A masked field is
+/// said to be one, so that an input method that learns does not learn from it.
+#[cfg(feature = "kuid-desktop")]
+fn ime_requests(
+    asked: Option<PromptIme>,
+    wanted: Option<PromptIme>,
+) -> Vec<winit::window::ImeRequest> {
+    use winit::window::{
+        ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData,
+    };
+    let Some(w) = wanted else {
+        return asked.map(|_| ImeRequest::Disable).into_iter().collect();
+    };
+    if asked == wanted {
+        return Vec::new();
+    }
+    let data = ImeRequestData::default().with_cursor_area(
+        winit::dpi::LogicalPosition::new(w.caret.x0, w.caret.y0).into(),
+        winit::dpi::LogicalSize::new(w.caret.width(), w.caret.height()).into(),
+    );
+    if asked.is_some_and(|a| (a.prompt, a.field, a.masked) == (w.prompt, w.field, w.masked)) {
+        return vec![ImeRequest::Update(data)];
+    }
+    let (hint, purpose) = if w.masked {
+        (
+            ImeHint::HIDDEN_TEXT | ImeHint::SENSITIVE_DATA,
+            ImePurpose::Password,
+        )
+    } else {
+        (ImeHint::NONE, ImePurpose::Normal)
+    };
+    let enable = ImeEnableRequest::new(
+        ImeCapabilities::new()
+            .with_hint_and_purpose()
+            .with_cursor_area(),
+        data.with_hint_and_purpose(hint, purpose),
+    );
+    // Disabled first even when nothing was asked for: the shell's own field may have.
+    std::iter::once(ImeRequest::Disable)
+        .chain(enable.map(ImeRequest::Enable))
+        .collect()
+}
+
 #[cfg(feature = "kuid-desktop")]
 impl PromptLayer {
     fn new(id: u64, prompt: kotton_wire::PlatformPrompt) -> Self {
+        let form = prompt_form(&prompt);
         Self {
             id,
             prompt,
-            typed: String::new(),
+            form,
             doc: None,
             built: None,
             raster: SurfaceBuffer::new(),
         }
     }
 
-    /// The name the prompt asks to have typed back.
-    fn expected(&self) -> &str {
-        match &self.prompt {
-            kotton_wire::PlatformPrompt::DropTenant { pool, .. } => pool,
-            kotton_wire::PlatformPrompt::RemoveOperator { name } => name,
+    /// What a key or a press asked for, as an answer. The act is nothing until the name is
+    /// whole.
+    fn end(&self, said: Said) -> PromptEnd {
+        match said {
+            Said::Nothing => None,
+            Said::Decline => Some(None),
+            Said::Act => prompt_whole(&self.prompt, &self.form)
+                .then(|| self.form.field(0).map(|f| f.value().clone())),
         }
     }
 
-    /// Whether what is typed is the whole name — the button's state, and Enter's.
-    ///
-    /// **For the person, not the guard.** The daemon's door compares what comes back
-    /// (`dropped_once_typed_back`); this is the same comparison made where a slip happens, so
-    /// the act is not offered until the name is whole.
-    fn whole(&self) -> bool {
-        !self.expected().is_empty() && self.typed == self.expected()
-    }
-
-    /// **A key, as [`prompt_key`] reads it.** Escape declines; Enter answers with what was
-    /// typed once it is whole and does nothing before; Backspace takes a character back; text
-    /// with no control character in it is typed, up to [`PROMPT_TYPED_MAX`]; everything else
-    /// is nothing — and every key is the prompt's while it is up, so none of them reaches a
-    /// guest or the shell.
+    /// **A key, as [`prompt_key`] reads it** ([`Form::key`]). Every key is the prompt's while
+    /// it is up, so none of them reaches a guest or the shell.
     fn key(&mut self, key: PromptKey) -> PromptEnd {
-        match key {
-            PromptKey::Escape => Some(None),
-            PromptKey::Enter => self.whole().then(|| Some(self.typed.clone())),
-            PromptKey::Backspace => {
-                self.typed.pop();
-                None
-            }
-            PromptKey::Text(text) if !text.chars().any(char::is_control) => {
-                if self.typed.chars().count() + text.chars().count() <= PROMPT_TYPED_MAX {
-                    self.typed.push_str(&text);
-                }
-                None
-            }
-            PromptKey::Text(_) | PromptKey::Other => None,
-        }
+        let said = self.form.key(&key);
+        self.end(said)
     }
 
-    /// **A press at `(x, y)`, in the layer's own logical coordinates** — the act's button once
-    /// the name is whole, the other button always; anywhere else is nothing. Hit-tested in the
-    /// compositor's own document, by the ids [`prompt_html`] gives the two buttons: a document
-    /// no guest holds a handle to, so there is no listener table to consult and nothing a guest
-    /// could have registered.
-    fn press(&self, x: f32, y: f32) -> PromptEnd {
-        let doc = self.doc.as_ref()?;
-        let inner = doc.inner();
-        let mut node_id = inner.hit(x, y)?.node_id;
-        loop {
-            let node = inner.get_node(node_id)?;
-            let id = node
-                .attrs()
-                .and_then(|attrs| attrs.iter().find(|a| a.name.local.as_ref() == "id"))
-                .map(|a| a.value.to_string());
-            match id.as_deref() {
-                Some(PROMPT_DECLINE_ID) => return Some(None),
-                Some(PROMPT_ACT_ID) => return self.whole().then(|| Some(self.typed.clone())),
-                _ => {}
-            }
-            node_id = node.parent?;
-        }
+    /// **A press at `(x, y)`, in the layer's own logical coordinates** ([`Form::press`]).
+    /// Hit-tested in the compositor's own document: a document no guest holds a handle to, so
+    /// there is no listener table to consult and nothing a guest could have registered.
+    fn press(&mut self, x: f32, y: f32) -> PromptEnd {
+        let said = self.form.press(&self.doc.as_ref()?.inner(), x, y);
+        self.end(said)
+    }
+
+    /// What to ask of the input method, for a layer whose corner is at `origin` in the window.
+    fn ime(&self, origin: kurbo::Point) -> Option<PromptIme> {
+        let (field, masked) = self.form.focused()?;
+        let (x, y, w, h) = self.form.caret(&self.doc.as_ref()?.inner())?;
+        Some(PromptIme {
+            prompt: self.id,
+            field,
+            masked,
+            caret: kurbo::Rect::from_origin_size((origin.x + x, origin.y + y), (w, h)),
+        })
     }
 }
 
-/// The id of the button that declines, in [`prompt_html`] and in [`PromptLayer::press`].
+/// The name a prompt asks to have typed back.
 #[cfg(feature = "kuid-desktop")]
-const PROMPT_DECLINE_ID: &str = "prompt-decline";
-/// The id of the button that acts.
+fn prompt_expects(prompt: &kotton_wire::PlatformPrompt) -> &str {
+    match prompt {
+        kotton_wire::PlatformPrompt::DropTenant { pool, .. } => pool,
+        kotton_wire::PlatformPrompt::RemoveOperator { name } => name,
+    }
+}
+
+/// The field a prompt asks to be typed into: a name, drawn as it is typed.
 #[cfg(feature = "kuid-desktop")]
-const PROMPT_ACT_ID: &str = "prompt-act";
+fn prompt_form(prompt: &kotton_wire::PlatformPrompt) -> Form {
+    let label = match prompt {
+        kotton_wire::PlatformPrompt::DropTenant { pool, .. } => format!("Type {pool} to drop them"),
+        kotton_wire::PlatformPrompt::RemoveOperator { name } => {
+            format!("Type {name} to remove them")
+        }
+    };
+    Form::new(vec![Field::plain(label, prompt_expects(prompt), FIELD_MAX)])
+}
+
+/// Whether what is typed is the whole name — the button's state, and Enter's.
+///
+/// **For the person, not the guard.** The daemon's door compares what comes back
+/// (`dropped_once_typed_back`); this is the same comparison made where a slip happens, so the
+/// act is not offered until the name is whole.
+#[cfg(feature = "kuid-desktop")]
+fn prompt_whole(prompt: &kotton_wire::PlatformPrompt, form: &Form) -> bool {
+    let expected = prompt_expects(prompt);
+    !expected.is_empty()
+        && form
+            .field(0)
+            .is_some_and(|f| f.value().as_str() == expected)
+}
 
 /// Text as data in the compositor's own markup: a pool's name came from a guest, and a name
 /// is not markup.
@@ -14933,8 +15133,8 @@ fn escaped(text: &str) -> String {
 }
 
 /// **The prompt's document**: the consent artboard's card (`ui/ink/Consent.dc.html`) —
-/// the reserved mark and *Kotton is asking*, the question, what it costs, the field it asks
-/// to be typed into, and the two acts — on a transparent ground the size of the layer, the
+/// the reserved mark and *Kotton is asking*, the question, what it costs, `form`'s fields, and
+/// the two acts — on a transparent ground the size of the layer, the
 /// card centred in it. The dim under it is not in this document; it is the backdrop the
 /// compositor lays under the whole layer ([`prompt_backdrop`]).
 ///
@@ -14945,12 +15145,12 @@ fn escaped(text: &str) -> String {
 #[cfg(feature = "kuid-desktop")]
 fn prompt_html(
     prompt: &kotton_wire::PlatformPrompt,
-    typed: &str,
+    form: &Form,
     theme: Theme,
     contrast: Contrast,
 ) -> String {
     let tokens = TOKENS_CSS;
-    let (title, lede, label, act, expected) = match prompt {
+    let (title, lede, act) = match prompt {
         kotton_wire::PlatformPrompt::DropTenant { vault, pool } => {
             let (b, p) = (escaped(vault), escaped(pool));
             (
@@ -14960,9 +15160,7 @@ fn prompt_html(
                      copy on {b}, and unpairs their devices. Their data stays theirs, on their \
                      own devices."
                 ),
-                format!("Type {p} to drop them"),
                 format!("Drop {p}"),
-                pool.as_str(),
             )
         }
         kotton_wire::PlatformPrompt::RemoveOperator { name } => {
@@ -14973,17 +15171,17 @@ fn prompt_html(
                     "{n} will no longer add or remove people on this PC. Their account and \
                      everything in it stay theirs, and this PC keeps at least one operator."
                 ),
-                format!("Type {n} to remove them"),
                 format!("Remove {n}"),
-                name.as_str(),
             )
         }
     };
-    let whole = !expected.is_empty() && typed == expected;
-    let well = if typed.is_empty() {
-        format!("<span class=\"hint\">{}</span>", escaped(expected))
-    } else {
-        format!("<span class=\"typed\">{}</span>", escaped(typed))
+    let whole = prompt_whole(prompt, form);
+    let ring = |button: field::Focus| {
+        if form.focus() == button {
+            " focused"
+        } else {
+            ""
+        }
     };
     format!(
         "<html data-theme=\"{theme}\" data-contrast=\"{contrast}\"><head><style>{tokens}\n\
@@ -15009,11 +15207,17 @@ fn prompt_html(
          .label {{ margin: 0 0 var(--space-2); font-size: var(--text-footnote);\n\
            color: var(--color-text-secondary); }}\n\
          .well {{ display: flex; align-items: center; min-height: var(--space-8); box-sizing: border-box;\n\
-           padding: 0 var(--space-3); border-radius: var(--radius-md);\n\
+           padding: var(--space-1) var(--space-3); border-radius: var(--radius-md);\n\
            background: var(--consent-well); font-family: var(--font-mono); }}\n\
+         .line {{ flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-all; }}\n\
+         .composing {{ text-decoration: underline; }}\n\
+         .show {{ margin-left: auto; padding-left: var(--space-3); font-family: var(--font-ui);\n\
+           font-size: var(--text-footnote); color: var(--color-text-secondary); }}\n\
          .hint {{ color: var(--color-text-tertiary); }}\n\
          .caret {{ display: inline-block; width: var(--border-hairline); height: 1.15em;\n\
+           margin-right: calc(-1 * var(--border-hairline)); vertical-align: text-bottom;\n\
            background: var(--color-text); }}\n\
+         .hidden {{ background: transparent; }}\n\
          .acts {{ display: flex; gap: var(--space-3); }}\n\
          .act {{ flex: 1; display: flex; align-items: center; justify-content: center;\n\
            min-height: var(--space-8); padding: var(--space-3) 0; border-radius: var(--radius-md);\n\
@@ -15021,14 +15225,15 @@ fn prompt_html(
          .decline {{ background: var(--consent-btn-bg); color: var(--consent-deny-fg); font-weight: 500; }}\n\
          .danger {{ background: var(--color-danger-quiet); color: var(--consent-danger); font-weight: 600; }}\n\
          .shut {{ opacity: var(--opacity-disabled); }}\n\
+         .focused {{ box-shadow: var(--focus-ring); }}\n\
          </style></head><body>\n\
          <div class=\"card\" role=\"dialog\" aria-label=\"{title}\">\
          <div class=\"who\"><span class=\"mk\">k</span><span class=\"asking\">{asker}</span></div>\
          <div><h1>{title}</h1><p class=\"lede\">{lede}</p></div>\
-         <div><p class=\"label\">{label}</p><div class=\"well\">{well}<span class=\"caret\"></span></div></div>\
+         {fields}\
          <div class=\"acts\">\
-         <div class=\"act decline\" id=\"{decline}\" role=\"button\">Cancel</div>\
-         <div class=\"act danger{shut}\" id=\"{act_id}\" role=\"button\" aria-disabled=\"{disabled}\">{act}</div>\
+         <div class=\"act decline{on_decline}\" id=\"{decline}\" role=\"button\">Cancel</div>\
+         <div class=\"act danger{shut}{on_act}\" id=\"{act_id}\" role=\"button\" aria-disabled=\"{disabled}\">{act}</div>\
          </div></div>\n\
          </body></html>",
         theme = theme.attr(),
@@ -15036,6 +15241,9 @@ fn prompt_html(
         asker = PROMPT_ASKER,
         decline = PROMPT_DECLINE_ID,
         act_id = PROMPT_ACT_ID,
+        fields = form.html(),
+        on_decline = ring(field::Focus::Decline),
+        on_act = ring(field::Focus::Act),
         shut = if whole { "" } else { " shut" },
         disabled = !whole,
     )
@@ -15796,6 +16004,7 @@ impl KuidApp {
         queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<KuidEvent>>>,
         background_tx: BackgroundSender,
         event_queue: std::sync::mpsc::Receiver<blitz_shell::BlitzShellEvent>,
+        why: Why,
     ) -> Self {
         Self {
             inner: blitz_shell::BlitzApplication::new(proxy.clone(), event_queue),
@@ -15809,6 +16018,8 @@ impl KuidApp {
             last_pointer: (0.0, 0.0),
             left_button_held: false,
             last_move_at: std::time::Instant::now(),
+            why,
+            prompt_ime: None,
             clipboard: Box::new(ArboardBridge),
             // Nobody has opened a `Background` yet. Whichever one does is
             // the desktop, and `kuserd` decides which that is from the person's
@@ -16327,15 +16538,43 @@ impl KuidApp {
     }
 
     /// Send the person's answer to prompt `id` up the pair (`DEC-0081`).
-    fn answer_prompt(&self, id: u64, typed: Option<String>) {
+    fn answer_prompt(&self, id: u64, typed: Option<Held>) {
         let _ = self
             .background_tx
             .send(BackgroundMsg::PromptAnswered { id, typed });
     }
 
+    /// The prompt that was up is gone, so the input method is no longer its: what was being
+    /// composed for it is dropped, and is not committed to the shell or to a guest. The shell's
+    /// own field, when one has the focus, is asked for again as blitz asked.
+    fn release_prompt_ime(&mut self) {
+        use winit::window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData};
+        let Some(asked) = self.prompt_ime.take() else {
+            return;
+        };
+        let Some(wid) = self.desktop_window() else {
+            return;
+        };
+        let editing = self.focused_editable(wid).is_some();
+        let Some(view) = self.inner.windows.get(&wid) else {
+            return;
+        };
+        for request in ime_requests(Some(asked), None) {
+            let _ = view.window.request_ime_update(request);
+        }
+        if editing {
+            if let Some(enable) =
+                ImeEnableRequest::new(ImeCapabilities::new(), ImeRequestData::default())
+            {
+                let _ = view.window.request_ime_update(ImeRequest::Enable(enable));
+            }
+        }
+    }
+
     /// End the prompt that is up with `typed` — the answer goes up, the layer comes down.
-    fn end_prompt(&mut self, typed: Option<String>) {
+    fn end_prompt(&mut self, typed: Option<Held>) {
         if let Some(p) = self.prompt.take() {
+            self.release_prompt_ime();
             tracing::info!(
                 id = p.id,
                 answered = typed.is_some(),
@@ -16350,8 +16589,9 @@ impl KuidApp {
     /// where the desk is taken from everyone else: `true` means the event is consumed, and it
     /// reaches no guest, no frame control and not the shell's document. A key is typed into
     /// the prompt ([`PromptLayer::key`]), and so is text an input method composed
-    /// ([`typed_at_prompt`]); a left press is hit-tested against its two buttons
-    /// ([`PromptLayer::press`]); a move, a wheel, any other button and the pointer leaving are
+    /// ([`typed_at_prompt`]); a left press is hit-tested against its fields and buttons
+    /// ([`PromptLayer::press`]), and what it holds shown is hidden when the button comes up or
+    /// the pointer or the keyboard leaves the window; a move, a wheel and any other button are
     /// consumed and do nothing. Everything that is not input — a resize, a scale change, a
     /// modifier state — passes, so the desk still lays itself out under the dim.
     fn prompt_takes(&mut self, event: &winit::event::WindowEvent) -> bool {
@@ -16359,12 +16599,33 @@ impl KuidApp {
         if self.prompt.is_none() {
             return false;
         }
-        if let Some(key) = typed_at_prompt(event) {
-            match self.prompt.as_mut().and_then(|p| p.key(key)) {
+        if let Some(key) = typed_at_prompt(event, self.modifiers) {
+            let end = if key == PromptKey::Paste {
+                let text = self.clipboard.read().map(Held::from);
+                if let (Some(p), Some(text)) = (self.prompt.as_mut(), text) {
+                    p.form.paste(text.as_str());
+                }
+                None
+            } else {
+                self.prompt.as_mut().and_then(|p| p.key(key))
+            };
+            match end {
                 Some(answer) => self.end_prompt(answer),
                 None => self.request_desktop_redraw(),
             }
             return true;
+        }
+        if matches!(
+            event,
+            WindowEvent::PointerButton {
+                button: ButtonSource::Mouse(MouseButton::Left),
+                state: ElementState::Released,
+                ..
+            } | WindowEvent::PointerLeft { .. }
+                | WindowEvent::Focused(false)
+        ) && self.prompt.as_mut().is_some_and(|p| p.form.released())
+        {
+            self.request_desktop_redraw();
         }
         match event {
             WindowEvent::PointerButton {
@@ -16377,12 +16638,13 @@ impl KuidApp {
                 let (desk_w, desk_h) = self.desktop_size();
                 let rect = prompt_rect_of(&self.composited, desk_w, desk_h);
                 let (x, y) = (position.x / scale - rect.x0, position.y / scale - rect.y0);
-                if let Some(answer) = self
+                match self
                     .prompt
-                    .as_ref()
+                    .as_mut()
                     .and_then(|p| p.press(x as f32, y as f32))
                 {
-                    self.end_prompt(answer);
+                    Some(answer) => self.end_prompt(answer),
+                    None => self.request_desktop_redraw(),
                 }
                 true
             }
@@ -17493,7 +17755,8 @@ impl KuidApp {
     /// After Blitz has natively applied a text edit to the focused field, mirror
     /// the field's new value to the owning guest as an `oninput` Dom event so the
     /// guest's state tracks the native buffer (for saving etc.), then repaint.
-    /// No-op unless an editable node is focused. (TEXT-INPUT-PRIMITIVE.)
+    /// No-op unless an editable node is focused, and a value over [`ECHOED_MAX`] is not
+    /// mirrored. (TEXT-INPUT-PRIMITIVE.)
     fn emit_oninput(&self, window_id: winit::window::WindowId) {
         let Some(node_id) = self.focused_editable(window_id) else {
             return;
@@ -17512,7 +17775,7 @@ impl KuidApp {
                 .get_node(node_id)
                 .and_then(|n| n.element_data())
                 .and_then(|e| e.text_input_data())
-                .map(|t| t.editor.text().to_string())
+                .and_then(|t| echoed(t.editor.text().to_string()))
         });
         let element_id = self
             .surfaces
@@ -17802,10 +18065,10 @@ impl KuidApp {
             let prompt_rect = prompt_rect_of(&self.composited, w as f64 / scale, h as f64 / scale);
             if let Some(p) = self.prompt.as_mut() {
                 let size = viewport_of(prompt_rect, scale as f32);
-                let key = (size, theme, contrast, p.typed.clone());
+                let key = (size, theme, contrast, p.form.revision());
                 if p.built.as_ref() != Some(&key) {
                     p.doc = Some(document_at(
-                        &prompt_html(&p.prompt, &p.typed, theme, contrast),
+                        &prompt_html(&p.prompt, &p.form, theme, contrast),
                         size,
                         scale as f32,
                     ));
@@ -17823,6 +18086,12 @@ impl KuidApp {
                         rastered.push("prompt");
                     }
                 }
+                // Laid out above, so this is where the caret is in the frame being drawn.
+                let wanted = p.ime(prompt_rect.origin());
+                for request in ime_requests(self.prompt_ime, wanted) {
+                    let _ = view.window.request_ime_update(request);
+                }
+                self.prompt_ime = wanted;
             }
             // Anything still animating — in the shell or in any composited guest —
             // keeps the paced frame loop alive. A minimised guest is not painted, so its
@@ -18380,6 +18649,7 @@ impl KuidApp {
             // waiting on a question the desk no longer shows.
             KuidEvent::Prompt { id, prompt } => {
                 if let Some(old) = self.prompt.take() {
+                    self.release_prompt_ime();
                     self.answer_prompt(old.id, None);
                 }
                 tracing::info!(id, "kuid: the platform is asking — the desk is dimmed");
@@ -18392,11 +18662,12 @@ impl KuidApp {
             KuidEvent::PromptWithdraw { id } => {
                 if self.prompt.as_ref().is_some_and(|p| p.id == id) {
                     self.prompt = None;
+                    self.release_prompt_ime();
                     tracing::info!(id, "kuid: the daemon withdrew its question");
                     self.request_desktop_redraw();
                 }
             }
-            KuidEvent::ChannelClosed => leave(self, event_loop),
+            KuidEvent::Leave(why) => leave(self, event_loop, why),
         }
     }
 }
@@ -18487,6 +18758,9 @@ impl<'a> ExitsTheLoop for dyn winit::event_loop::ActiveEventLoop + 'a {
 #[cfg(feature = "kuid-desktop")]
 trait TornDownBeforeLeaving {
     fn tear_down_for_exit(&mut self);
+    /// Record why, and say so to the daemon if it is the person's choice
+    /// ([`leaving_because`]).
+    fn leaving_because(&mut self, why: Leaving);
 }
 
 /// **The order a teardown-before-exit keeps, over the fields it keeps it on.**
@@ -18560,8 +18834,8 @@ fn released_before_the_pump_stops<State, View>(
 
 /// **Leave Kotton.** Every way out of the desktop calls this, and nothing else calls
 /// `ActiveEventLoop::exit`. There are two: the platform's close button, and the daemon's
-/// channel closing ([`KuidEvent::ChannelClosed`]), whether or not a window is open. A third
-/// is to reach this same exit rather than make its own.
+/// channel ending or saying something unreadable ([`KuidEvent::Leave`]), whether or not a
+/// window is open. A third is to reach this same exit rather than make its own.
 ///
 /// **It tears down first, and that order is the fix.** `ApplicationHandler::exiting` — the
 /// hook the record names — **is not a method of winit 0.31's `ApplicationHandler`**; the
@@ -18575,24 +18849,22 @@ fn released_before_the_pump_stops<State, View>(
 /// caller reaches this from inside a winit callback, before the exit it requests is
 /// honoured — so [`TornDownBeforeLeaving::tear_down_for_exit`] runs here.
 ///
-/// **What happens after:** `run_app` returns
-/// `Ok(())`, [`run_rendering_loop`] maps that to `Ok(())`, and `main` returns it — process
-/// status 0, once [`leave_the_runtime`] has given up the runtime without waiting on the
-/// surface channel. `kuserd`'s `supervise_kuid` reads a successful status as *stop
-/// supervising* ("kuid exited cleanly; stopping supervision"): it detaches its end of the
-/// surface pair and clears the sidecar's `running` and `pid`, and does **not** restart with
-/// backoff, which is what it does for any other status. The daemon keeps running, headless.
-/// A close that meant more than that — ending the session, stopping the daemon — would be a
-/// ruling, and `TASK-closing-the-desktop-window-does-what-quit-does` is a bug fix; its *What
-/// this does not decide* is where that question is parked.
+/// **Then it says why**, after the teardown so that a prompt still up is answered before the
+/// daemon is told that the person closed the window.
+///
+/// **What happens after:** `run_app` returns, and [`left`] waits for that news to be written if
+/// there is any, gives up the runtime without waiting on the surface channel, and hands `main`
+/// the exit status ([`Leaving::status`]). Closing the window quits Kotton: the daemon is told
+/// [`CompositorEvent::QuitRequested`], and what quitting costs is the daemon's to decide.
 #[cfg(feature = "kuid-desktop")]
-fn leave<A, L>(app: &mut A, event_loop: &L)
+fn leave<A, L>(app: &mut A, event_loop: &L, why: Leaving)
 where
     A: TornDownBeforeLeaving + ?Sized,
     L: ExitsTheLoop + ?Sized,
 {
     app.tear_down_for_exit();
-    tracing::info!("kuid: leaving — the event loop was asked to exit");
+    app.leaving_because(why);
+    tracing::info!(?why, "kuid: leaving — the event loop was asked to exit");
     event_loop.exit();
 }
 
@@ -18632,6 +18904,24 @@ fn close_request_leaves() -> bool {
     true
 }
 
+/// The longest value of an app's own field that is sent back to the app as it is typed into, in
+/// bytes. The whole value goes up again for every key, so it has a bound well under a frame's.
+#[cfg(feature = "kuid-desktop")]
+const ECHOED_MAX: usize = 1024 * 1024;
+
+/// `value`, unless it is over [`ECHOED_MAX`].
+#[cfg(feature = "kuid-desktop")]
+fn echoed(value: String) -> Option<String> {
+    if value.len() > ECHOED_MAX {
+        tracing::debug!(
+            len = value.len(),
+            "kuid: a field's value is too long to echo"
+        );
+        return None;
+    }
+    Some(value)
+}
+
 /// kuid's answer to `WindowEvent::CloseRequested` — the decision and its effect together,
 /// with nothing of winit in it at all, which is what lets a test drive it.
 ///
@@ -18646,7 +18936,7 @@ where
     L: ExitsTheLoop + ?Sized,
 {
     if close_request_leaves() {
-        leave(app, event_loop);
+        leave(app, event_loop, Leaving::Closed);
         true
     } else {
         false
@@ -18683,6 +18973,10 @@ impl TornDownBeforeLeaving for KuidApp {
             &mut self.inner.windows,
         );
         tracing::info!("kuid: the desktop is torn down while the loop is still pumping");
+    }
+
+    fn leaving_because(&mut self, why: Leaving) {
+        leaving_because(&self.why, &self.background_tx, why);
     }
 }
 
@@ -26878,6 +27172,8 @@ mod leaving {
         /// a field of the handler at all, and this is the smallest way to say the same
         /// thing about a field.
         event_loop: std::rc::Rc<CountingLoop>,
+        /// Every reason to leave it was given, in order.
+        why: Vec<Leaving>,
     }
 
     impl Desktop {
@@ -26895,6 +27191,7 @@ mod leaving {
                 attribution_raster: SurfaceBuffer::new(),
                 gpu: SurfaceGpu::new(),
                 event_loop: std::rc::Rc::new(CountingLoop::default()),
+                why: Vec::new(),
             }
         }
 
@@ -27005,6 +27302,10 @@ mod leaving {
                 &mut self.views,
             );
         }
+
+        fn leaving_because(&mut self, why: Leaving) {
+            self.why.push(why);
+        }
     }
 
     /// The condition the record states: the close button asks the loop to exit.
@@ -27030,6 +27331,7 @@ mod leaving {
             1,
             "the close button did not ask the loop to exit"
         );
+        assert_eq!(app.why, [Leaving::Closed]);
     }
 
     /// **The path the owner actually runs: unlock, the shell relaunches, then the X.**
@@ -27222,8 +27524,8 @@ mod leaving {
 }
 
 /// **The daemon's channel closing reaches the pump**: whatever was asked first, then
-/// [`KuidEvent::ChannelClosed`], with a wake after each. `scripts/window.sh` holds the rest,
-/// that the process then exits 0.
+/// [`KuidEvent::Leave`], with a wake after each. `scripts/window.sh` holds the rest, that the
+/// process then exits with [`Leaving`]'s status.
 #[cfg(all(test, feature = "kuid-desktop"))]
 mod the_channel_closing {
     use super::*;
@@ -27253,7 +27555,10 @@ mod the_channel_closing {
     #[test]
     fn a_channel_that_closes_at_once_asks_the_pump_to_leave() {
         let (events, wakes) = queued_by(&[], true);
-        assert!(matches!(events[..], [KuidEvent::ChannelClosed]));
+        assert!(matches!(
+            events[..],
+            [KuidEvent::Leave(Leaving::ChannelEnded)]
+        ));
         assert_eq!(wakes, 1);
     }
 
@@ -27265,7 +27570,10 @@ mod the_channel_closing {
         let (events, wakes) = queued_by(&[raise], true);
         assert!(matches!(
             events[..],
-            [KuidEvent::Raise { .. }, KuidEvent::ChannelClosed]
+            [
+                KuidEvent::Raise { .. },
+                KuidEvent::Leave(Leaving::ChannelEnded)
+            ]
         ));
         assert_eq!(wakes, 2);
     }
@@ -27309,8 +27617,83 @@ mod the_channel_closing {
         }));
         drop(out_tx);
         let events: Vec<KuidEvent> = queue.lock().unwrap().drain(..).collect();
-        assert!(matches!(events[..], [KuidEvent::ChannelClosed]));
+        assert!(matches!(
+            events[..],
+            [KuidEvent::Leave(Leaving::ChannelEnded)]
+        ));
         assert_eq!(wakes.get(), 1);
+    }
+
+    /// An event over the frame ceiling is not written and does not end the writer: the next one
+    /// goes out, and nothing asks the pump to leave.
+    #[test]
+    fn an_event_over_the_frame_ceiling_is_not_written_and_the_next_one_is() {
+        struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl tokio::io::AsyncWrite for Kept {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                bytes: &[u8],
+            ) -> std::task::Poll<io::Result<usize>> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                std::task::Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let error = |bytes: usize| {
+            FromCompositor::Event(CompositorEvent::SurfaceError {
+                handle: SurfaceHandle::mint(),
+                reason: "x".repeat(bytes),
+            })
+        };
+        let around = encoded_len(&error(0));
+        let at_the_ceiling = error(kotton_ipc::MAX_FRAME_LEN - around);
+        let over = error(kotton_ipc::MAX_FRAME_LEN - around + 1);
+        assert_eq!(encoded_len(&at_the_ceiling), kotton_ipc::MAX_FRAME_LEN);
+        assert_eq!(
+            encoded_len(&at_the_ceiling),
+            serde_json::to_vec(&at_the_ceiling).unwrap().len()
+        );
+
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        for msg in [over, at_the_ceiling] {
+            out_tx.send(msg).expect("the writer is up");
+        }
+        drop(out_tx);
+        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        rt.block_on(write_surface_channel(
+            out_rx,
+            Kept(written.clone()),
+            queue.clone(),
+            || (),
+        ));
+        assert_eq!(
+            written.lock().unwrap().len(),
+            4 + kotton_ipc::MAX_FRAME_LEN,
+            "one frame, and it is the one that fits"
+        );
+        assert!(queue.lock().unwrap().is_empty(), "the compositor stays up");
+    }
+
+    /// A field's value goes back to its app up to a mebibyte, and not past it.
+    #[test]
+    fn a_fields_value_over_a_mebibyte_is_not_echoed() {
+        let fits = "x".repeat(ECHOED_MAX);
+        assert_eq!(echoed(fits.clone()).map(|v| v.len()), Some(ECHOED_MAX));
+        assert_eq!(echoed(fits + "x"), None);
     }
 
     /// The same, noticed from the reader's side when a second request does come.
@@ -27320,7 +27703,10 @@ mod the_channel_closing {
         let (events, _) = queued_by(&[withdraw(), withdraw()], false);
         assert!(matches!(
             events[..],
-            [KuidEvent::PromptWithdraw { .. }, KuidEvent::ChannelClosed]
+            [
+                KuidEvent::PromptWithdraw { .. },
+                KuidEvent::Leave(Leaving::ChannelEnded)
+            ]
         ));
     }
 }
@@ -27396,6 +27782,219 @@ mod leaving_the_runtime {
             took < BOUND,
             "leaving waited {took:?} on the surface channel's read — that is the deadlock"
         );
+        drop(write);
+    }
+
+    /// The compositor's end of the pair, as its writer has it.
+    struct Pipe(UnixStream);
+
+    impl tokio::io::AsyncWrite for Pipe {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(io::Write::write(&mut self.0, bytes))
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(io::Write::flush(&mut self.0))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The part of `KuidApp` that leaving reads: why, and where the news of it goes. A prompt is
+    /// up, so tearing down has an answer to send first.
+    struct App {
+        why: Why,
+        background_tx: BackgroundSender,
+    }
+
+    impl TornDownBeforeLeaving for App {
+        fn tear_down_for_exit(&mut self) {
+            let _ = self
+                .background_tx
+                .send(BackgroundMsg::PromptAnswered { id: 7, typed: None });
+        }
+        fn leaving_because(&mut self, why: Leaving) {
+            leaving_because(&self.why, &self.background_tx, why);
+        }
+    }
+
+    struct Loop;
+    impl ExitsTheLoop for Loop {
+        fn exit(&self) {}
+    }
+
+    /// The process from its channel's tasks to its exit status, without a window: a read
+    /// nobody ends is in flight, the tasks that write are up, and `leaves` is what happens to
+    /// the app. Gives back the status and how long leaving took after that.
+    fn status_after(
+        replies: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+        leaves: impl FnOnce(&mut App),
+    ) -> (u8, Duration) {
+        let (rt, write) = a_runtime_blocked_on_a_read();
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (background_tx, background_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (writing, writer_done) = std::sync::mpsc::channel::<()>();
+        // Held to the end, as the task that reads the channel holds it.
+        let _reader = out_tx.clone();
+        rt.spawn(forward_events(background_rx, out_tx));
+        rt.spawn(async move {
+            write_surface_channel(out_rx, replies, Default::default(), || ()).await;
+            drop(writing);
+        });
+        let mut app = App {
+            why: Why::default(),
+            background_tx,
+        };
+        leaves(&mut app);
+        let why = app.why.clone();
+        drop(app);
+        let started = Instant::now();
+        let status = left(
+            HeldRuntime(Some(rt)),
+            &writer_done,
+            Ok(()),
+            why.get().copied(),
+        )
+        .expect("a reason to leave");
+        let took = started.elapsed();
+        drop(write);
+        (status, took)
+    }
+
+    /// What the reader asks of the pump for a daemon that says `said` and closes its end.
+    fn reason_after(said: &[u8]) -> Leaving {
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::runtime::Runtime::new()
+            .expect("a runtime")
+            .block_on(serve_surface_channel(said, queue.clone(), || (), out_tx));
+        let mut events: std::collections::VecDeque<KuidEvent> =
+            std::mem::take(&mut *queue.lock().unwrap());
+        match (events.pop_front(), events.pop_front()) {
+            (Some(KuidEvent::Leave(why)), None) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// **The person closed the window: the daemon is told, and the status is 0.** The answer to
+    /// a prompt that was still up goes first, and the news is the last thing said.
+    #[test]
+    fn closing_the_window_tells_the_daemon_and_leaves_with_0() {
+        let (mut daemon, ours) = UnixStream::pair().expect("a socket pair");
+        let (status, took) = status_after(Pipe(ours), |app| {
+            assert!(close_requested(app, &Loop));
+            // The daemon closes its end over the news; the person's choice stands.
+            leave(app, &Loop, Leaving::ChannelEnded);
+        });
+        assert_eq!(status, 0);
+        assert!(took < BOUND, "{took:?}");
+        let mut said = Vec::new();
+        daemon.set_read_timeout(Some(BOUND)).expect("a timeout");
+        daemon.read_to_end(&mut said).expect("what was written");
+        let mut events = Vec::new();
+        let mut rest = &said[..];
+        while let Some((len, more)) = rest.split_first_chunk::<4>() {
+            let (frame, more) = more.split_at(u32::from_le_bytes(*len) as usize);
+            events.push(serde_json::from_slice::<FromCompositor>(frame).expect("a frame"));
+            rest = more;
+        }
+        let quits = events
+            .iter()
+            .filter(|e| matches!(e, FromCompositor::Event(CompositorEvent::QuitRequested)));
+        assert_eq!(quits.count(), 1, "{events:?}");
+        assert!(
+            matches!(
+                events[..],
+                [
+                    FromCompositor::Event(CompositorEvent::PromptAnswered { id: 7, typed: None }),
+                    ..,
+                    FromCompositor::Event(CompositorEvent::QuitRequested)
+                ]
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// **A daemon that takes nothing does not hold a closed window**: the wait has an end, and
+    /// it was still the person's choice.
+    #[test]
+    fn closing_the_window_does_not_wait_for_ever_on_a_daemon_that_takes_nothing() {
+        struct Stuck;
+        impl tokio::io::AsyncWrite for Stuck {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &[u8],
+            ) -> std::task::Poll<io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+        let (status, took) = status_after(Stuck, |app| {
+            close_requested(app, &Loop);
+        });
+        assert_eq!(status, 0);
+        assert!(
+            took >= QUIT_WRITTEN_WITHIN && took < QUIT_WRITTEN_WITHIN + BOUND,
+            "{took:?}"
+        );
+    }
+
+    /// **The channel ended and nobody closed the window: 3**, and the daemon is told nothing.
+    #[test]
+    fn a_channel_that_ends_leaves_with_3() {
+        let (mut daemon, ours) = UnixStream::pair().expect("a socket pair");
+        let why = reason_after(&[]);
+        assert_eq!(why, Leaving::ChannelEnded);
+        let (status, took) = status_after(Pipe(ours), |app| leave(app, &Loop, why));
+        assert_eq!(status, 3);
+        assert!(took < BOUND, "{took:?}");
+        let mut said = Vec::new();
+        daemon.set_read_timeout(Some(BOUND)).expect("a timeout");
+        daemon.read_to_end(&mut said).expect("what was written");
+        assert!(!String::from_utf8_lossy(&said).contains("QuitRequested"));
+    }
+
+    /// **A frame this process will not read: 2.** One whose length is over the ceiling, and one
+    /// that is not a request.
+    #[test]
+    fn a_refused_frame_leaves_with_2() {
+        for said in [&[0xff; 8][..], b"\x02\0\0\0{}"] {
+            let why = reason_after(said);
+            assert_eq!(why, Leaving::Refused);
+            let (_daemon, ours) = UnixStream::pair().expect("a socket pair");
+            let (status, _) = status_after(Pipe(ours), |app| leave(app, &Loop, why));
+            assert_eq!(status, 2);
+        }
+    }
+
+    /// An event loop that ends with nobody having asked is not a choice: never status 0.
+    #[test]
+    fn a_loop_that_ends_for_no_reason_is_an_error() {
+        let (rt, write) = a_runtime_blocked_on_a_read();
+        let (_writing, writer_done) = std::sync::mpsc::channel::<()>();
+        assert!(left(HeldRuntime(Some(rt)), &writer_done, Ok(()), None).is_err());
         drop(write);
     }
 
@@ -29192,11 +29791,24 @@ mod prompt_layer {
     use super::chrome_tests::layer_at;
     use super::*;
 
+    use winit::keyboard::ModifiersState;
+
     fn drop_sam() -> kotton_wire::PlatformPrompt {
         kotton_wire::PlatformPrompt::DropTenant {
             vault: "kotton".into(),
             pool: "sam".into(),
         }
+    }
+
+    /// `prompt`'s form with `text` typed into it.
+    fn typed(prompt: &kotton_wire::PlatformPrompt, text: &str) -> Form {
+        let mut form = prompt_form(prompt);
+        form.key(&PromptKey::Text(text.into()));
+        form
+    }
+
+    fn typed_into(layer: &PromptLayer) -> &str {
+        layer.form.field(0).unwrap().value().as_str()
     }
 
     /// A desk of 1440×900 with the shell's menubar and dock and one window, at the rects
@@ -29458,8 +30070,9 @@ mod prompt_layer {
     #[test]
     fn a_prompt_takes_the_name_typed_back_and_answers_only_once_whole() {
         use winit::keyboard::{Key, NamedKey};
-        let text = |t: &str| prompt_key(&Key::Character(t.into()));
-        let named = |n: NamedKey| prompt_key(&Key::Named(n));
+        let none = ModifiersState::empty();
+        let text = |t: &str| prompt_key(&Key::Character(t.into()), none);
+        let named = |n: NamedKey| prompt_key(&Key::Named(n), none);
         let mut p = PromptLayer::new(7, drop_sam());
         assert_eq!(
             p.key(named(NamedKey::Enter)),
@@ -29469,7 +30082,7 @@ mod prompt_layer {
         for k in ["S", "a", "m"] {
             assert_eq!(p.key(text(k)), None);
         }
-        assert!(!p.whole(), "Sam is not sam");
+        assert!(!prompt_whole(&p.prompt, &p.form), "Sam is not sam");
         assert_eq!(p.key(named(NamedKey::Enter)), None);
         for _ in 0..3 {
             p.key(named(NamedKey::Backspace));
@@ -29478,23 +30091,24 @@ mod prompt_layer {
             p.key(text(k));
         }
         p.key(text("\u{7}"));
-        p.key(named(NamedKey::Tab));
+        p.key(named(NamedKey::F1));
         p.key(named(NamedKey::Home));
         assert_eq!(
-            p.typed, "sam",
+            typed_into(&p),
+            "sam",
             "a control character and a named key type nothing"
         );
-        assert_eq!(p.key(named(NamedKey::Enter)), Some(Some("sam".to_owned())));
+        assert_eq!(p.key(named(NamedKey::Enter)), Some(Some("sam".into())));
         assert_eq!(
             p.key(named(NamedKey::Escape)),
             Some(None),
             "Escape declines"
         );
         let mut long = PromptLayer::new(8, drop_sam());
-        for _ in 0..(PROMPT_TYPED_MAX + 10) {
+        for _ in 0..(FIELD_MAX + 10) {
             long.key(text("x"));
         }
-        assert_eq!(long.typed.chars().count(), PROMPT_TYPED_MAX);
+        assert_eq!(typed_into(&long).len(), FIELD_MAX);
 
         // The two buttons, in the document the compositor draws.
         let size = (900, 700);
@@ -29508,7 +30122,7 @@ mod prompt_layer {
         };
         let build = |layer: &mut PromptLayer| {
             let mut doc = document_at(
-                &prompt_html(&layer.prompt, &layer.typed, Theme::Dark, Contrast::Standard),
+                &prompt_html(&layer.prompt, &layer.form, Theme::Dark, Contrast::Standard),
                 size,
                 1.0,
             );
@@ -29526,15 +30140,128 @@ mod prompt_layer {
         assert_eq!(asking.press(2.0, 2.0), None, "the dim is not a button");
         assert_eq!(asking.press(decline.0, decline.1), Some(None));
         for k in ["s", "a", "m"] {
-            asking.key(PromptKey::Text(k.to_owned()));
+            asking.key(PromptKey::Text(k.into()));
         }
         build(&mut asking);
-        assert_eq!(asking.press(act.0, act.1), Some(Some("sam".to_owned())));
+        assert_eq!(asking.press(act.0, act.1), Some(Some("sam".into())));
+        assert_eq!(
+            asking.press(2.0, 2.0),
+            None,
+            "a whole name is not an answer until it is given"
+        );
+
+        // By the keyboard alone: Tab goes on to the two buttons, and Enter presses one.
+        asking.key(named(NamedKey::Tab));
+        assert_eq!(asking.key(named(NamedKey::Enter)), Some(None));
+        asking.key(named(NamedKey::Tab));
+        assert_eq!(asking.key(named(NamedKey::Enter)), Some(Some("sam".into())));
+    }
+
+    /// **A shortcut types nothing**, V is the paste chord, and AltGr is not a shortcut.
+    #[test]
+    fn a_character_with_control_held_is_a_shortcut_and_v_pastes() {
+        use winit::keyboard::{Key, NamedKey};
+        let key = |c: &str, mods| prompt_key(&Key::Character(c.into()), mods);
+        let (ctrl, alt, meta) = (
+            ModifiersState::CONTROL,
+            ModifiersState::ALT,
+            ModifiersState::META,
+        );
+        assert_eq!(key("v", ctrl), PromptKey::Paste);
+        assert_eq!(key("V", ctrl | ModifiersState::SHIFT), PromptKey::Paste);
+        assert_eq!(key("c", ctrl), PromptKey::Other);
+        assert_eq!(key("x", meta), PromptKey::Other);
+        let cmd_v = if cfg!(target_os = "macos") {
+            PromptKey::Paste
+        } else {
+            PromptKey::Other
+        };
+        assert_eq!(key("v", meta), cmd_v);
+        assert_eq!(key("@", ctrl | alt), PromptKey::Text("@".into()));
+        assert_eq!(
+            key("v", ModifiersState::empty()),
+            PromptKey::Text("v".into())
+        );
+        for (mods, back) in [
+            (ModifiersState::empty(), false),
+            (ModifiersState::SHIFT, true),
+        ] {
+            assert_eq!(
+                prompt_key(&Key::Named(NamedKey::Tab), mods),
+                PromptKey::Tab { back }
+            );
+        }
+    }
+
+    /// **The window is asked for composed text while a field has the focus**, told where the
+    /// caret is when it moves, asked afresh for another field, and let go of afterwards; and a
+    /// masked field is said to be one.
+    #[test]
+    fn the_input_method_is_asked_for_while_a_field_has_the_focus() {
+        use winit::window::{ImeHint, ImePurpose, ImeRequest};
+        let mut p = PromptLayer::new(7, drop_sam());
+        let build = |p: &mut PromptLayer| {
+            let html = prompt_html(&p.prompt, &p.form, Theme::Dark, Contrast::Standard);
+            let mut doc = document_at(&html, (900, 700), 1.0);
+            doc.inner_mut().resolve(0.0);
+            p.doc = Some(doc);
+        };
+        let origin = kurbo::Point::new(0.0, 32.0);
+        build(&mut p);
+        let first = p.ime(origin).expect("the field has the focus");
+        assert!(first.caret.y0 > 32.0 && first.caret.height() > 0.0);
+        match &ime_requests(None, Some(first))[..] {
+            [ImeRequest::Disable, ImeRequest::Enable(enable)] => {
+                assert!(enable.capabilities().cursor_area());
+                let data = enable.request_data();
+                assert!(data.cursor_area.is_some());
+                assert_eq!(
+                    data.hint_and_purpose,
+                    Some((ImeHint::NONE, ImePurpose::Normal))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(ime_requests(Some(first), Some(first)).is_empty());
+
+        p.key(PromptKey::Text("sa".into()));
+        build(&mut p);
+        let moved = p.ime(origin).unwrap();
+        assert!(moved.caret.x0 > first.caret.x0, "{first:?} {moved:?}");
+        assert!(matches!(
+            ime_requests(Some(first), Some(moved))[..],
+            [ImeRequest::Update(_)]
+        ));
+
+        let secret = PromptIme {
+            field: 1,
+            masked: true,
+            ..moved
+        };
+        match &ime_requests(Some(moved), Some(secret))[..] {
+            [ImeRequest::Disable, ImeRequest::Enable(enable)] => assert_eq!(
+                enable.request_data().hint_and_purpose,
+                Some((
+                    ImeHint::HIDDEN_TEXT | ImeHint::SENSITIVE_DATA,
+                    ImePurpose::Password
+                ))
+            ),
+            other => panic!("{other:?}"),
+        }
+
+        p.key(PromptKey::Tab { back: false });
+        build(&mut p);
+        assert_eq!(p.ime(origin), None, "a button has the focus");
+        assert!(matches!(
+            ime_requests(Some(moved), None)[..],
+            [ImeRequest::Disable]
+        ));
+        assert!(ime_requests(None, None).is_empty());
     }
 
     /// **While a prompt is up it takes composed text as it takes keys.** Every event of an
     /// input method is the prompt's ([`typed_at_prompt`] is what `prompt_takes` consumes by);
-    /// what it commits is typed, and what it is still composing is not.
+    /// what it commits is typed, and what it is still composing is drawn and is not.
     #[test]
     fn a_prompt_takes_composed_text_as_it_takes_keys() {
         use winit::event::{Ime, WindowEvent};
@@ -29550,14 +30277,19 @@ mod prompt_layer {
             },
             Ime::Disabled,
         ] {
-            let key = typed_at_prompt(&WindowEvent::Ime(ime.clone()))
+            let key = typed_at_prompt(&WindowEvent::Ime(ime.clone()), ModifiersState::empty())
                 .unwrap_or_else(|| panic!("{ime:?} is not the prompt's"));
             assert_eq!(p.key(key), None);
+            let composing = matches!(&ime, Ime::Preedit(text, _) if !text.is_empty());
+            assert_eq!(p.form.html().contains("class=\"composing\">sa<"), composing);
+            if composing {
+                assert_eq!(typed_into(&p), "", "composed text is not typed yet");
+            }
         }
-        assert_eq!(p.typed, "sam");
-        assert_eq!(p.key(PromptKey::Enter), Some(Some("sam".to_owned())));
+        assert_eq!(typed_into(&p), "sam");
+        assert_eq!(p.key(PromptKey::Enter), Some(Some("sam".into())));
         assert_eq!(
-            typed_at_prompt(&WindowEvent::RedrawRequested),
+            typed_at_prompt(&WindowEvent::RedrawRequested, ModifiersState::empty()),
             None,
             "an event that types nothing is not consumed as typing"
         );
@@ -29573,7 +30305,7 @@ mod prompt_layer {
     #[test]
     fn removing_an_operator_asks_for_their_name_on_the_same_card() {
         let ana = kotton_wire::PlatformPrompt::RemoveOperator { name: "Ana".into() };
-        let asking = prompt_html(&ana, "An", Theme::Dark, Contrast::Standard);
+        let asking = prompt_html(&ana, &typed(&ana, "An"), Theme::Dark, Contrast::Standard);
         for want in [
             "Remove Ana as an operator?",
             "Type Ana to remove them",
@@ -29593,15 +30325,11 @@ mod prompt_layer {
         for ch in ["A", "n", "a"] {
             layer.key(PromptKey::Text(ch.into()));
         }
-        assert_eq!(layer.key(PromptKey::Enter), Some(Some("Ana".to_owned())));
-        let hostile = prompt_html(
-            &kotton_wire::PlatformPrompt::RemoveOperator {
-                name: "<i>x</i>".into(),
-            },
-            "",
-            Theme::Light,
-            Contrast::More,
-        );
+        assert_eq!(layer.key(PromptKey::Enter), Some(Some("Ana".into())));
+        let markup = kotton_wire::PlatformPrompt::RemoveOperator {
+            name: "<i>x</i>".into(),
+        };
+        let hostile = prompt_html(&markup, &typed(&markup, ""), Theme::Light, Contrast::More);
         assert!(
             !hostile.contains("<i>x</i>") && hostile.contains("&lt;i&gt;x&lt;/i&gt;"),
             "{hostile}"
@@ -29610,7 +30338,12 @@ mod prompt_layer {
 
     #[test]
     fn the_prompt_is_the_consent_card_and_what_it_names_is_text() {
-        let asking = prompt_html(&drop_sam(), "sa", Theme::Dark, Contrast::Standard);
+        let asking = prompt_html(
+            &drop_sam(),
+            &typed(&drop_sam(), "sa"),
+            Theme::Dark,
+            Contrast::Standard,
+        );
         for want in [
             "var(--consent-surface)",
             "var(--consent-radius)",
@@ -29627,17 +30360,23 @@ mod prompt_layer {
         ] {
             assert!(asking.contains(want), "{want}: {asking}");
         }
-        let whole = prompt_html(&drop_sam(), "sam", Theme::Light, Contrast::More);
+        let whole = prompt_html(
+            &drop_sam(),
+            &typed(&drop_sam(), "sam"),
+            Theme::Light,
+            Contrast::More,
+        );
         assert!(
             whole.contains("aria-disabled=\"false\"") && whole.contains("data-theme=\"light\""),
             "{whole}"
         );
+        let markup = kotton_wire::PlatformPrompt::DropTenant {
+            vault: "b".into(),
+            pool: "<b>x</b>".into(),
+        };
         let hostile = prompt_html(
-            &kotton_wire::PlatformPrompt::DropTenant {
-                vault: "b".into(),
-                pool: "<b>x</b>".into(),
-            },
-            "",
+            &markup,
+            &typed(&markup, ""),
             Theme::Dark,
             Contrast::Standard,
         );

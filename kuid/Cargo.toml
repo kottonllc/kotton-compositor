@@ -6,7 +6,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [features]
-kuid-desktop = ["dep:blitz-shell", "dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:anyrender_vello_cpu", "dep:anyrender", "dep:blitz-paint", "dep:kurbo", "dep:peniko", "dep:winit", "dep:serde", "dep:serde_json", "dep:arboard", "vello-multithreading"]
+kuid-desktop = ["dep:blitz-shell", "dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:anyrender_vello_cpu", "dep:anyrender", "dep:blitz-paint", "dep:kurbo", "dep:peniko", "dep:winit", "dep:serde", "dep:serde_json", "dep:arboard", "dep:unicode-segmentation", "dep:zeroize", "vello-multithreading"]
 
 # The renderer, as a toggle — the seam IDEA-blitz-03-gpu-windows called "remaining".
 #
@@ -106,6 +106,10 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
 # OS clipboard bridge (RFC-0032) — desktop only; needs a display connection.
 arboard = { version = "3", optional = true }
+# What a person sees as one character, for the caret of a field; and memory that is zeroed when
+# it is dropped, for what they typed. Both are already in the tree, so these add two names.
+unicode-segmentation = { version = "1.13", optional = true }
+zeroize = { version = "1.9", optional = true }
 
 [dev-dependencies]
 # The wide-tile tests paint through anyrender directly and build a real blitz
