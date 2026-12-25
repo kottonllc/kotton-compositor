@@ -23,9 +23,57 @@ fn pages() -> Vec<(Theme, String)> {
         .collect()
 }
 
+/// The attributes in `html` that could draw something of their own: any on an element but
+/// `class`, `id`, `role` and `aria-*`, and on the root also `lang`, `data-theme` and
+/// `data-motion`.
+fn attributes_refused(html: &str) -> Vec<&str> {
+    let mut refused = Vec::new();
+    for tag in html.split('<').skip(1) {
+        let tag = tag.split('>').next().unwrap().trim_end_matches('/');
+        if tag.starts_with(['/', '!']) {
+            continue;
+        }
+        let (element, mut rest) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            let end = rest
+                .find(|c: char| c == '=' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            let (name, after) = rest.split_at(end);
+            let allowed = matches!(name, "class" | "id" | "role")
+                || name.starts_with("aria-")
+                || (element == "html" && matches!(name, "lang" | "data-theme" | "data-motion"));
+            if !allowed {
+                refused.push(name);
+            }
+            rest = match after.trim_start().strip_prefix('=') {
+                None => after,
+                Some(value) => match value.trim_start().strip_prefix('"') {
+                    Some(quoted) => quoted.split_once('"').map_or("", |(_, next)| next),
+                    None => value
+                        .trim_start()
+                        .split_once(char::is_whitespace)
+                        .map_or("", |(_, next)| next),
+                },
+            };
+        }
+    }
+    refused
+}
+
+#[test]
+fn an_attribute_that_draws_is_refused() {
+    let drawn = r##"<svg width="12" fill="#fff"></svg>"##;
+    assert_eq!(attributes_refused(drawn), ["width", "fill"]);
+}
+
 /// **Every colour, length and size the pages draw with is one `tokens` names.** Outside the
 /// tokens' own rule, a declaration holds names of tokens, words of CSS from the list here,
-/// and zero; no element has a style of its own; and every name used is one of the tokens'.
+/// and zero; no element has a style of its own, or in the body any attribute but those
+/// [`attributes_refused`] lets by; and every name used is one of the tokens'.
 #[test]
 fn a_page_draws_with_the_tokens_and_no_value_of_its_own() {
     const WORDS: &[&str] = &[
@@ -46,6 +94,11 @@ fn a_page_draws_with_the_tokens_and_no_value_of_its_own() {
         assert_eq!(html.matches(&tokens).count(), 1);
         let html = html.replace(&tokens, "");
         assert!(!html.contains("style="), "{html}");
+        let root = &html[html.find("<html").unwrap()..html.find("<head").unwrap()];
+        let body = &html[html.find("<body").unwrap()..];
+        for part in [root, body] {
+            assert_eq!(attributes_refused(part), [""; 0], "{html}");
+        }
         for sheet in html.split("<style>").skip(1) {
             let sheet = sheet.split("</style>").next().unwrap();
             for rule in sheet.split('}').filter(|r| !r.trim().is_empty()) {

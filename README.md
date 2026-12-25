@@ -65,8 +65,8 @@ the contract gives an app no place to keep a choice without a grant, and the des
 
 ## Checks
 
-`just lint` runs every check but the sign-off and the Windows build, which have their own
-workflows: the text rules in `scripts/hygiene.sh`, formatting, clippy for each row of the
+`just lint` runs every check for `kuid` but the sign-off and the Windows build, which have their
+own workflows: the text rules in `scripts/hygiene.sh`, formatting, clippy for each row of the
 table above, the tests with and without the graphics-card renderer, and `just window`. Install
 `just` with `cargo install just --locked --version 1.60.0`.
 
@@ -75,7 +75,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   with a window open and with none, when an answer cannot be written, and when it is sent a
   frame it cannot read. It needs `xvfb`, `xdotool`,
   `x11-utils`, `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
-- `just desk` is not part of `just lint`. It checks formatting, clippy for the component and for
+- `just desk` runs the desk's checks. It is not part of `just lint`; GitHub's `lint` job runs
+  both. It checks formatting, clippy for the component and for
   the tests, the tests, the desk's pages in pixels on the processor, and that what it built is a
   component that reaches no more of the contract than it draws with.
 - `just desk-pictures <folder>` draws the desk in `kuid` on a virtual display and saves

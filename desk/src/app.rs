@@ -48,8 +48,8 @@ impl Guest for Desk {
         // A name that cannot be read is no reason to have no desk.
         let name = match read_identity() {
             Ok(identity) => identity.display_name.unwrap_or_default(),
-            Err(e) => {
-                eprintln!("desk: the person's name could not be read: {e:?}");
+            Err(_) => {
+                eprintln!("desk: the call to read the person's identity failed");
                 String::new()
             }
         };

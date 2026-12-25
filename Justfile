@@ -1,4 +1,4 @@
-# Every check but the sign-off and the Windows build, which their own workflows hold.
+# Every check for kuid but sign-off and Windows. `desk` runs the desk's; GitHub's `lint` job runs both.
 lint: && window
     scripts/hygiene.sh
     cargo fmt --all --check

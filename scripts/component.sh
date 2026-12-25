@@ -17,8 +17,8 @@ if [ "$got" != "$want" ]; then
 fi
 
 # The file also holds each interface's name with a function's after it.
-other="$(grep -aoE 'kotton:app/[a-z-]+' -- "$file" | sort -u \
-    | grep -vE '^kotton:app/(identity|layer-surface|surface)(-|$)' | paste -sd' ' || true)"
+other="$(grep -aoE 'kotton:app/[A-Za-z0-9-]+' -- "$file" | sort -u \
+    | grep -vE '^kotton:app/(identity(-read-identity)?|layer-surface(-create-panel)?|surface-?)$' | paste -sd' ' || true)"
 if [ -n "$other" ]; then
     echo "component: $file also reaches $other" >&2
     exit 1

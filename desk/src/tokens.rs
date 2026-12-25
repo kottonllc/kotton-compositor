@@ -45,7 +45,7 @@ pub const LIGHT: Palette = Palette {
     ground: "#1F4A3F",
     dock: "#173A31",
     edge: "#173A31",
-    rule: "#4E6960",
+    rule: "#4E675D",
     ink: "#F3EFE2",
     quiet: "#C4D6CC",
     chosen: "#C4D6CC",
