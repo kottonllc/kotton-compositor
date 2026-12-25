@@ -1,3 +1,8 @@
+# Every `uses:` is pinned to a full commit SHA with its version in a trailing comment; do not
+# "update" it back to a tag. Resolved with `git ls-remote --tags`:
+#   https://github.com/actions/checkout | grep 11d5960a  -> v4, v4.4.0
+#   https://github.com/actions/cache    | grep 55cc8345  -> v6, v6.1.0
+
 name: lint
 
 on:
@@ -7,6 +12,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   lint:
@@ -18,6 +27,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Restore what an earlier run compiled
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin/just
+            target
+          key: lint-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', '.github/workflows/lint.yml') }}
+          restore-keys: |
+            lint-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
       # The build links fontconfig and nothing else of the system's. The rest is for `just
       # window`: a virtual display, `xwininfo`, and the libraries winit loads to open a window.
       - run: |
@@ -26,5 +48,16 @@ jobs:
             xvfb xauth x11-utils libx11-xcb1 libxi6 libxkbcommon-x11-0
       # Installs the toolchain and components that rust-toolchain.toml names.
       - run: rustup show
-      - run: cargo install just --locked --version 1.60.0
+      - run: command -v just || cargo install just --locked --version 1.60.0
       - run: just lint
+      - name: Keep what this run compiled
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin/just
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
