@@ -1894,7 +1894,8 @@ impl SurfaceGpu {
 
     /// Take the device from the window renderer, once it has one.
     ///
-    /// Called at the top of every composited frame and does nothing after the first *for a
+    /// Called at the top of every composited frame, and by [`KuidApp::set_desktop`] before a
+    /// release; it does nothing after the first *for a
     /// given desktop window*: the renderer resumes asynchronously, so the device exists
     /// from the first frame that can paint at all, and there is no earlier point to ask at.
     /// A renderer that never becomes active leaves this empty and every surface stays
@@ -1935,7 +1936,8 @@ impl SurfaceGpu {
     /// surfaces share one, built once at start and again here, so that nothing drawn before
     /// the release is kept: a vello renderer holds on to the pictures it has drawn, and the
     /// window outlives the session that drew them. Compiling the new one's pipelines is the
-    /// cost, paid only when a desktop is released. See [`desktop_became`].
+    /// cost, paid only when a desktop is released. See [`desktop_became`]. The compositor
+    /// pass's blur textures are not reached from here; [`KuidApp::set_desktop`] drops them.
     fn release(&mut self) {
         if let (Some(handle), Some(vello)) = (&self.device, &self.vello) {
             vello.replace(|| build_vello(&handle.device));
@@ -7474,10 +7476,9 @@ struct CompositorPass {
     /// **Owned here, so it is owned by the window renderer**, which is the first of the two
     /// answers every GPU resource in this file owes
     /// (`TASK-the-relaunched-desktop-draws-with-a-texture-view-the-old-window-took-with-it`).
-    /// A desktop window being replaced destroys this pass along with the device it was made
-    /// on, and the new window's `resume` builds another; nothing above the window holds a
-    /// blur texture, so [`desktop_became`] has nothing to release for it and does not need a
-    /// line about one.
+    /// The pass goes when its window renderer is suspended or dropped, and a `resume` builds
+    /// another. A desktop can be released while its window stands, so
+    /// [`KuidApp::set_desktop`] drops the blur textures then.
     blur_pipeline: anyrender_vello::wgpu::RenderPipeline,
     blur_uniform_layout: anyrender_vello::wgpu::BindGroupLayout,
     blur_uniforms: Option<anyrender_vello::wgpu::Buffer>,
@@ -8386,6 +8387,13 @@ impl KuidWindowRenderer {
         self.gpu
             .as_ref()
             .filter(|_| matches!(self.state, KuidRenderState::Active(_)))
+    }
+
+    /// Drop the textures the compositor's pass blurred the desktop into.
+    fn drop_blur_scratch(&mut self) {
+        if let KuidRenderState::Active(active) = &mut self.state {
+            active.pass.blur_scratch.clear();
+        }
     }
 
     /// The device this renderer's surface was created against — what [`report_gpu_adapter`]
@@ -15872,9 +15880,9 @@ impl KuidApp {
     /// The buffers handed over are every one the compositor holds above the window: the
     /// `Background`'s own, the host's attribution strip, and each composited layer's guest
     /// and chrome buffers. Nothing else in this process holds a `SurfaceBuffer` — the
-    /// window renderer's own GPU resources ([`CompositorPass`], its vello renderer, the
-    /// swapchain) are owned by the renderer and die with it, which is the other half of the
-    /// answer and is written at each of them.
+    /// window renderer also holds GPU resources of its own: its vello renderer is replaced
+    /// and its [`CompositorPass`]'s blur textures are dropped when the desktop is released,
+    /// while the pass and the swapchain live on with the window.
     fn set_desktop(&mut self, handle: Option<SurfaceHandle>) {
         // **The prompt's pixels go with the window they were allocated on**, before the
         // device does (`desktop_became`'s order); the question stays up and is drawn again
@@ -15883,6 +15891,10 @@ impl KuidApp {
             if let Some(p) = self.prompt.as_mut() {
                 p.raster.release();
                 p.built = None;
+            }
+            #[cfg(feature = "kuid-gpu")]
+            for view in self.inner.windows.values_mut() {
+                view.renderer.drop_blur_scratch();
             }
             // **A desktop that never had a layer over it was drawn by the window alone**, and
             // its pictures are in the same renderer. Attached here so the release below
