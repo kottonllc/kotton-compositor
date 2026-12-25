@@ -41,11 +41,11 @@ jobs:
           restore-keys: |
             lint-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
       # The build links fontconfig and nothing else of the system's. The rest is for `just
-      # window`: a virtual display, `xwininfo`, and the libraries winit loads to open a window.
+      # window`: a virtual display, `xwininfo`, `xdotool` to type into a prompt, and the libraries winit loads to open a window.
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libfontconfig1-dev \
-            xvfb xauth x11-utils libx11-xcb1 libxi6 libxkbcommon-x11-0
+            xvfb xauth x11-utils xdotool libx11-xcb1 libxi6 libxkbcommon-x11-0
       # Installs the toolchain and components that rust-toolchain.toml names.
       - run: rustup show
       - run: just --version 2>/dev/null | grep -qx 'just 1.60.0' || cargo install just --locked --version 1.60.0 --force
