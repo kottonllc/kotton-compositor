@@ -792,7 +792,7 @@ struct KuidApp {
     /// next `Background`'s first frame allocates it again.
     base_raster: SurfaceBuffer,
     /// What the surfaces are drawn with: nothing on the CPU seam, the window renderer's
-    /// device and a vello renderer of our own on `kuid-gpu`. See [`SurfaceGpu`].
+    /// device and its vello renderer on `kuid-gpu`. See [`SurfaceGpu`].
     ///
     /// **It holds the *desktop* window's device**, taken on the first composited frame
     /// after that window opened, and it is released with every buffer it allocated when the
@@ -842,15 +842,15 @@ struct KuidApp {
     frame_owed: bool,
     /// **The GPU build's frame clock**, which replaces the deadline above on that build:
     /// a frame is produced when the swapchain hands back a texture and something is
-    /// invalidated. See [`SwapClock`]. `frame_owed` and `last_frame` are the CPU seam's and
-    /// are not read on `kuid-gpu`; this field is not built on the CPU seam.
+    /// invalidated. See [`SwapClock`], and [`FrameClock`] for the times the present log reads
+    /// beside it. `frame_owed` and `last_frame` are the CPU seam's and are not read on
+    /// `kuid-gpu`; this field is not built on the CPU seam.
     #[cfg(feature = "kuid-gpu")]
-    swap: SwapClock,
-    /// When the last frame went out, for [`present_interval`] and nothing else. **Nothing
-    /// decides on it** — that is the difference between this and `last_frame`, and it is the
-    /// whole of what "not on a timer" means here.
+    swap: FrameClock,
+    /// How long the acquire took for the image the next frame draws into. Read by
+    /// `KUID_FRAME_TIMES` and by nothing else ([`FrameStages`]).
     #[cfg(feature = "kuid-gpu")]
-    last_present: Option<std::time::Instant>,
+    acquire_took: std::time::Duration,
 }
 
 /// The window renderer, chosen at build time.
@@ -963,14 +963,10 @@ fn gpu_verdict(adapter: Option<&anyrender_vello::wgpu::AdapterInfo>) -> GpuVerdi
 /// directly is what makes the decision available at a point where there is still nothing
 /// to tear down.
 ///
-/// **The instance is built exactly as the renderer builds its own**, field for field:
-/// `wgpu_context 0.9`'s `WGPUContext::with_features_and_limits` is the constructor
-/// underneath `VelloWindowRenderer`, and it takes its backends from `WGPU_BACKEND`, its
-/// flags from the build config and the environment, and passes **no display handle** —
-/// its own source says `TODO: support passing display handle / Needed for opengl/webgl`.
-/// Copying it rather than defaulting is what makes this probe an answer about the
-/// renderer instead of an answer about wgpu, and it is why `WGPU_BACKEND=gl` reaches this
-/// the same way it reaches the renderer.
+/// **The instance is the renderer's own** ([`gpu_instance`]): this is where it is made, and
+/// the desktop's surface and device are made on it afterwards. That is what makes this probe
+/// an answer about the renderer instead of an answer about wgpu, and it is why
+/// `WGPU_BACKEND=gl` reaches this the same way it reaches the renderer.
 ///
 /// **One thing this cannot see**, stated because it decides how to read a disagreement:
 /// the renderer asks for an adapter *compatible with its surface* and this asks with no
@@ -996,9 +992,9 @@ fn refuse_without_a_gpu() -> Option<String> {
     // returns, so a machine that passes the probe loses nothing at all.
     let logging = tracing_log::log::max_level();
     tracing_log::log::set_max_level(tracing_log::log::LevelFilter::Off);
-    let instance = wgpu::Instance::new(gpu_instance_descriptor());
     let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(
-        &instance, None,
+        gpu_instance(),
+        None,
     ));
     tracing_log::log::set_max_level(logging);
     let info = match &adapter {
@@ -1590,13 +1586,13 @@ type SurfaceBuffer = SurfaceTexture;
 /// (`KuidEvent::Open`), and whichever opened most recently is the desktop — so an unlock or
 /// an identity ceremony, which relaunch the shell, replaced that window while the composited
 /// layers stayed. Each window carries its own [`KuidWindowRenderer`], and each of those builds
-/// its own `WGPUContext` with its own `wgpu::Instance`: two desktop windows means two
-/// instances, two adapters, two devices, and **no pooling between them**. Every retained
-/// buffer the compositor holds — the `Background`'s own, the host's attribution strip, and
+/// its own device: two desktop windows means two devices, and **no pooling between them**.
+/// Every retained buffer the compositor holds — the `Background`'s own, the host's attribution strip, and
 /// each layer's guest and chrome buffers — was allocated on the outgoing window's device by
 /// [`SurfaceGpu`]. Draw one of them in the incoming window's [`CompositorPass`] and wgpu
-/// resolves the view's id against the wrong instance's hub, which is the assertion the
-/// owner hit: `TextureView[Id(1,5)] is no longer alive`.
+/// is handed a view that belongs to another device, which it refuses. When each window
+/// renderer had a wgpu instance of its own, the refusal was the panic the owner hit,
+/// `TextureView[Id(1,5)] is no longer alive`: an id looked up in the wrong instance.
 ///
 /// **Since 2026-09-24 the window stands across a relaunch**
 /// (`TASK-the-desktop-window-outlives-the-shell-that-first-drew-it`: [`background_opens`],
@@ -1605,10 +1601,9 @@ type SurfaceBuffer = SurfaceTexture;
 /// frame from being drawn over the ground the window shows between shells, and it is still
 /// the one rule for the two events where the window really does go: the exit
 /// ([`released_before_the_pump_stops`]) and the mirror in `window_event`. One rule at one
-/// writer rather than two, at the cost of one `vello::Renderer` re-attached on a device
-/// that did not change; the skip for an unchanged device is
-/// `TASK-one-wgpu-context-outlives-the-desktop-window-that-first-needed-it`'s and belongs
-/// at this event, never in the draw path.
+/// writer rather than two. On a device that did not change it costs the surfaces' textures
+/// and one new vello renderer, because the old one keeps the pictures it drew
+/// ([`SurfaceGpu::release`]).
 ///
 /// **Why it is a release and not a check.** The alternative was to remember which device
 /// each buffer came from and skip or re-create it in the draw path — a guard on every frame
@@ -1830,38 +1825,29 @@ impl SurfaceGpu {
 }
 
 /// The device every surface texture is allocated on, and the vello renderer that draws into
-/// them.
+/// them — both the window renderer's own ([`WindowGpu`]).
 ///
-/// **One device, the window renderer's.** `VelloWindowRenderer` owns the wgpu surface and
+/// **One device, the window renderer's.** [`KuidWindowRenderer`] owns the wgpu surface and
 /// the device it was created against, and hands the device out through
-/// `current_device_handle()`. This clones that handle rather than building a second context,
+/// `active_gpu()`. This clones that handle rather than building a second context,
 /// so a surface texture, the frame that samples it and the swapchain it is presented to are
 /// all on the same device — which is the whole reason the frame can draw a texture instead
 /// of uploading a pixmap.
 ///
-/// **A second vello `Renderer`, because the window renderer does not lend out its own.**
-/// `VelloWindowRenderer` keeps its `vello::Renderer` private, and `render_to_texture` is a
-/// method on it, so the surfaces need a renderer of their own. It is created once, on the
-/// first composited frame, with `AaSupport::area_only()` — surfaces are drawn with vello's
-/// analytic antialiasing rather than MSAA, which is both cheaper and fewer pipeline
-/// permutations to compile. That compilation is the one startup cost this adds and it is
-/// paid on the first frame that composites a guest.
+/// **One vello `Renderer` for the window and its surfaces.** Its pipelines are compiled when
+/// it is built, so the window's is shared ([`SharedVello`]) and the first frame that
+/// composites a guest compiles nothing. It is built once at start and again when the desktop
+/// is released, so that nothing drawn before the release is kept.
 ///
-/// **Whose device, and for how long.** The handle here is a *clone* of the desktop
-/// window renderer's, so this value — and every [`SurfaceTexture`] allocated through it —
-/// belongs to the window that was the desktop when [`Self::attach`] ran. Until 2026-09-24
-/// that window was replaced whenever the shell relaunched (`KuidEvent::Open` for a
-/// `Background`: *whichever `Background` opened most recently is the desktop*), and the new
-/// window's renderer was a new `WGPUContext` with its own `wgpu::Instance`, adapter and
-/// device — nothing shared or pooled across the two. So this value does not outlive a
-/// desktop replacement: [`desktop_became`] releases it at the one moment the desktop handle
-/// changes, and the next composited frame attaches to the desktop window's device again.
-/// Since `TASK-the-desktop-window-outlives-the-shell-that-first-drew-it` the window, and
-/// so the device, stands across a relaunch; the release still runs on the handle change,
-/// and re-attaching then costs one `vello::Renderer` on a device that did not change.
-/// Skipping it when the device did not change is the check
-/// `TASK-one-wgpu-context-outlives-the-desktop-window-that-first-needed-it` places at
-/// this event, and it is that record's, not made here.
+/// **Whose device, and for how long.** What is here is a *clone* of the desktop window
+/// renderer's, so this value — and every [`SurfaceTexture`] allocated through it — belongs
+/// to the window that was the desktop when [`Self::attach`] ran. A different window's
+/// renderer may be on a different device, with nothing shared or pooled across the two, so
+/// this value does not outlive a desktop replacement: [`desktop_became`] releases it at the
+/// one moment the desktop handle changes, and the next composited frame attaches to the
+/// desktop window's device again. The window stands across a shell relaunch
+/// ([`background_opens`]) and its device with it: the release gives up this clone and the
+/// re-attach takes another.
 ///
 /// That is not a precaution. It is
 /// `TASK-the-relaunched-desktop-draws-with-a-texture-view-the-old-window-took-with-it`:
@@ -1876,8 +1862,8 @@ struct SurfaceGpu {
     /// active — which is every frame before the first one, and no frame after it, until the
     /// desktop is replaced and [`Self::release`] puts it back to `None`.
     device: Option<anyrender_vello::DeviceHandle>,
-    /// The rasteriser the surfaces are drawn with. Created with `device`.
-    vello: Option<vello::Renderer>,
+    /// The rasteriser the surfaces are drawn with, taken with `device`.
+    vello: Option<SharedVello>,
     /// One scene, reused: a surface's scene is built, rendered and reset within
     /// `SurfaceTexture::rasterise`, so there is never more than one alive.
     scene: vello::Scene,
@@ -1908,7 +1894,8 @@ impl SurfaceGpu {
 
     /// Take the device from the window renderer, once it has one.
     ///
-    /// Called at the top of every composited frame and does nothing after the first *for a
+    /// Called at the top of every composited frame, and by [`KuidApp::set_desktop`] before a
+    /// release; it does nothing after the first *for a
     /// given desktop window*: the renderer resumes asynchronously, so the device exists
     /// from the first frame that can paint at all, and there is no earlier point to ask at.
     /// A renderer that never becomes active leaves this empty and every surface stays
@@ -1923,50 +1910,38 @@ impl SurfaceGpu {
         if !self.needs_attach() {
             return;
         }
-        let Some(handle) = renderer.current_device_handle() else {
+        let Some(gpu) = renderer.active_gpu() else {
             return;
         };
-        let renderer = vello::Renderer::new(
-            &handle.device,
-            vello::RendererOptions {
-                use_cpu: false,
-                antialiasing_support: vello::AaSupport::area_only(),
-                num_init_threads: None,
-                pipeline_cache: None,
-            },
+        self.max_dimension = gpu.device.device.limits().max_texture_dimension_2d;
+        self.device = Some(gpu.device.clone());
+        self.vello = Some(gpu.vello.clone());
+        tracing::debug!(
+            max_dimension = self.max_dimension,
+            "kuid: surfaces are GPU textures"
         );
-        match renderer {
-            Ok(r) => {
-                self.max_dimension = handle.device.limits().max_texture_dimension_2d;
-                self.device = Some(handle.clone());
-                self.vello = Some(r);
-                tracing::debug!(
-                    max_dimension = self.max_dimension,
-                    "kuid: surfaces are GPU textures"
-                );
-            }
-            Err(e) => {
-                // Not fatal and not silent: the frame still paints, every surface stays
-                // stale, and the desktop is blank rather than wrong. A blank desktop with
-                // this line above it is diagnosable; one without it is not.
-                tracing::error!(error = %e, "kuid: no vello renderer for surface textures");
-            }
-        }
     }
 
     /// **Give the desktop window's device back**, because that window is gone, or the
     /// `Background` drawn in it has closed and the next one has not yet opened.
     ///
-    /// The whole value, not the handle alone: `vello` is a `vello::Renderer` whose
+    /// The whole value, not the handle alone: `vello` is a renderer whose
     /// pipelines were compiled on that device and `max_dimension` is that device's limit,
     /// so a release that put `device` back to `None` and left either standing would be
     /// keeping one device's answers to ask of another's. Assigning a fresh value is what
     /// makes "released" mean the same thing as "never attached" — which is exactly what
     /// [`Self::needs_attach`] reads, and why there is no third state to get wrong.
     ///
-    /// The cost is one `vello::Renderer` compiled again on the next composited frame, paid
-    /// once per shell relaunch. See [`desktop_became`].
+    /// **And the vello renderer is replaced, for the window as well.** The window and its
+    /// surfaces share one, built once at start and again here, so that nothing drawn before
+    /// the release is kept: a vello renderer holds on to the pictures it has drawn, and the
+    /// window outlives the session that drew them. Compiling the new one's pipelines is the
+    /// cost, paid only when a desktop is released. See [`desktop_became`]. The compositor
+    /// pass's blur textures are not reached from here; [`KuidApp::set_desktop`] drops them.
     fn release(&mut self) {
+        if let (Some(handle), Some(vello)) = (&self.device, &self.vello) {
+            vello.replace(|| build_vello(&handle.device));
+        }
         *self = Self::new();
     }
 }
@@ -2151,9 +2126,14 @@ impl SurfaceTexture {
             scene,
             max_dimension,
         } = gpu;
-        let (Some(handle), Some(vello)) = (device.as_ref(), vello.as_mut()) else {
+        let (Some(handle), Some(vello)) = (device.as_ref(), vello.as_ref()) else {
             // No device: nothing to draw into. The surface stays stale and the next frame
             // asks again, which is what a renderer that has not finished resuming deserves.
+            return;
+        };
+        let mut vello = vello.borrow_mut();
+        let Some(vello) = vello.as_mut() else {
+            // `build_vello` has said why there is no renderer.
             return;
         };
         match texture_work(self.allocated(), (w, h), *max_dimension) {
@@ -7496,10 +7476,9 @@ struct CompositorPass {
     /// **Owned here, so it is owned by the window renderer**, which is the first of the two
     /// answers every GPU resource in this file owes
     /// (`TASK-the-relaunched-desktop-draws-with-a-texture-view-the-old-window-took-with-it`).
-    /// A desktop window being replaced destroys this pass along with the device it was made
-    /// on, and the new window's `resume` builds another; nothing above the window holds a
-    /// blur texture, so [`desktop_became`] has nothing to release for it and does not need a
-    /// line about one.
+    /// The pass goes when its window renderer is suspended or dropped, and a `resume` builds
+    /// another. A desktop can be released while its window stands, so
+    /// [`KuidApp::set_desktop`] drops the blur textures then.
     blur_pipeline: anyrender_vello::wgpu::RenderPipeline,
     blur_uniform_layout: anyrender_vello::wgpu::BindGroupLayout,
     blur_uniforms: Option<anyrender_vello::wgpu::Buffer>,
@@ -8182,7 +8161,7 @@ impl CompositorPass {
 /// **What owning presentation cost**, stated rather than implied:
 ///
 /// 1. **This type.** Roughly two hundred lines that reproduce what `VelloWindowRenderer`
-///    does — the `WGPUContext`, the surface configuration, the alpha-mode negotiation, the
+///    does — the device, the surface configuration, the alpha-mode negotiation, the
 ///    intermediate texture, the `vello::Renderer` and the present-and-poll. They are copied
 ///    from that file on purpose and the comments say so, so a reader can diff them.
 /// 2. **A second drawer that is not the compositor's.** [`Self::render`] is still a vello
@@ -8205,7 +8184,12 @@ struct KuidWindowRenderer {
     state: KuidRenderState,
     /// Kept across a suspend so a resume can rebuild the surface for the same window.
     window: Option<std::sync::Arc<dyn anyrender::WindowHandle>>,
-    ctx: wgpu_context::WGPUContext,
+    /// [`gpu_instance`]'s. Not a `WGPUContext`: that type's every constructor makes an
+    /// instance of its own, and the device it would pool is [`Self::gpu`].
+    instance: anyrender_vello::wgpu::Instance,
+    /// The device and the vello renderer, built by the first resume and kept across a
+    /// suspend. [`SurfaceGpu::release`] replaces the renderer.
+    gpu: Option<WindowGpu>,
     /// Reused by [`Self::render`]; the compositor's pass keeps no scene at all.
     scene: vello::Scene,
     /// What an uncovered pixel is. `VelloRendererOptions::default()`'s colour, so the two
@@ -8213,13 +8197,117 @@ struct KuidWindowRenderer {
     base_color: peniko::Color,
 }
 
+/// The window's one vello renderer. Drawing is on the event loop's thread and a frame
+/// draws one thing at a time, so no two borrows of it overlap.
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+type SharedVello = SharedRenderer<vello::Renderer>;
+
+/// A renderer that several holders draw with and any of them can replace for all of them.
+/// Empty only when the last replacement could not be built. Generic so a test can replace
+/// one without a graphics card.
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+struct SharedRenderer<R>(std::rc::Rc<std::cell::RefCell<Option<R>>>);
+
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+impl<R> Clone for SharedRenderer<R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+impl<R> SharedRenderer<R> {
+    fn new(renderer: R) -> Self {
+        Self(std::rc::Rc::new(std::cell::RefCell::new(Some(renderer))))
+    }
+
+    fn borrow_mut(&self) -> std::cell::RefMut<'_, Option<R>> {
+        self.0.borrow_mut()
+    }
+
+    /// Drop the renderer and everything it kept, then put a new one in its place for every
+    /// holder. The old one goes even when `build` has nothing to give.
+    fn replace(&self, build: impl FnOnce() -> Option<R>) {
+        let mut held = self.borrow_mut();
+        *held = None;
+        *held = build();
+    }
+}
+
+/// Build a vello renderer on `device`: the one place kuid does. `None` has said why.
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+fn build_vello(device: &anyrender_vello::wgpu::Device) -> Option<vello::Renderer> {
+    // **`area_only`, not `AaSupport::all()`.** The frame is axis-aligned quads and the
+    // documents are vector art that vello's analytic antialiasing draws as well as MSAA
+    // does; asking for all three modes compiles three sets of pipelines at startup to
+    // use one.
+    vello::Renderer::new(
+        device,
+        vello::RendererOptions {
+            use_cpu: false,
+            antialiasing_support: vello::AaSupport::area_only(),
+            num_init_threads: None,
+            pipeline_cache: None,
+        },
+    )
+    .inspect_err(|e| tracing::error!(error = %e, "kuid: no vello renderer for the window"))
+    .ok()
+}
+
+/// The desktop window's device and the vello renderer whose pipelines were compiled on it.
+/// Together, because neither is any use with another's partner.
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+#[derive(Clone)]
+struct WindowGpu {
+    device: wgpu_context::DeviceHandle,
+    vello: SharedVello,
+}
+
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+impl WindowGpu {
+    /// A device that can present to `surface`, and a renderer on it. `None` has said why.
+    fn build(
+        instance: &anyrender_vello::wgpu::Instance,
+        surface: &anyrender_vello::wgpu::Surface<'_>,
+    ) -> Option<Self> {
+        use anyrender_vello::wgpu;
+        // The two features are the ones `VelloWindowRenderer` asks for.
+        let device = match pollster::block_on(
+            wgpu_context::DeviceHandle::new_from_compatible_surface(
+                instance.clone(),
+                Some(surface),
+                Some(wgpu::Features::CLEAR_TEXTURE | wgpu::Features::PIPELINE_CACHE),
+                None,
+            ),
+        ) {
+            Ok(device) => device,
+            Err(e) => {
+                // **Not a panic**, which is the one line of this that is not a copy of
+                // the crate: `anyrender_vello` writes `.expect("Error creating
+                // DeviceHandle")` here, and that expect printed over a passphrase prompt
+                // is defect 1 of `TASK-the-shipped-window-renders-on-the-gpu-or-does-not-open`.
+                // `refuse_without_a_gpu` has already run and said this machine has a GPU,
+                // so reaching this is the disagreement `report_gpu_adapter` documents —
+                // worth a line and a blank window, not a stack trace.
+                tracing::error!(error = %e, "kuid: wgpu would not build a device for this window");
+                return None;
+            }
+        };
+        let vello = build_vello(&device.device)?;
+        Some(Self {
+            device,
+            vello: SharedRenderer::new(vello),
+        })
+    }
+}
+
 #[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
 struct KuidRenderActive {
     surface: wgpu_context::SurfaceRenderer<'static>,
-    /// Draws a *document* to the screen — the single-document window path, and blitz's own
-    /// first frame. Surfaces are drawn by [`SurfaceGpu`]'s renderer into their textures and
-    /// never by this one.
-    vello: vello::Renderer,
+    /// [`WindowGpu::vello`]. Here it draws a *document* to the screen — the single-document
+    /// window path, and blitz's own first frame; [`SurfaceGpu`] draws the surfaces into
+    /// their textures with the same one.
+    vello: SharedVello,
     pass: CompositorPass,
 }
 
@@ -8230,9 +8318,8 @@ enum KuidRenderState {
 }
 
 /// **Which wgpu backends the desktop is drawn on**, and it is one answer for the whole
-/// process: the GPU probe, the desktop's renderer and the tests' offscreen frame all build their
-/// instance from this, so the probe answers for the renderer and those tests draw what
-/// ships.
+/// process: the instance the GPU probe and the desktop's renderer share ([`gpu_instance`])
+/// and the tests' offscreen frame are all built from this, so those tests draw what ships.
 ///
 /// `WGPU_BACKEND` still wins when it is set — that is how the 2026-09-20 on-sight check was
 /// run before this was the default — and everywhere else the default is wgpu's own, all of
@@ -8268,36 +8355,49 @@ fn gpu_instance_descriptor() -> anyrender_vello::wgpu::InstanceDescriptor {
     }
 }
 
+/// **The process's one wgpu instance**, made the first time it is asked for — which is
+/// [`refuse_without_a_gpu`], before any window — and shared by everything after it.
+///
+/// Making one loads the backend and its drivers, so a second is that wait again at
+/// start-up. It is never dropped: it ends with the process.
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+fn gpu_instance() -> &'static anyrender_vello::wgpu::Instance {
+    static INSTANCE: std::sync::OnceLock<anyrender_vello::wgpu::Instance> =
+        std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| anyrender_vello::wgpu::Instance::new(gpu_instance_descriptor()))
+}
+
 #[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
 impl KuidWindowRenderer {
     #[allow(clippy::new_without_default)]
     fn new() -> Self {
-        // The same constructor `VelloWindowRenderer` uses, with the same two features — and
-        // the same one `refuse_without_a_gpu` copies so the probe is an answer about *this*
-        // renderer. The instance it made is replaced with ours before anything is created on
-        // it: `WGPUContext` reads `WGPU_BACKEND` and otherwise takes every backend, and the
-        // desktop's backend is [`gpu_instance_descriptor`]'s to choose. The device pool is
-        // empty at this point, so nothing outlives the instance it was made on.
-        let mut ctx = wgpu_context::WGPUContext::with_features_and_limits(
-            Some(
-                anyrender_vello::wgpu::Features::CLEAR_TEXTURE
-                    | anyrender_vello::wgpu::Features::PIPELINE_CACHE,
-            ),
-            None,
-        );
-        ctx.instance = anyrender_vello::wgpu::Instance::new(gpu_instance_descriptor());
         Self {
             state: KuidRenderState::Suspended,
             window: None,
-            ctx,
+            instance: gpu_instance().clone(),
+            gpu: None,
             scene: vello::Scene::new(),
             base_color: peniko::Color::WHITE,
         }
     }
 
-    /// The device this renderer's surface was created against — what [`SurfaceGpu`]
-    /// allocates every surface texture on, and what [`report_gpu_adapter`] reads the adapter
-    /// off.
+    /// The device and the vello renderer of an active window — what [`SurfaceGpu`] allocates
+    /// every surface texture on and draws them with.
+    fn active_gpu(&self) -> Option<&WindowGpu> {
+        self.gpu
+            .as_ref()
+            .filter(|_| matches!(self.state, KuidRenderState::Active(_)))
+    }
+
+    /// Drop the textures the compositor's pass blurred the desktop into.
+    fn drop_blur_scratch(&mut self) {
+        if let KuidRenderState::Active(active) = &mut self.state {
+            active.pass.blur_scratch.clear();
+        }
+    }
+
+    /// The device this renderer's surface was created against — what [`report_gpu_adapter`]
+    /// reads the adapter off.
     ///
     /// The same name `VelloWindowRenderer` gave it, so both callers are the same line they
     /// were before this renderer existed.
@@ -8438,40 +8538,25 @@ impl anyrender::WindowRenderer for KuidWindowRenderer {
             return;
         }
         self.window = Some(window.clone());
-        let surface = match self.ctx.create_surface(window) {
+        let surface = match self.instance.create_surface(window) {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(error = %e, "kuid: no wgpu surface for the desktop window");
                 return;
             }
         };
-        let device_handle = match self.ctx.find_compatible_device_handle(Some(&surface)) {
-            Some(h) => h,
-            None => {
-                match pollster::block_on(wgpu_context::DeviceHandle::new_from_compatible_surface(
-                    self.ctx.instance.clone(),
-                    Some(&surface),
-                    self.ctx.extra_features(),
-                    self.ctx.override_limits(),
-                )) {
-                    Ok(h) => {
-                        self.ctx.device_pool.push(h.clone());
-                        h
-                    }
-                    Err(e) => {
-                        // **Not a panic**, which is the one line of this that is not a copy of
-                        // the crate: `anyrender_vello` writes `.expect("Error creating
-                        // DeviceHandle")` here, and that expect printed over a passphrase prompt
-                        // is defect 1 of `TASK-the-shipped-window-renders-on-the-gpu-or-does-not-open`.
-                        // `refuse_without_a_gpu` has already run and said this machine has a GPU,
-                        // so reaching this is the disagreement `report_gpu_adapter` documents —
-                        // worth a line and a blank window, not a stack trace.
-                        tracing::error!(error = %e, "kuid: wgpu would not build a device for this window");
-                        return;
-                    }
-                }
-            }
+        let kept = self
+            .gpu
+            .take()
+            .filter(|gpu| gpu.device.adapter.is_surface_supported(&surface));
+        let Some(gpu) = kept.or_else(|| WindowGpu::build(&self.instance, &surface)) else {
+            return;
         };
+        self.gpu = Some(gpu.clone());
+        let WindowGpu {
+            device: device_handle,
+            vello,
+        } = gpu;
 
         // Alpha-mode negotiation, copied from `VelloWindowRenderer::resume`: ask for `Auto`,
         // and if the surface does not offer it take the most-multiplied mode it does.
@@ -8543,27 +8628,6 @@ impl anyrender::WindowRenderer for KuidWindowRenderer {
             }
         };
 
-        // **`area_only`, not `AaSupport::all()`.** The frame is axis-aligned quads and the
-        // documents are vector art that vello's analytic antialiasing draws as well as MSAA
-        // does; asking for all three modes compiles three sets of pipelines at startup to
-        // use one. That is item 3 of RFC-0018's *Next* on the texture unit, settled here
-        // because this renderer is the thing that used to take `Msaa16` from
-        // `VelloRendererOptions::default()`.
-        let vello = match vello::Renderer::new(
-            surface.device(),
-            vello::RendererOptions {
-                use_cpu: false,
-                antialiasing_support: vello::AaSupport::area_only(),
-                num_init_threads: None,
-                pipeline_cache: None,
-            },
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(error = %e, "kuid: no vello renderer for the window");
-                return;
-            }
-        };
         let pass = CompositorPass::new(surface.device(), wgpu::TextureFormat::Rgba8Unorm);
         self.state = KuidRenderState::Active(Box::new(KuidRenderActive {
             surface,
@@ -8605,6 +8669,12 @@ impl anyrender::WindowRenderer for KuidWindowRenderer {
         let KuidRenderState::Active(active) = &mut self.state else {
             return;
         };
+        let mut vello = active.vello.borrow_mut();
+        let Some(vello) = vello.as_mut() else {
+            // `build_vello` has said why there is no renderer.
+            active.surface.clear_surface_texture();
+            return;
+        };
         self.scene.reset();
         draw_fn(&mut anyrender_vello::VelloScenePainter::new(
             &mut self.scene,
@@ -8614,7 +8684,7 @@ impl anyrender::WindowRenderer for KuidWindowRenderer {
             return;
         };
         let (width, height) = (active.surface.config.width, active.surface.config.height);
-        let rendered = active.vello.render_to_texture(
+        let rendered = vello.render_to_texture(
             active.surface.device(),
             active.surface.queue(),
             &self.scene,
@@ -10457,7 +10527,8 @@ fn swap_step(clock: SwapClock, now: std::time::Instant) -> SwapStep {
 /// evidence a person has that this clock works: `KUID_PRESENT_LOG=1` prints it once per
 /// presented frame, and a run of `16.7` on a 60Hz display is what "paced by the swapchain"
 /// looks like from outside the process. A run of `33.4` is a frame being missed every other
-/// interval; a run of wildly uneven numbers is judder, named.
+/// interval; a run of wildly uneven numbers is judder, named. A gap the clock rested in is
+/// split in two and never printed as an interval ([`FrameClock::presented`]).
 #[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
 fn present_interval(
     last: Option<std::time::Instant>,
@@ -10466,8 +10537,108 @@ fn present_interval(
     last.map(|last| now.saturating_duration_since(last))
 }
 
+/// What lies between one presented frame and the one before it. See [`FrameClock`].
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PresentGap {
+    /// No frame went out before this one.
+    First,
+    /// The clock never rested in between, so this is how long a frame took.
+    Interval(std::time::Duration),
+    /// The clock rested in between, so the gap is not a frame's length: `rested` is how long
+    /// nothing wanted a frame, and `drawn` is from the moment something did to the present.
+    Idle {
+        rested: std::time::Duration,
+        drawn: std::time::Duration,
+    },
+}
+
+/// `KUID_PRESENT_LOG`'s line for a gap. Only an interval is written `+N ms`, so a reader
+/// who collects those collects no idle time.
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+impl std::fmt::Display for PresentGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |d: &std::time::Duration| d.as_secs_f64() * 1000.0;
+        match self {
+            Self::First => write!(f, "first"),
+            Self::Interval(d) => write!(f, "+{:.2}ms", ms(d)),
+            Self::Idle { rested, drawn } => write!(
+                f,
+                "idle {:.2}ms, then drawn in {:.2}ms",
+                ms(rested),
+                ms(drawn)
+            ),
+        }
+    }
+}
+
+/// **[`SwapClock`], and the two instants the present log needs beside it.**
+///
+/// Nothing decides on the instants: the clock is [`swap_advance`]'s alone. They are kept
+/// here because every event passes through [`Self::advance`], so leaving
+/// [`SwapClock::Rest`] is seen once, whichever site asked for the frame.
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+#[derive(Debug)]
+struct FrameClock {
+    clock: SwapClock,
+    /// When the last frame went out.
+    last_present: Option<std::time::Instant>,
+    /// When the clock left [`SwapClock::Rest`], if it has since the last frame went out.
+    woke: Option<std::time::Instant>,
+}
+
+#[cfg(all(feature = "kuid-desktop", feature = "kuid-gpu"))]
+impl FrameClock {
+    fn new() -> Self {
+        Self {
+            clock: SwapClock::Rest,
+            last_present: None,
+            woke: None,
+        }
+    }
+
+    /// Tell the clock what happened. See [`swap_advance`].
+    fn advance(&mut self, event: SwapEvent, now: std::time::Instant, backoff: std::time::Duration) {
+        let was = self.clock;
+        self.clock = swap_advance(was, event, now, backoff);
+        if was == SwapClock::Rest && self.clock != SwapClock::Rest {
+            self.woke = Some(now);
+        }
+    }
+
+    /// What to do this turn. See [`swap_step`].
+    fn step(&self, now: std::time::Instant) -> SwapStep {
+        swap_step(self.clock, now)
+    }
+
+    /// A frame went out at `now`: advance the clock, and answer what lies between it and
+    /// the frame before.
+    fn presented(
+        &mut self,
+        still_wanted: bool,
+        now: std::time::Instant,
+        backoff: std::time::Duration,
+    ) -> PresentGap {
+        let whole = present_interval(self.last_present, now);
+        let rested = self
+            .woke
+            .take()
+            .and_then(|woke| present_interval(self.last_present, woke));
+        self.last_present = Some(now);
+        self.advance(SwapEvent::Presented { still_wanted }, now, backoff);
+        match (whole, rested) {
+            (None, _) => PresentGap::First,
+            (Some(whole), None) => PresentGap::Interval(whole),
+            (Some(whole), Some(rested)) => PresentGap::Idle {
+                rested,
+                drawn: whole.saturating_sub(rested),
+            },
+        }
+    }
+}
+
 /// `KUID_PRESENT_LOG=1` — one line per presented frame, with the interval since the one
-/// before it.
+/// before it, or how long the desk was idle when nothing wanted a frame ([`PresentGap`]).
 ///
 /// A sibling of [`raster_log`] rather than a second thing it prints, because they answer
 /// different questions and one of them has no line on most frames: the raster log names what
@@ -10500,6 +10671,53 @@ fn present_log() -> bool {
 fn raster_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("KUID_RASTER_LOG").is_some())
+}
+
+/// `KUID_FRAME_TIMES=1` — how long each stage of a frame took, on stderr.
+///
+/// Read once, for the reason [`raster_log`] is read once.
+///
+/// Written here rather than enabling blitz-dom's `log_phase_times` and
+/// anyrender_vello_cpu's `log_frame_times`, which look like exactly this and
+/// cannot be used: `debug_timer` prints to **stdout**, and kuid's stdout is
+/// the surface channel's wire. Turning them on fed the timing text to kuserd
+/// as a frame header — "IPC response frame too large: 1869833554 bytes",
+/// which is ASCII read as a length — and then panicked. The same reason
+/// every log line in this file goes to stderr.
+#[cfg(feature = "kuid-desktop")]
+fn frame_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KUID_FRAME_TIMES").is_some())
+}
+
+/// The stages of one composited frame, as `KUID_FRAME_TIMES` prints them.
+///
+/// **On `kuid-gpu` these are this process's own time and not the graphics card's**: raster
+/// and composite end when the commands are submitted, and a card that is behind shows up in
+/// the next frame's acquire, which is where the wait for the display lands too.
+#[cfg(feature = "kuid-desktop")]
+struct FrameStages {
+    /// What is settled before anything is drawn: an edge resize the pointer has made, bars
+    /// built again, and the shell's own style and layout.
+    resolve: std::time::Duration,
+    /// The surfaces whose pixels were stale, each with its own style and layout.
+    raster: std::time::Duration,
+    /// The wait for the swapchain's image, made a turn of the event loop before the rest.
+    /// `None` on the CPU seam, which has no swapchain.
+    acquire: Option<std::time::Duration>,
+    /// Putting the surfaces together and presenting.
+    composite: std::time::Duration,
+}
+
+#[cfg(feature = "kuid-desktop")]
+impl std::fmt::Display for FrameStages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "resolve {:?} raster {:?} ", self.resolve, self.raster)?;
+        if let Some(acquire) = self.acquire {
+            write!(f, "acquire {acquire:?} ")?;
+        }
+        write!(f, "composite {:?}", self.composite)
+    }
 }
 
 /// A guest surface rendered as a layer inside the desktop window (compositor/05):
@@ -12152,6 +12370,13 @@ fn attribution_while(layers: &[CompositedLayer], asking: bool) -> Option<(kurbo:
     ))
 }
 
+#[cfg(all(test, feature = "kuid-desktop"))]
+thread_local! {
+    /// How many bars [`rebuild_chrome`] has built on this thread, for the tests that hold
+    /// how often one is.
+    static CHROME_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Rebuild one layer's frame document from what the host now knows about it.
 ///
 /// A free function over the layer, for the reason `content_rect_of` is one: a method on
@@ -12167,6 +12392,8 @@ fn rebuild_chrome(layer: &mut CompositedLayer, scale: f32, theme: Theme, contras
     if layer.chrome.is_none() {
         return;
     }
+    #[cfg(test)]
+    CHROME_BUILDS.with(|n| n.set(n.get() + 1));
     let doc = document_at(
         &chrome_html(
             layer.frame_text(),
@@ -15457,6 +15684,77 @@ struct FrameDrag {
     /// Until it has, nothing has moved and nothing is un-maximised: a click in the bar is a
     /// raise and only that.
     moved: bool,
+    /// Where the pointer has taken an edge resize that the window has not followed yet.
+    ///
+    /// **A resize is applied once a frame and not once an event**, because it builds the
+    /// title bar's document again and sends the guest a size to lay itself out at, and a
+    /// pointer reports many times between two frames. The latest position replaces the one
+    /// before it and [`apply_resize_in`] takes it: before a frame is painted, and when the
+    /// button comes up. Always `None` for a move, which only changes where the window's
+    /// pixels are put and is applied as it happens.
+    pending: Option<kurbo::Point>,
+}
+
+#[cfg(feature = "kuid-desktop")]
+impl FrameDrag {
+    /// Keep `pointer` for the next frame, if this drag is an edge resize. Answers whether
+    /// it is.
+    fn hold_resize(&mut self, pointer: kurbo::Point) -> bool {
+        if !matches!(self.kind, DragKind::Resize { .. }) {
+            return false;
+        }
+        self.moved = true;
+        self.pending = Some(pointer);
+        true
+    }
+}
+
+/// **Take the window to where the pointer last took its edge**, if it is not there already:
+/// the whole of [`KuidApp::apply_pending_resize`]'s work on the stack, free for the reason
+/// [`place_layer_in`] is. Answers whether there was anything to apply, and the size to tell
+/// the guest.
+#[cfg(feature = "kuid-desktop")]
+fn apply_resize_in(
+    layers: &mut [CompositedLayer],
+    drag: &mut Option<FrameDrag>,
+    (desk_w, desk_h): (f64, f64),
+    scale: f32,
+    theme: Theme,
+    contrast: Contrast,
+) -> (bool, Option<(SurfaceHandle, u32, u32)>) {
+    let Some(drag) = drag.as_mut() else {
+        return (false, None);
+    };
+    let (Some(pointer), DragKind::Resize { edges, start }) = (drag.pending.take(), drag.kind)
+    else {
+        return (false, None);
+    };
+    let Some(idx) = layers.iter().position(|l| l.handle == drag.handle) else {
+        return (false, None);
+    };
+    let work = work_area_of(layers, desk_w, desk_h);
+    let by = pointer - drag.press;
+    let rect = resized_rect(start, edges, by.x, by.y, work);
+    (
+        true,
+        place_layer_in(layers, idx, rect, scale, theme, contrast),
+    )
+}
+
+/// **End the drag at the last place the pointer took it**: the whole of
+/// [`KuidApp::end_drag`]'s work on the stack, free for the reason [`apply_resize_in`] is.
+/// Answers whether there was a drag, then what [`apply_resize_in`] answered.
+#[cfg(feature = "kuid-desktop")]
+fn end_drag_in(
+    layers: &mut [CompositedLayer],
+    drag: &mut Option<FrameDrag>,
+    desk: (f64, f64),
+    scale: f32,
+    theme: Theme,
+    contrast: Contrast,
+) -> (bool, bool, Option<(SurfaceHandle, u32, u32)>) {
+    let (applied, told) = apply_resize_in(layers, drag, desk, scale, theme, contrast);
+    (drag.take().is_some(), applied, told)
 }
 
 /// The two things a press on the host's chrome can become. See [`FrameDrag`].
@@ -15542,9 +15840,9 @@ impl KuidApp {
             frame_interval: FRAME_INTERVAL,
             frame_owed: false,
             #[cfg(feature = "kuid-gpu")]
-            swap: SwapClock::Rest,
+            swap: FrameClock::new(),
             #[cfg(feature = "kuid-gpu")]
-            last_present: None,
+            acquire_took: std::time::Duration::ZERO,
         }
     }
 
@@ -15582,9 +15880,9 @@ impl KuidApp {
     /// The buffers handed over are every one the compositor holds above the window: the
     /// `Background`'s own, the host's attribution strip, and each composited layer's guest
     /// and chrome buffers. Nothing else in this process holds a `SurfaceBuffer` — the
-    /// window renderer's own GPU resources ([`CompositorPass`], its vello renderer, the
-    /// swapchain) are owned by the renderer and die with it, which is the other half of the
-    /// answer and is written at each of them.
+    /// window renderer also holds GPU resources of its own: its vello renderer is replaced
+    /// and its [`CompositorPass`]'s blur textures are dropped when the desktop is released,
+    /// while the pass and the swapchain live on with the window.
     fn set_desktop(&mut self, handle: Option<SurfaceHandle>) {
         // **The prompt's pixels go with the window they were allocated on**, before the
         // device does (`desktop_became`'s order); the question stays up and is drawn again
@@ -15593,6 +15891,19 @@ impl KuidApp {
             if let Some(p) = self.prompt.as_mut() {
                 p.raster.release();
                 p.built = None;
+            }
+            #[cfg(feature = "kuid-gpu")]
+            for view in self.inner.windows.values_mut() {
+                view.renderer.drop_blur_scratch();
+            }
+            // **A desktop that never had a layer over it was drawn by the window alone**, and
+            // its pictures are in the same renderer. Attached here so the release below
+            // reaches that renderer too ([`SurfaceGpu::release`]). With no desktop before
+            // this one there is nothing to forget, and start-up builds one renderer.
+            if self.desktop.is_some() {
+                if let Some(view) = self.inner.windows.values().next() {
+                    self.gpu.attach(&view.renderer);
+                }
             }
         }
         // Disjoint fields of `self`, so the buffers and the thing that allocated them can
@@ -15661,9 +15972,10 @@ impl KuidApp {
         // An animating document wants the next frame, every turn — that is what *animating*
         // means. Everything else reached the clock through `composite_window`'s gate.
         if !self.animating.is_empty() {
-            self.swap = swap_advance(self.swap, SwapEvent::Invalidated, now, self.frame_interval);
+            self.swap
+                .advance(SwapEvent::Invalidated, now, self.frame_interval);
         }
-        let step = match swap_step(self.swap, now) {
+        let step = match self.swap.step(now) {
             SwapStep::Rest => {
                 event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
                 return;
@@ -15675,13 +15987,10 @@ impl KuidApp {
             SwapStep::Acquire => {
                 let acquired = self.acquire_desktop_frame();
                 let t = std::time::Instant::now();
-                self.swap = swap_advance(
-                    self.swap,
-                    SwapEvent::Acquired(acquired),
-                    t,
-                    self.frame_interval,
-                );
-                swap_step(self.swap, t)
+                self.acquire_took = t.saturating_duration_since(now);
+                self.swap
+                    .advance(SwapEvent::Acquired(acquired), t, self.frame_interval);
+                self.swap.step(t)
             }
             // An image is already in hand from an earlier turn; ask again for the redraw
             // that will draw into it.
@@ -16289,9 +16598,11 @@ impl KuidApp {
 
     /// **Send the guest the size [`place_layer_in`] answered**, when it answered one.
     ///
-    /// The one send for both callers of `place_layer_in` — [`Self::place_layer`] and, since
-    /// 2026-09-23, [`Self::maximise_layer_at`] through [`maximise_layer_in`]. That function's
-    /// answer is `#[must_use]`, so a third caller that dropped it would not compile clean.
+    /// The one send for every caller of `place_layer_in` — [`Self::place_layer`],
+    /// [`Self::maximise_layer_at`] through [`maximise_layer_in`],
+    /// [`Self::apply_pending_resize`] through [`apply_resize_in`], and [`Self::end_drag`]
+    /// through [`end_drag_in`]. That function's
+    /// answer is `#[must_use]`, so a caller that dropped it would not compile clean.
     fn tell_the_guest_its_size(&self, told: Option<(SurfaceHandle, u32, u32)>) {
         if let Some((handle, width, height)) = told {
             let _ = self.background_tx.send(BackgroundMsg::Input {
@@ -16307,6 +16618,9 @@ impl KuidApp {
     /// guest and from the shell: while the host is moving a window, the pointer belongs to
     /// the host and to nothing else.
     ///
+    /// A move is applied here, as it happens. A resize is only noted here and is applied
+    /// once a frame ([`FrameDrag::pending`]).
+    ///
     /// **Everything geometric it decides is a free function** — [`dragged_rect`],
     /// [`resized_rect`], [`unmaximise_under_pointer`] — for the reason `work_area_of` is
     /// one: a method on `KuidApp` cannot be reached from a test without a winit event loop,
@@ -16317,6 +16631,7 @@ impl KuidApp {
             press,
             kind,
             moved,
+            ..
         }) = self.drag
         else {
             return false;
@@ -16337,8 +16652,13 @@ impl KuidApp {
         let work = work_area_of(&self.composited, desk_w, desk_h);
 
         let rect = match kind {
-            DragKind::Resize { edges, start } => {
-                resized_rect(start, edges, pointer.x - press.x, pointer.y - press.y, work)
+            DragKind::Resize { .. } => {
+                if let Some(d) = self.drag.as_mut() {
+                    d.hold_resize(pointer);
+                }
+                // The frame this asks for is what applies it.
+                self.request_desktop_redraw();
+                return true;
             }
             DragKind::Move { grab } => {
                 let layer = &mut self.composited[idx];
@@ -16358,6 +16678,7 @@ impl KuidApp {
                             press,
                             kind: DragKind::Move { grab },
                             moved: true,
+                            pending: None,
                         });
                         rect
                     }
@@ -16375,6 +16696,45 @@ impl KuidApp {
         }
         self.place_layer(idx, rect);
         true
+    }
+
+    /// Apply an edge resize the pointer has made and the window has not followed, and tell
+    /// the guest its size. See [`FrameDrag::pending`].
+    ///
+    /// It asks for no redraw: the paint path calls it for the frame it is about to draw, and
+    /// a redraw asked for there would be a second frame of the same picture.
+    fn apply_pending_resize(&mut self) {
+        let desk = self.desktop_size();
+        let scale = self.desktop_scale();
+        let (_, told) = apply_resize_in(
+            &mut self.composited,
+            &mut self.drag,
+            desk,
+            scale,
+            self.theme,
+            self.contrast,
+        );
+        self.tell_the_guest_its_size(told);
+    }
+
+    /// End whatever drag is in progress, at the last place the pointer took it. Answers
+    /// whether there was one.
+    fn end_drag(&mut self) -> bool {
+        let desk = self.desktop_size();
+        let scale = self.desktop_scale();
+        let (ended, applied, told) = end_drag_in(
+            &mut self.composited,
+            &mut self.drag,
+            desk,
+            scale,
+            self.theme,
+            self.contrast,
+        );
+        self.tell_the_guest_its_size(told);
+        if applied {
+            self.request_desktop_redraw();
+        }
+        ended
     }
 
     /// Apply a surface patch (0x01 full-HTML replace / 0x02 dioxus mutation batch)
@@ -16495,6 +16855,7 @@ impl KuidApp {
                                 },
                             },
                             moved: false,
+                            pending: None,
                         });
                     }
                     // Consumed either way, so a release that ends a drag does not fall
@@ -16741,6 +17102,8 @@ impl KuidApp {
     /// asking for a new size ([`KuidEvent::Resize`]). A maximised window that followed only
     /// the first would be left overlapping a dock that had just grown.
     fn refit_maximised(&mut self, desk_w: f64, desk_h: f64) {
+        // First, so a resize still waiting for its frame cannot undo what this places.
+        self.apply_pending_resize();
         let full = work_area_of(&self.composited, desk_w, desk_h);
         let maximised: Vec<usize> = self
             .composited
@@ -17242,9 +17605,9 @@ impl KuidApp {
             // than from the clock. Mark the frame owed and let `about_to_wait` acquire; it
             // will ask for this redraw again with an image to draw into. **A frame is not
             // produced without an acquire**, which is the whole sentence.
-            if swap_step(self.swap, now) != SwapStep::Draw {
-                self.swap =
-                    swap_advance(self.swap, SwapEvent::Invalidated, now, self.frame_interval);
+            if self.swap.step(now) != SwapStep::Draw {
+                self.swap
+                    .advance(SwapEvent::Invalidated, now, self.frame_interval);
                 return;
             }
             if !self.paint_window(window_id) {
@@ -17252,27 +17615,19 @@ impl KuidApp {
                 // or the pass could not present into the image it held. Either way the
                 // invalidation stands, because it is the present that clears one and there
                 // is no deadline underneath to come back and ask again.
-                self.swap = swap_advance(self.swap, SwapEvent::Dropped, now, self.frame_interval);
+                self.swap
+                    .advance(SwapEvent::Dropped, now, self.frame_interval);
                 return;
             }
             let out = std::time::Instant::now();
-            if present_log() {
-                match present_interval(self.last_present, out) {
-                    Some(d) => tracing::warn!("present: +{:.2}ms", d.as_secs_f64() * 1000.0),
-                    None => tracing::warn!("present: first"),
-                }
-            }
-            self.last_present = Some(out);
             // **Still wanted**, and therefore straight back to `Owed` with no timer in
             // between: something is animating in the shell or in a guest, so the next frame
             // is paced by the next acquire and by nothing else.
             let still_wanted = !self.animating.is_empty();
-            self.swap = swap_advance(
-                self.swap,
-                SwapEvent::Presented { still_wanted },
-                out,
-                self.frame_interval,
-            );
+            let gap = self.swap.presented(still_wanted, out, self.frame_interval);
+            if present_log() {
+                tracing::warn!("present: {gap}");
+            }
         }
     }
 
@@ -17293,6 +17648,11 @@ impl KuidApp {
         if Some(window_id) == self.desktop_window()
             && !(self.composited.is_empty() && self.ghosts.is_empty() && self.prompt.is_none())
         {
+            let began = std::time::Instant::now();
+            // **An edge resize is applied here, once a frame**, from the last place the
+            // pointer was ([`FrameDrag::pending`]). First, so everything below reads the
+            // window at the size it is about to be drawn at.
+            self.apply_pending_resize();
             let now = self.clock();
             // **Before anything is removed or borrowed**: the host's own strip is decided
             // here rather than at each place focus changes, because the paint loop is the
@@ -17319,6 +17679,7 @@ impl KuidApp {
                 let (w, h) = inner.viewport().window_size;
                 (w, h, inner.viewport().scale_f64())
             };
+            let resolved = std::time::Instant::now();
             // **Rasterise the surfaces that changed, and keep the pixels the rest drew**
             // (`TASK-the-desktop-paints-the-way-the-platforms-do`). A surface whose buffer
             // is not stale has not been committed to, resized or re-framed since it was
@@ -17496,6 +17857,7 @@ impl KuidApp {
             if !rastered.is_empty() && raster_log() {
                 tracing::warn!("raster: {}", rastered.join(" "));
             }
+            let rasterised = std::time::Instant::now();
             let renderer = &mut view.renderer;
             // Disjoint fields of `self`, so the frame can hold all three at once.
             let layers = &self.composited;
@@ -17548,6 +17910,19 @@ impl KuidApp {
                 });
                 true
             };
+            if frame_times() {
+                #[cfg(feature = "kuid-gpu")]
+                let acquire = Some(self.acquire_took);
+                #[cfg(not(feature = "kuid-gpu"))]
+                let acquire = None;
+                let stages = FrameStages {
+                    resolve: resolved.saturating_duration_since(began),
+                    raster: rasterised.saturating_duration_since(resolved),
+                    acquire,
+                    composite: rasterised.elapsed(),
+                };
+                tracing::warn!("frame: {w}x{h} {stages}");
+            }
             self.inner.windows.insert(window_id, view);
             // **And the frame clock ends them.** A tween whose time is up drew its end state
             // in the frame above and is dropped here; any still live keeps the desktop
@@ -17560,17 +17935,9 @@ impl KuidApp {
 
         // Single-doc path: other windows, or the desktop before any guest is composited.
         let now = self.clock();
-        // `KUID_FRAME_TIMES=1` — splits a frame into style+layout and rasterise, on
-        // stderr.
-        //
-        // Written here rather than enabling blitz-dom's `log_phase_times` and
-        // anyrender_vello_cpu's `log_frame_times`, which look like exactly this and
-        // cannot be used: `debug_timer` prints to **stdout**, and kuid's stdout is
-        // the surface channel's wire. Turning them on fed the timing text to kuserd
-        // as a frame header — "IPC response frame too large: 1869833554 bytes",
-        // which is ASCII read as a length — and then panicked. The same reason
-        // every log line in this file goes to stderr.
-        let timing = std::env::var_os("KUID_FRAME_TIMES").is_some();
+        // `KUID_FRAME_TIMES=1` splits this frame into style+layout and rasterise
+        // ([`frame_times`]); a composited one has more stages ([`FrameStages`]).
+        let timing = frame_times();
         let t0 = std::time::Instant::now();
         let Some(view) = self.inner.windows.get_mut(&window_id) else {
             return false;
@@ -17903,8 +18270,8 @@ impl KuidApp {
                 // above all, which must never be drawn again: the window's document is the
                 // ground now, and a base buffer that still read as drawn would put the closed
                 // surface's last frame over it. The device those buffers were allocated on is
-                // still here, since the window is; the release costs one re-attach on the
-                // next composited frame and keeps [`Self::set_desktop`] one rule.
+                // still here, since the window is; the release costs a new vello renderer
+                // and one re-attach on the next composited frame, and keeps [`Self::set_desktop`] one rule.
                 if self.desktop == Some(handle) {
                     self.set_desktop(None);
                 }
@@ -18019,7 +18386,7 @@ impl KuidApp {
                 self.prompt = Some(PromptLayer::new(id, prompt));
                 // Whatever the pointer was doing to a window, it stops: the desk is the
                 // prompt's now.
-                self.drag = None;
+                self.end_drag();
                 self.request_desktop_redraw();
             }
             KuidEvent::PromptWithdraw { id } => {
@@ -18302,6 +18669,9 @@ impl TornDownBeforeLeaving for KuidApp {
         if let Some(p) = self.prompt.take() {
             self.answer_prompt(p.id, None);
         }
+        // Let go of the window's renderer rather than release it: the window is dropped below
+        // and its renderer with it, so a new one would be compiled only to be thrown away.
+        self.gpu = SurfaceGpu::new();
         released_before_the_pump_stops(
             &mut self.desktop,
             &mut self.gpu,
@@ -18479,7 +18849,7 @@ impl winit::application::ApplicationHandler for KuidApp {
                 // window, or over nothing at all. A drag cleared only when the release
                 // happened to land back on its own frame is a window that keeps following
                 // the pointer with the button up.
-                if matches!(kind, LayerPointer::Up) && self.drag.take().is_some() {
+                if matches!(kind, LayerPointer::Up) && self.end_drag() {
                     return;
                 }
                 if self.pointer_to_layer(lx, ly, kind) {
@@ -18541,9 +18911,10 @@ impl winit::application::ApplicationHandler for KuidApp {
             #[cfg(feature = "kuid-gpu")]
             {
                 let now = std::time::Instant::now();
-                self.swap = swap_advance(self.swap, SwapEvent::Dropped, now, self.frame_interval);
-                self.swap =
-                    swap_advance(self.swap, SwapEvent::Invalidated, now, self.frame_interval);
+                self.swap
+                    .advance(SwapEvent::Dropped, now, self.frame_interval);
+                self.swap
+                    .advance(SwapEvent::Invalidated, now, self.frame_interval);
             }
             self.relayout_for_output();
         }
@@ -18736,6 +19107,33 @@ mod reach_tests {
             "kuid built a client request — channel 2 is coming back:\n{}",
             found.join("\n")
         );
+    }
+
+    /// **kuid makes one wgpu instance, and builds a vello renderer in one function**, called
+    /// for a window's device and when the desktop is released. Each is a slow thing to
+    /// make and only a graphics card can time it, so what is held here is that the code
+    /// makes it in one place, and that no third caller builds another. The offscreen frame the tests draw makes its own, and every
+    /// line that ships is above it.
+    #[test]
+    fn one_place_makes_the_wgpu_instance_and_one_the_vello_renderer() {
+        let source = include_str!("main.rs");
+        let shipped = source
+            .split(&needle(&["mod gpu_", "offscreen {"]))
+            .next()
+            .unwrap_or_default();
+        let made = |needle: String| {
+            shipped
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .filter(|line| line.contains(&needle))
+                .count()
+        };
+        assert_eq!(made(needle(&["Instance::", "new("])), 1);
+        assert_eq!(made(needle(&["vello::Renderer::", "new("])), 1);
+        let builder = needle(&["build_", "vello("]);
+        assert_eq!(made(format!("fn {builder}")), 1);
+        assert_eq!(made(builder), 3, "the function and its two callers");
+        assert_eq!(made(needle(&["WGPU", "Context::"])), 0);
     }
 
     /// The bootstrap token is gone, not merely unused.
@@ -20606,6 +21004,85 @@ mod swapchain_clock {
             Some(std::time::Duration::ZERO),
             "a clock that appears to run backwards reads as zero rather than panicking"
         );
+    }
+
+    /// One frame through the clock: asked for at `asked`, on the glass at `out`.
+    fn frame(
+        clock: &mut FrameClock,
+        asked: std::time::Instant,
+        out: std::time::Instant,
+        still_wanted: bool,
+    ) -> PresentGap {
+        clock.advance(SwapEvent::Invalidated, asked, interval());
+        clock.advance(SwapEvent::Acquired(true), out, interval());
+        assert_eq!(clock.step(out), SwapStep::Draw);
+        clock.presented(still_wanted, out, interval())
+    }
+
+    /// **A gap the clock rested in is idle time and not a late frame**, and a gap it did not
+    /// rest in is an interval, before and after a rest.
+    #[test]
+    fn a_gap_across_a_rest_is_logged_as_idle_and_not_as_an_interval() {
+        let ms = std::time::Duration::from_millis;
+        let mut clock = FrameClock::new();
+        let t0 = std::time::Instant::now();
+
+        assert_eq!(frame(&mut clock, t0, t0 + ms(5), true), PresentGap::First);
+        let t1 = t0 + ms(5) + interval();
+        let gap = frame(&mut clock, t1, t1, false);
+        assert_eq!(gap, PresentGap::Interval(interval()));
+        assert!(gap.to_string().starts_with('+'), "{gap}");
+
+        // Nothing wanted a frame for two seconds, and then something did.
+        assert_eq!(clock.step(t1), SwapStep::Rest);
+        let asked = t1 + ms(2000);
+        let gap = frame(&mut clock, asked, asked + ms(9), true);
+        assert_eq!(
+            gap,
+            PresentGap::Idle {
+                rested: ms(2000),
+                drawn: ms(9)
+            }
+        );
+        assert_eq!(gap.to_string(), "idle 2000.00ms, then drawn in 9.00ms");
+
+        // The rest belongs to that gap alone.
+        let t2 = asked + ms(9) + interval();
+        assert_eq!(
+            frame(&mut clock, t2, t2, false),
+            PresentGap::Interval(interval())
+        );
+    }
+
+    /// An image handed back undrawn, or a swapchain with none to give, is a late frame: the
+    /// clock did not rest, so neither is idle.
+    #[test]
+    fn a_dropped_image_and_a_backoff_are_not_idle() {
+        let mut clock = FrameClock::new();
+        let t0 = std::time::Instant::now();
+        frame(&mut clock, t0, t0, true);
+        let mut now = t0;
+        for event in [
+            SwapEvent::Acquired(true),
+            SwapEvent::Dropped,
+            SwapEvent::Acquired(false),
+        ] {
+            now += interval();
+            clock.advance(event, now, interval());
+        }
+        now += interval();
+        assert_eq!(
+            frame(&mut clock, now, now, false),
+            PresentGap::Interval(interval() * 4)
+        );
+    }
+
+    /// **The window renderer is on the probe's instance**, and so is a second one.
+    #[test]
+    fn every_window_renderer_shares_the_probes_instance() {
+        let probe = super::gpu_instance();
+        assert!(super::KuidWindowRenderer::new().instance == *probe);
+        assert!(super::KuidWindowRenderer::new().instance == *probe);
     }
 }
 
@@ -25004,6 +25481,101 @@ mod chrome_tests {
         assert_eq!(top.y1, 700.0, "and the bottom edge did not move");
     }
 
+    /// **An edge resize is applied once a frame, at the last place the pointer was.**
+    ///
+    /// A pointer reports many times between two frames, and each application builds the bar
+    /// again and sends the guest a size. So: a run of moves builds nothing and tells nobody,
+    /// the frame builds the bar once and tells the guest once, and the moves after that
+    /// frame are applied by the release.
+    #[test]
+    fn an_edge_resize_is_applied_once_a_frame_and_on_release() {
+        let desk = (1440.0, 900.0);
+        let start = kurbo::Rect::new(300.0, 200.0, 900.0, 700.0);
+        let mut layers = vec![layer_at("a", SurfaceRole::Window, None, start, true)];
+        let handle = layers[0].handle;
+        let press = kurbo::Point::new(900.0, 400.0);
+        let mut drag = Some(FrameDrag {
+            handle,
+            press,
+            kind: DragKind::Resize {
+                edges: ResizeEdges {
+                    right: true,
+                    ..Default::default()
+                },
+                start,
+            },
+            moved: false,
+            pending: None,
+        });
+        let built = || CHROME_BUILDS.with(std::cell::Cell::get);
+        let apply = |layers: &mut Vec<CompositedLayer>, drag: &mut Option<FrameDrag>| {
+            apply_resize_in(layers, drag, desk, 1.0, Theme::Dark, Contrast::Standard)
+        };
+        let moves = |drag: &mut Option<FrameDrag>, by: std::ops::RangeInclusive<u32>| {
+            for x in by {
+                let held = drag
+                    .as_mut()
+                    .is_some_and(|d| d.hold_resize(press + kurbo::Vec2::new(f64::from(x), 0.0)));
+                assert!(held, "an edge drag did not keep the pointer's position");
+            }
+        };
+
+        let before = built();
+        moves(&mut drag, 1..=40);
+        assert_eq!(built(), before, "a pointer event built the bar");
+        assert_eq!(layers[0].rect, start);
+
+        // The frame.
+        let (applied, told) = apply(&mut layers, &mut drag);
+        assert!(applied);
+        assert_eq!(built(), before + 1, "one frame, one bar");
+        assert_eq!(layers[0].rect.x1, 940.0, "the last position, not the first");
+        let content = layers[0].content_rect();
+        assert_eq!(
+            told,
+            Some((handle, content.width() as u32, content.height() as u32)),
+            "the guest is told the size the frame shows"
+        );
+
+        // A second frame with no move in between has nothing to do.
+        assert_eq!(apply(&mut layers, &mut drag), (false, None));
+        assert_eq!(built(), before + 1);
+
+        // More moves, and the button comes up before any frame.
+        moves(&mut drag, 41..=60);
+        let (ended, applied, told) = end_drag_in(
+            &mut layers,
+            &mut drag,
+            desk,
+            1.0,
+            Theme::Dark,
+            Contrast::Standard,
+        );
+        assert!(ended && applied && told.is_some());
+        assert!(drag.is_none(), "the drag outlived the button");
+        assert_eq!(built(), before + 2);
+        assert_eq!(
+            layers[0].rect.x1, 960.0,
+            "the release lost the last position"
+        );
+    }
+
+    /// A move of the window is not held for the frame: it only changes where pixels go.
+    #[test]
+    fn a_window_move_is_not_held_for_the_frame() {
+        let mut drag = FrameDrag {
+            handle: SurfaceHandle::mint(),
+            press: kurbo::Point::ZERO,
+            kind: DragKind::Move {
+                grab: kurbo::Vec2::ZERO,
+            },
+            moved: true,
+            pending: None,
+        };
+        assert!(!drag.hold_resize(kurbo::Point::new(5.0, 5.0)));
+        assert_eq!(drag.pending, None);
+    }
+
     /// A window cannot be resized smaller than the floor, from either side.
     ///
     /// The failure this forbids is not "small": it is **inverted**. Dragging the left edge
@@ -27493,6 +28065,32 @@ mod desktop_replacement {
             buffers.iter().all(|b| b.is_stale()),
             "the buffers outlived the window renderer that allocated them"
         );
+    }
+
+    /// **Replacing the shared renderer drops the old one, and what it kept, for every
+    /// holder** — the window as well as the surfaces — and drops it even when no new one can
+    /// be built. A stand-in renderer: a real one needs a graphics card.
+    #[cfg(feature = "kuid-gpu")]
+    #[test]
+    fn a_replaced_renderer_keeps_nothing_for_any_holder() {
+        let picture = std::rc::Rc::new("drawn before the release");
+        let surfaces = SharedRenderer::new(vec![picture.clone()]);
+        let window = surfaces.clone();
+
+        surfaces.replace(|| {
+            assert_eq!(
+                std::rc::Rc::strong_count(&picture),
+                1,
+                "the old one is gone"
+            );
+            Some(Vec::new())
+        });
+        assert_eq!(window.borrow_mut().as_deref(), Some(&[][..]));
+
+        window.borrow_mut().as_mut().unwrap().push(picture.clone());
+        surfaces.replace(|| None);
+        assert!(window.borrow_mut().is_none());
+        assert_eq!(std::rc::Rc::strong_count(&picture), 1);
     }
 
     /// **Release gives up the allocation that invalidate keeps**, which is the entire
