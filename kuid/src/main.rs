@@ -47,6 +47,8 @@ use kotton_wire::{SurfaceHandle, SurfaceRole};
 use std::io;
 use tracing_subscriber::{fmt, EnvFilter};
 
+#[cfg(all(test, feature = "kuid-desktop"))]
+mod desk;
 #[cfg(feature = "kuid-desktop")]
 mod field;
 #[cfg(any(feature = "kuid-desktop", test))]

@@ -3,3 +3,5 @@
 # new ones. Moving it is a change of its own.
 channel = "1.97.0"
 components = ["clippy", "rustfmt"]
+# The desk is built for this one.
+targets = ["wasm32-wasip2"]

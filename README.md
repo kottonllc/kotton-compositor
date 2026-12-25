@@ -8,9 +8,10 @@ kottonllc/kotton is the page it is held to.
 | Path | What it is |
 |---|---|
 | `kuid/` | the compositor, one program |
+| `desk/` | the desk: the background and the dock, an app built with the kit |
 | `ui/tokens.css` | the design tokens it draws with, built into the program |
 | `ui/fonts/` | Geist and Geist Mono, built into the program, with their own licence |
-| `scripts/` | the text checks, and the check that a window opens |
+| `scripts/` | the text checks, the check that a window opens, the check on the desk's component, and the desk's pictures |
 
 ## How it starts
 
@@ -44,10 +45,28 @@ cargo build --release -p kuid --features kuid-desktop,kuid-gpu
 `rust-toolchain.toml` names the compiler. The build also needs Python 3, and on Linux the
 fontconfig headers (`libfontconfig1-dev`).
 
+## The desk
+
+`desk/` is a Kotton app like any other: a WebAssembly component built with
+[kotton-sdk](https://github.com/kottonllc/kotton-sdk), which `kuid` neither ships nor knows by
+name. It draws the background and a dock. The dock holds a switch between light and dark, and
+the person's spot: their initial and the name this device has for them, or a plain figure when
+it has none. The spot does nothing when it is clicked.
+
+`just desk` builds it to `desk/target/wasm32-wasip2/release/desk.wasm` and runs its checks. It
+fetches kotton-sdk at the commit `desk/Cargo.toml` names; `rust-toolchain.toml` names the target. `desk/` is a workspace of its own, so building `kuid` fetches no kit.
+
+The daemon is to look for `desk/app.wasm` and `desk/manifest.toml` beside its own executable
+(kottonllc/kotton issue 1137; not built yet). The first is that component under another name,
+and the second is `desk/manifest.toml` here.
+
+Every colour, length and type size is named once, in `desk/src/tokens.rs`. Every start is light:
+the contract gives an app no place to keep a choice without a grant, and the desk asks for none.
+
 ## Checks
 
-`just lint` runs every check but the sign-off and the Windows build, which have their own
-workflows: the text rules in `scripts/hygiene.sh`, formatting, clippy for each row of the
+`just lint` runs every check for `kuid` but the sign-off and the Windows build, which have their
+own workflows: the text rules in `scripts/hygiene.sh`, formatting, clippy for each row of the
 table above, the tests with and without the graphics-card renderer, and `just window`. Install
 `just` with `cargo install just --locked --version 1.60.0`.
 
@@ -56,6 +75,12 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   with a window open and with none, when an answer cannot be written, and when it is sent a
   frame it cannot read. It needs `xvfb`, `xdotool`,
   `x11-utils`, `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
+- `just desk` runs the desk's checks. It is not part of `just lint`; GitHub's `lint` job runs
+  both. It checks formatting, clippy for the component and for
+  the tests, the tests, the desk's pages in pixels on the processor, and that what it built is a
+  component that reaches no more of the contract than it draws with.
+- `just desk-pictures <folder>` draws the desk in `kuid` on a virtual display and saves
+  `desk-light.png` and `desk-dark.png`. It needs what `just window` needs, and ImageMagick.
 - No test in the gate needs a graphics card. The one that follows a frame from a document to
   pixels is
   `chrome_tests::a_translucent_panel_composites_over_the_base_rather_than_replacing_it`.
@@ -75,11 +100,12 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 ## Not built yet
 
 - No screen before a person is unlocked: no welcome, no way to make an identity, no unlock.
-- No desk and no dock.
+- The dock lists no apps and opens none: the contract has no call that says what is installed.
 - No daemon that ships starts `kuid`: `display-server.enabled` is off in kotton.
 - Nothing in the window reopens a closed desk.
 - A field has no selection, and nothing is copied out of one.
-- Only the desk's own setting reduces motion. The operating system's is not read.
+- Nothing reduces motion. `kuid` follows what the desk's page says, and the desk has no setting
+  for it and no call that tells it the person's. The operating system's is not read.
 - It has not been run from this repository on a real Windows PC.
 
 Comments in `kuid/` name decisions and records by identifiers that begin DEC-, IDEA-, RFC- or

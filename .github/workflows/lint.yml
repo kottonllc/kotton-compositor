@@ -50,6 +50,7 @@ jobs:
       - run: rustup show
       - run: just --version 2>/dev/null | grep -qx 'just 1.60.0' || cargo install just --locked --version 1.60.0 --force
       - run: just lint
+      - run: just desk
       - name: Keep what this run compiled
         if: ${{ success() && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
