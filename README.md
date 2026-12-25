@@ -37,7 +37,7 @@ The daemon asks one question at a time, and `kuid` draws it on a card of its own
 app's window. Until it is answered every key and click is the question's, and a key that was
 already down when it came types nothing. Before a desk is open `kuid` opens its window for it,
 and the desk opens in that window later. When a desk closes the window stays, and a question is
-asked there on a plain ground of `kuid`'s own.
+asked there on a plain ground of `kuid`'s own. The app windows the desk left are closed with it.
 
 | Question | What is on the card | What answers it |
 |---|---|---|

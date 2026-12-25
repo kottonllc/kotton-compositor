@@ -10,7 +10,8 @@
 # A fifth raises the five questions of the front door with no surface open, and holds that kuid
 # opens a window, draws each one, writes the answer it is given by the keyboard, and leaves with
 # exit 0 once the last one, which says that the window closes, is answered. A sixth closes the
-# desk under a question and asks another after, and holds that both are drawn and answered.
+# desk under a question and asks another after, and holds that both are drawn and answered, and
+# that an app's window over the desk that opened again is drawn.
 # No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
@@ -214,5 +215,11 @@ types 2 '{"Typed":"horse"}' r s e Return
 door 3 "$unlock" '{"Typed":"horse"}' h o r s e Return
 ask "${open/kuid window check/Kotton}"
 door 4 "$unlock" '{"Typed":"horse"}' h o r s e Return
+ask '{"SurfaceOpen":{"handle":"00000000-0000-4000-8000-000000000002","role":"Window","title":"an app","edge":null,"width":320,"height":240}}'
+for _ in $(seq 100); do
+    ! grep -q 'raster:.* chrome' "$work/err" || break
+    sleep 0.1
+done
+grep -q 'raster:.* chrome' "$work/err" || fail "a window over the desk that opened again was not drawn"
 ! grep -qa SurfaceClosed "$work/out" || fail "the daemon was told of a surface it did not open"
 leaves "with questions asked and the desk closed and opened again"

@@ -6059,6 +6059,19 @@ mod window_tween {
         (f, live)
     }
 
+    /// How many quads one turn of the paint path draws over the desk.
+    pub(super) fn quads_over_the_desk(
+        layers: &mut [CompositedLayer],
+        ghosts: &mut Vec<Ghost>,
+    ) -> usize {
+        let (frame, _) = paint(layers, ghosts, T0, 1.0);
+        frame
+            .quads
+            .iter()
+            .filter(|(what, _)| *what != "desk")
+            .count()
+    }
+
     /// The one tween every window quad of this frame carried — shadow, bar and document
     /// alike — or `None` when none carried one.
     fn window_tween(f: &Recorder) -> Option<QuadTween> {
@@ -11019,10 +11032,10 @@ struct CompositedLayer {
     /// draws and the frame blits them. See [`SurfaceRaster`] for what that is worth and
     /// what invalidates it.
     ///
-    /// **A layer outlives the desktop it is composited over, and this buffer does not.** A
-    /// shell relaunch replaces the `Background` and the layers follow the new handle
-    /// (`KuidEvent::Open`); until 2026-09-24 that was a new OS window and a new device, so
-    /// on `kuid-gpu` this texture — allocated on the *old* window's device — was exactly the
+    /// **This buffer does not outlive the desktop it was drawn for, and its layer can.** A
+    /// layer closes with its desk ([`KuidApp::close_what_the_desk_left`]), but follows the new
+    /// handle when a `Background` opens over one still up (`KuidEvent::Open`); until
+    /// 2026-09-24 that was a new OS window and a new device, so on `kuid-gpu` this texture — allocated on the *old* window's device — was exactly the
     /// thing that must not be drawn in the new one. The window stands across a relaunch
     /// now (`TASK-the-desktop-window-outlives-the-shell-that-first-drew-it`), and the
     /// release stayed: [`KuidApp::set_desktop`] releases it when the desktop handle
@@ -16648,7 +16661,30 @@ impl KuidApp {
         self.ghosts.extend(ghost);
         self.surfaces.remove(&handle);
         self.report_windows();
-        // **And tell the guest, so an app with several windows can forget one** (RFC-0087
+        self.say_closed(handle);
+        self.request_desktop_redraw();
+    }
+
+    /// Close every layer the desk that has just closed left, at once: with no desk to fade over
+    /// there is no ghost. What was focused, dragged or under the pointer was one of them.
+    fn close_what_the_desk_left(&mut self) {
+        self.drag = None;
+        self.focused_layer = None;
+        self.pointer_in = None;
+        let left = std::mem::take(&mut self.composited);
+        if left.is_empty() {
+            return;
+        }
+        self.report_windows();
+        for layer in left {
+            self.surfaces.remove(&layer.handle);
+            self.say_closed(layer.handle);
+        }
+    }
+
+    /// Say that the layer for `handle` closed: to the guest, then to `kuserd`.
+    fn say_closed(&self, handle: SurfaceHandle) {
+        // **Tell the guest, so an app with several windows can forget one** (RFC-0087
         // stage 3c). Sent *before* `Closed`, because `Closed` is what makes `kuserd` forget
         // who held the surface and an input event for a surface nobody holds is dropped.
         // Both ride the same ordered channel, so before here is before there.
@@ -16661,7 +16697,6 @@ impl KuidApp {
             event: kotton_wire::ipc::types::InputEventPayload::CloseRequest,
         });
         let _ = self.background_tx.send(BackgroundMsg::Closed { handle });
-        self.request_desktop_redraw();
     }
 
     /// Bring a layer to the front and light its frame, dimming every other.
@@ -16776,7 +16811,7 @@ impl KuidApp {
     }
 
     /// The layers that are on the screen. While this process shows its own ground there are
-    /// none: a window that outlives its desk is neither drawn nor given input until the next
+    /// none: a window opened before there is a desk is neither drawn nor given input until the
     /// desk opens.
     fn shown_layers(&self) -> &[CompositedLayer] {
         match self.own_ground {
@@ -16939,7 +16974,8 @@ impl KuidApp {
     /// attribution floating over the wallpaper would be the host inventing a strip.
     fn refresh_attribution(&mut self) {
         let scale = self.desktop_scale();
-        let Some((slot, name)) = attribution_while(&self.composited, self.prompt.is_some()) else {
+        let Some((slot, name)) = attribution_while(self.shown_layers(), self.prompt.is_some())
+        else {
             self.attribution = None;
             self.attribution_raster.invalidate();
             self.attribution_name.clear();
@@ -18546,8 +18582,9 @@ impl KuidApp {
         // **And it is where the last desktop's buffers are given up**, which is
         // the other half of the layers following: they follow with their
         // *documents*, not with the pixels the last desktop drew. See
-        // [`Self::set_desktop`]. On the relaunch path they were already given up
-        // by the old `Background`'s `Close`, and this releases nothing twice.
+        // [`Self::set_desktop`]. On the relaunch path the old `Background`'s `Close`
+        // gave them up, and what is given up here is what was drawn on the ground
+        // since: a prompt's card, if one is up.
         //
         // **A reused handle is still closed out first.** Until 2026-09-24 a
         // `Background` opening always built a new window and a new device above,
@@ -18602,8 +18639,8 @@ impl KuidApp {
                 // (`TASK-the-desktop-window-outlives-the-shell-that-first-drew-it`): the
                 // first `Background` builds it and every later one — a relaunched shell mints
                 // a new handle — is shown in the same window, which its predecessor's
-                // `Close` left standing with the ground in it. The layers follow the handle,
-                // as they always did; the window no longer changes under them.
+                // `Close` left standing with the ground in it. The layers over the one that
+                // closed went with it; those opened since are this one's.
                 //
                 // Per-output backgrounds are RFC-0087's *Outputs, reserved*: a second
                 // screen wants a second base, and deciding whether that is a second OS
@@ -18794,7 +18831,9 @@ impl KuidApp {
                     // surface's buffers are released — its own above all, which must never be
                     // drawn again: a base buffer that still read as drawn would put its last
                     // frame over the ground. A prompt that is up is drawn again on the ground.
+                    // **And the layers the desk left close with it.**
                     self.own_ground = Some(own);
+                    self.close_what_the_desk_left();
                     self.set_desktop(Some(own));
                     self.request_desktop_redraw();
                 }
@@ -28391,14 +28430,17 @@ mod one_window {
         }
 
         /// The `KuidEvent::Close` arm: the window through [`background_closes`], the
-        /// desktop, then the layer — a closing window's ghost and the drop — in the arm's
-        /// order. Returns the window the surface left standing, if it had one.
+        /// layers the desk left, the desktop, then the layer — a closing window's ghost and
+        /// the drop — in the arm's order. Returns the window the surface left standing, if it had one.
         fn close(&mut self, handle: SurfaceHandle) -> Option<WindowId> {
             let (theme, contrast) = (self.theme, self.contrast);
             let stood = background_closes(handle, &mut self.windows, &mut self.app_windows, || {
                 ground_document(theme, contrast)
             })
             .map(|(own, window)| {
+                for layer in std::mem::take(&mut self.composited) {
+                    self.surfaces.remove(&layer.handle);
+                }
                 self.set_desktop(Some(own));
                 window
             });
@@ -28552,10 +28594,8 @@ mod one_window {
         );
         assert!(desk.attribution_raster.is_stale());
         assert!(
-            desk.composited
-                .iter()
-                .all(|l| l.guest_raster.is_stale() && l.chrome_raster.is_stale()),
-            "a layer's buffers outlived the desktop they were drawn for"
+            desk.composited.is_empty() && desk.surfaces.is_empty(),
+            "a layer outlived the desk it was opened over"
         );
         assert!(
             desk.ghosts.is_empty(),
@@ -28591,7 +28631,7 @@ mod one_window {
             );
         }
 
-        // Then the panels, in kuserd's order.
+        // Then the panels, in kuserd's order: they went with the desk, and nothing changes.
         assert!(desk.close(menubar).is_none());
         assert!(desk.close(dock).is_none());
         assert!(desk.composited.is_empty());
@@ -30317,17 +30357,94 @@ mod prompt_in_the_app {
         ));
     }
 
-    /// **A window that outlives its desk is not shown on kuid's own ground.**
+    /// **The windows a desk leaves close with it.** The daemon is told of each what it is told
+    /// when a person closes one, nothing they were drawn, pressed or typed into is left, and
+    /// they are not there when the next desk opens.
     #[test]
-    fn a_window_left_by_a_closed_desk_is_not_shown() {
-        let mut desk = Desk::new();
-        let rect = kurbo::Rect::new(0.0, 0.0, 400.0, 300.0);
-        let layer = super::chrome_tests::layer_at("w", SurfaceRole::Window, None, rect, true);
-        desk.app.composited.push(layer);
-        assert_eq!(desk.app.shown_layers().len(), 1);
-        desk.close();
-        assert!(desk.app.shown_layers().is_empty());
-        assert_eq!(desk.app.composited.len(), 1, "it was not closed");
+    fn a_window_left_by_a_closed_desk_closes_with_it() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{ButtonSource, MouseButton};
+        const IN_IT: (f64, f64) = (200.0, 200.0);
+        const ITS_BAR: (f64, f64) = (200.0, 18.0);
+        let press = |desk: &mut Desk, (x, y): (f64, f64), state| {
+            desk.event(WindowEvent::PointerButton {
+                device_id: None,
+                state,
+                position: PhysicalPosition::new(x, y),
+                primary: true,
+                button: ButtonSource::Mouse(MouseButton::Left),
+            });
+        };
+        let drawn = |desk: &mut Desk| {
+            super::window_tween::quads_over_the_desk(&mut desk.app.composited, &mut desk.app.ghosts)
+        };
+        // A desk closed over a window that was focused, dragged and half closed beside another.
+        let closed = || {
+            let mut desk = Desk::new();
+            let rect = kurbo::Rect::new(0.0, 0.0, 400.0, 300.0);
+            let window =
+                || super::chrome_tests::layer_at("w", SurfaceRole::Window, None, rect, true);
+            let (going, left) = (window(), window());
+            let (gone, handle) = (going.handle, left.handle);
+            desk.app.composited.extend([going, left]);
+            desk.app.surfaces.entry(handle).or_default();
+            desk.app.close_layer(gone);
+            press(&mut desk, IN_IT, ElementState::Pressed);
+            press(&mut desk, IN_IT, ElementState::Released);
+            press(&mut desk, ITS_BAR, ElementState::Pressed);
+            assert_eq!(desk.app.focused_layer, Some(handle));
+            assert!(desk.app.drag.is_some() && !desk.app.ghosts.is_empty());
+            assert_ne!(drawn(&mut desk), 0);
+            while !desk.says_nothing() {}
+
+            desk.close();
+            assert_eq!(drawn(&mut desk), 0);
+            assert!(desk.app.composited.is_empty() && desk.app.ghosts.is_empty());
+            assert!(desk.app.surfaces.is_empty());
+            assert!(desk.app.drag.is_none(), "the drag ended");
+            assert_eq!(desk.app.focused_layer, None);
+            assert!(matches!(
+                desk.said.try_recv(),
+                Ok(BackgroundMsg::WindowsChanged { windows }) if windows.is_empty()
+            ));
+            assert!(matches!(
+                desk.said.try_recv(),
+                Ok(BackgroundMsg::Input { handle: h, event: InputEventPayload::CloseRequest })
+                    if h == handle
+            ));
+            assert!(matches!(
+                desk.said.try_recv(),
+                Ok(BackgroundMsg::Closed { handle: h }) if h == handle
+            ));
+            assert!(desk.says_nothing(), "nothing is said of the ground");
+            (desk, handle)
+        };
+
+        // The app drops a window that is not there after any event it passes on, so each starts
+        // from a desk of its own.
+        let (mut desk, _) = closed();
+        press(&mut desk, IN_IT, ElementState::Pressed);
+        assert!(desk.says_nothing());
+        let (mut desk, _) = closed();
+        desk.key(KeyCode::KeyX, ElementState::Pressed, false);
+        assert!(desk.says_nothing());
+
+        // A frame the daemon had already sent for it changes nothing and ends nothing.
+        let (mut desk, handle) = closed();
+        let patch = b"\x01<html><body>late</body></html>".to_vec();
+        for event in [
+            KuidEvent::Commit { handle, patch },
+            KuidEvent::Raise { handle },
+            KuidEvent::Close { handle },
+        ] {
+            desk.app.handle_kuid_event(event, &desk.events);
+        }
+        assert!(desk.says_nothing() && !desk.events.exiting());
+
+        desk.open();
+        desk.app.own_ground = None;
+        assert!(desk.app.shown_layers().is_empty(), "it did not come back");
+        assert_eq!(drawn(&mut desk), 0);
     }
 
     /// **A key held as a prompt comes is not typed into it** until it is up and pressed again.
