@@ -7,6 +7,11 @@
 # ended with nobody closing the window: with that window open and, run a second time, with none
 # ever opened. A third run holds the same when one answer cannot be written, with its input
 # still open, and a fourth that it leaves with exit 2 when it is sent a frame it cannot read.
+# A fifth raises the five questions of the front door with no surface open, and holds that kuid
+# opens a window, draws each one, writes the answer it is given by the keyboard, and leaves with
+# exit 0 once the last one, which says that the window closes, is answered. A sixth closes the
+# desk under a question and asks another after, and holds that both are drawn and answered, and
+# that an app's window over the desk that opened again is drawn.
 # No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
@@ -33,7 +38,7 @@ fail() {
 start() {
     rm -f "$work/in"
     mkfifo "$work/in"
-    WAYLAND_DISPLAY='' "$kuid" < "$work/in" > "$work/out" 2> "$work/err" &
+    WAYLAND_DISPLAY='' KUID_RASTER_LOG=1 "$kuid" < "$work/in" > "$work/out" 2> "$work/err" &
     pid=$!
     exec 3> "$work/in"
 }
@@ -96,7 +101,7 @@ answers() {
     xdotool key --delay 20 Left BackSpace a Return
     for _ in $(seq 100); do
         if grep -qa '"PromptAnswered":{"id":7,' "$work/out"; then
-            grep -qa '"PromptAnswered":{"id":7,"typed":"sam"}' "$work/out" \
+            grep -qa '"PromptAnswered":{"id":7,"answer":{"Typed":"sam"}}' "$work/out" \
                 || fail "the prompt was answered with something other than what was typed"
             echo "window: a prompt was answered with what was typed into it"
             return
@@ -104,6 +109,45 @@ answers() {
         sleep 0.1
     done
     fail "no answer to the prompt after ten seconds"
+}
+
+# door <id> <prompt> <answer> <key>...: raises one question of the front door, waits until it is
+# drawn, presses the keys, and holds that the answer is that one. Ids count up from 1.
+door() {
+    local id="$1" prompt="$2" answer="$3"
+    shift 3
+    asks "$id" "$prompt"
+    types "$id" "$answer" "$@"
+}
+
+# asks <id> <prompt>: raises one question and waits until it is drawn.
+asks() {
+    local id="$1" prompt="$2"
+    ask "{\"PromptRaise\":{\"id\":$id,\"prompt\":$prompt}}"
+    local drawn="/the platform is asking/ { asked++ } asked == $id && /raster:.* prompt/ { drawn = 1 } END { exit !drawn }"
+    for _ in $(seq 100); do
+        ! awk "$drawn" "$work/err" || break
+        sleep 0.1
+    done
+    awk "$drawn" "$work/err" || fail "question $id was not drawn after ten seconds"
+    [ "$id" -ne 1 ] || xdotool search --name '^Kotton$' windowfocus --sync
+}
+
+# types <id> <answer> <key>...: presses the keys, and holds that the answer to that question is
+# that one.
+types() {
+    local id="$1" answer="$2"
+    shift 2
+    xdotool key --delay 20 "$@"
+    for _ in $(seq 100); do
+        if grep -qa "\"PromptAnswered\":{\"id\":$id," "$work/out"; then
+            grep -qaF "\"PromptAnswered\":{\"id\":$id,\"answer\":$answer}" "$work/out" \
+                || fail "question $id was answered with something other than what was typed"
+            return
+        fi
+        sleep 0.1
+    done
+    fail "no answer to question $id after ten seconds"
 }
 
 start
@@ -132,3 +176,50 @@ start
 ask '{}'
 gone 2 "after a frame it cannot read"
 exec 3>&-
+
+start
+door 1 '{"Welcome":{"refused":null}}' '{"NewIdentity":{"name":"Ana","passphrase":"horse"}}' \
+    A n a Tab h o r s e Tab h o r s e Return
+door 2 '{"Unlock":{"name":"Ana","refused":{"Wrong":{"attempts_remaining":3}}}}' '{"Typed":"horse"}' \
+    h o r s e Return
+door 3 '"RecoveryOffer"' '"Now"' Tab Tab Return
+door 4 '{"RecoveryWords":{"words":"amber basket candle dolphin"}}' '"Seen"' Tab Return
+door 5 '"NoDesk"' '"Seen"' Tab Return
+gone 0 "after the last question of the front door"
+grep -qa QuitRequested "$work/out" || fail "the window closed and the daemon was not told"
+exec 3>&-
+! grep -qE 'horse|amber' "$work/err" || fail "the log holds what was typed or shown"
+echo "window: the front door's five questions were drawn and answered"
+
+# rasters: how many frames drew a card again.
+rasters() {
+    grep -c 'raster:.* prompt' "$work/err" || true
+}
+
+close='{"SurfaceClose":{"handle":"00000000-0000-4000-8000-000000000001"}}'
+unlock='{"Unlock":{"name":"Ana","refused":null}}'
+start
+ask "${open/kuid window check/Kotton}"
+door 1 "$unlock" '{"Typed":"horse"}' h o r s e Return
+asks 2 "$unlock"
+xdotool key --delay 20 h o
+sleep 0.5
+before="$(rasters)"
+ask "$close"
+for _ in $(seq 100); do
+    [ "$(rasters)" -le "$before" ] || break
+    sleep 0.1
+done
+[ "$(rasters)" -gt "$before" ] || fail "the question was not drawn again once the desk closed"
+types 2 '{"Typed":"horse"}' r s e Return
+door 3 "$unlock" '{"Typed":"horse"}' h o r s e Return
+ask "${open/kuid window check/Kotton}"
+door 4 "$unlock" '{"Typed":"horse"}' h o r s e Return
+ask '{"SurfaceOpen":{"handle":"00000000-0000-4000-8000-000000000002","role":"Window","title":"an app","edge":null,"width":320,"height":240}}'
+for _ in $(seq 100); do
+    ! grep -q 'raster:.* chrome' "$work/err" || break
+    sleep 0.1
+done
+grep -q 'raster:.* chrome' "$work/err" || fail "a window over the desk that opened again was not drawn"
+! grep -qa SurfaceClosed "$work/out" || fail "the daemon was told of a surface it did not open"
+leaves "with questions asked and the desk closed and opened again"

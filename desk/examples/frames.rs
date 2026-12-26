@@ -54,11 +54,29 @@ fn open(handle: &str, role: &str, edge: &str, (width, height): (u32, u32)) -> St
     )
 }
 
-/// The page behind its format byte, as the list of bytes the frame carries.
+/// The page behind its format byte, in the base64 the frame carries.
 fn commit(handle: &str, html: &str) -> String {
-    let bytes: Vec<String> = html.bytes().map(|b| b.to_string()).collect();
+    let patch: Vec<u8> = [1].into_iter().chain(html.bytes()).collect();
     format!(
-        "{{\"SurfaceCommit\":{{\"handle\":\"{handle}\",\"patch\":[1,{}]}}}}",
-        bytes.join(",")
+        "{{\"SurfaceCommit\":{{\"handle\":\"{handle}\",\"patch\":\"{}\"}}}}",
+        base64(&patch)
     )
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for three in bytes.chunks(3) {
+        let at = |i: usize| u32::from(three.get(i).copied().unwrap_or(0));
+        let bits = at(0) << 16 | at(1) << 8 | at(2);
+        for digit in 0..4 {
+            let value = bits >> (18 - 6 * digit) & 63;
+            text.push(if digit > three.len() {
+                '='
+            } else {
+                DIGITS[value as usize] as char
+            });
+        }
+    }
+    text
 }

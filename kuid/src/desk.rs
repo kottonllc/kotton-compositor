@@ -73,6 +73,9 @@ fn the_ground_is_drawn_in_each_theme() {
         for (x, y) in [(0, 0), (160, 100), (319, 199)] {
             assert_eq!(ground.at(x, y), tokens::palette(theme).ground);
         }
+        // kuid's own ground is the desk's, so the desk opens in the colour it had.
+        let own = Picture::of(&crate::ground_html(read, crate::Contrast::Standard), (9, 9));
+        assert_eq!(own.at(4, 4), ground.at(4, 4));
         let doc = crate::document_at(&html, (320, 200), 1.0);
         assert_eq!(crate::theme_of(&doc.inner()), read);
         assert_eq!(crate::motion_of(&doc.inner()), crate::Motion::Reduced);

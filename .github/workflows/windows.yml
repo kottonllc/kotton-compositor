@@ -55,9 +55,8 @@ jobs:
       # After a merge the tests are built and not run, so that what they link is kept too.
       - run: cargo test --locked -p kuid --features kuid-desktop,kuid-gpu ${{ github.event_name == 'push' && '--no-run' || '' }}
       # The runner has no graphics card. kuid asks for one before it does anything else, so
-      # with nothing handed to it, it says so on one line and exits 0, which the daemon reads
-      # as "this machine shows no window". It exits 0 as well when a person closes its window, so
-      # the line is what says which of the two this was.
+      # with nothing handed to it, it says so on one line and exits 4. Status 0 would tell the
+      # daemon that a person closed the window, and stop it.
       - name: kuid refuses a machine with no graphics card
         if: github.event_name == 'pull_request'
         run: |
@@ -71,7 +70,7 @@ jobs:
             sed 's/\x1b\[[0-9;]*m//g' kuid.err
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          [ "$status" -eq 0 ]
+          [ "$status" -eq 4 ]
           grep -q 'kuid: this machine has no GPU' kuid.err
           [ "$(wc -l < kuid.err)" -eq 1 ]
       - name: Keep what this run compiled

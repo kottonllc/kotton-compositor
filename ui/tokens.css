@@ -459,6 +459,30 @@
   --desk-glow-cool: var(--violet-900);    /* #321C49 — upper right */
   --desk-grain:     0.02;                 /* peak-to-peak, added by the compositor */
 
+  /* OWN GROUND — the one flat colour the compositor's window shows while no desk is open,
+     under a prompt or under nothing. In each theme it is the desk's ground
+     (`desk/src/tokens.rs`, which a test holds equal). */
+  --own-ground:     #0E211C;
+
+  /* FRONT DOOR — the five cards a person meets before their desk (`kuid/src/door.rs`), in
+     the desk's own palette: a card is one of its windows, and the button that acts is its
+     accent. Flat colours only. `shut` is that button while it has nothing to act on.
+     `a_cards_words_are_readable_in_every_appearance` holds every pair at 4.5 or more. */
+  --door-card:            #16302A;
+  --door-edge:            #2A4A41;
+  --door-text:            #F3EFE2;
+  --door-text-quiet:      #A9BDB3;
+  --door-field:           #0F231E;
+  --door-field-edge:      #3A5C52;
+  --door-tile:            #122822;
+  --door-primary:         #8FD0B4;
+  --door-primary-text:    #0A1915;
+  --door-quiet:           #2A4A41;
+  --door-quiet-text:      #F3EFE2;
+  --door-shut:            #24443B;
+  --door-shut-text:       #A9BDB3;
+  --door-shadow:         0 6px 18px rgba(0, 0, 0, 0.3);
+
   /* Text — four stops, measured against the worst ground in-theme,
      which is `--color-surface-raised`: 12.35 AAA / 10.36 AAA / 5.72 AA / 4.24.
      On `--color-bg` the same four are 16.59 / 13.93 / 7.69 / 5.70.
@@ -819,6 +843,23 @@
   --desk-glow-cool: var(--violet-100);    /* #F1ECF7 — upper right */
   --desk-grain:     0.015;                /* less than dark: a dark speck on linen reads louder */
 
+  --own-ground:     #1F4A3F;
+
+  /* The front door's cards, on paper. The dark block says what each is. */
+  --door-card:            #FBFAF6;
+  --door-edge:            #FBFAF6;
+  --door-text:            #1D1B16;
+  --door-text-quiet:      #5E5A4C;
+  --door-field:           #FFFFFF;
+  --door-field-edge:      #CFCBBD;
+  --door-tile:            #F3F0E6;
+  --door-primary:         #1F4A3F;
+  --door-primary-text:    #F3EFE2;
+  --door-quiet:           #C4D6CC;
+  --door-quiet-text:      #173A31;
+  --door-shut:            #E4E0D2;
+  --door-shut-text:       #5E5A4C;
+
   /* 17.64 AAA / 7.19 AAA / 5.21 AA. */
   --color-text:           var(--neutral-820);
   --color-text-emphasis:  var(--color-text);
@@ -1054,6 +1095,10 @@
   --color-warning: var(--orange-300);
   --color-danger:  var(--red-300);
 
+  /* The front door's cards: the quiet words and a field's edge, one step nearer the ink. */
+  --door-text-quiet:     #C4D6CC;
+  --door-field-edge:     #A9BDB3;
+
   /* The dock's five hues, one ladder stop up with them — 300 rather than 400.
      A launcher mark is not words, so `contrast-check` holds it at the non-text
      rung; in these two blocks it holds it a rung up from that, at 4.5 and at
@@ -1137,6 +1182,9 @@
   --color-success: var(--green-800);
   --color-warning: var(--orange-800);
   --color-danger:  var(--red-800);
+
+  --door-text-quiet:     #1D1B16;
+  --door-field-edge:     #5E5A4C;
 
   /* The dock's five hues, one stop down with them — 800 rather than 700, for
      the reason the dark arm gives and by the same measurement from the other
@@ -1285,6 +1333,10 @@
   --dialog-bg: var(--color-surface-raised);
   --dialog-radius: var(--radius-xl);
   --dialog-shadow: var(--elevation-3), var(--highlight-top);
+
+  /* The front door's cards; their colours are in the theme blocks. */
+  --door-danger: var(--color-danger);
+  --door-focus: 0 0 0 2px var(--door-card), 0 0 0 4px var(--door-primary);
 
   /* Window chrome. Both desktops Kotton borrows from separate a window from the
      desk with a SHADOW and use the border only to define the edge; a solid
