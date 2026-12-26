@@ -43,6 +43,10 @@ Enough of a window's title bar to hold it by is always inside Kotton's window, c
 `kuid` holds that wherever it puts a window: after a drag, after a resize of either window, and
 when a maximised window goes back. A window that is moved for it keeps its size.
 
+A window is drawn in the desk's theme, its title bar and its contents. A stylesheet's
+`prefers-color-scheme` answers with that theme, and when the desk's switch is clicked every open
+window is drawn again in the same frame. The app is not told which theme it is.
+
 ## What it asks a person
 
 The daemon asks one question at a time, and `kuid` draws it on a card of its own above every
@@ -160,6 +164,8 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
   off.
 - The dock opens Files and no other app: the contract has no call that says what is installed.
 - Nothing in the window reopens a closed desk.
+- CSS `light-dark()` in an app's stylesheet gives its light colour in both themes: the style
+  engine blitz uses does not answer it. A `prefers-color-scheme` rule is what follows the theme.
 - A field has no selection, and nothing is copied out of one.
 - Nothing reduces motion. `kuid` follows what the desk's page says, and the desk has no setting
   for it and no call that tells it the person's. The operating system's is not read.

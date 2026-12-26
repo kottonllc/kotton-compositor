@@ -12153,12 +12153,38 @@ fn viewport_of(content: kurbo::Rect, scale: f32) -> (u32, u32) {
 /// is answered against, since blitz divides one by the other to get CSS pixels.
 #[cfg(feature = "kuid-desktop")]
 fn document_at(html: &str, size: (u32, u32), scale: f32) -> Box<dyn blitz_dom::Document> {
+    document_with(html, viewport_with(size, scale))
+}
+
+/// [`document_at`] for an app's document, which `prefers-color-scheme` answers with `theme`.
+/// [`relight_guests`] keeps it so while the app is open.
+#[cfg(feature = "kuid-desktop")]
+fn guest_document_at(
+    html: &str,
+    size: (u32, u32),
+    scale: f32,
+    theme: Theme,
+) -> Box<dyn blitz_dom::Document> {
+    document_with(
+        html,
+        blitz_traits::shell::Viewport {
+            color_scheme: theme.color_scheme(),
+            ..viewport_with(size, scale)
+        },
+    )
+}
+
+#[cfg(feature = "kuid-desktop")]
+fn document_with(
+    html: &str,
+    viewport: blitz_traits::shell::Viewport,
+) -> Box<dyn blitz_dom::Document> {
     use blitz_dom::DocumentConfig;
     use blitz_html::HtmlDocument;
     Box::new(drawn::DrawnDocument(HtmlDocument::from_html(
         html,
         DocumentConfig {
-            viewport: Some(viewport_with(size, scale)),
+            viewport: Some(viewport),
             ..fonts::config()
         },
     )))
@@ -12181,10 +12207,10 @@ fn resize_document(doc: &mut dyn blitz_dom::Document, size: (u32, u32), scale: f
 /// The viewport a host document is laid out in: a physical size and the desktop's scale,
 /// with everything else at blitz's default.
 ///
-/// The colour scheme stays the default rather than becoming the person's theme, because
-/// nothing here reads `prefers-color-scheme`: the shell writes `data-theme` onto the root
-/// element of every document it commits, and the bar is built from [`Theme`] by
-/// [`chrome_html`]. Changing it would be a second answer to *which theme is this drawn in*.
+/// The colour scheme stays the default because none of kuid's own documents reads
+/// `prefers-color-scheme`: each is built from [`Theme`] and says so in `data-theme`
+/// ([`chrome_html`]). An app's document is told the theme no other way, so
+/// [`guest_document_at`] sets it there.
 #[cfg(feature = "kuid-desktop")]
 fn viewport_with(size: (u32, u32), scale: f32) -> blitz_traits::shell::Viewport {
     blitz_traits::shell::Viewport {
@@ -12705,6 +12731,24 @@ fn relight_chrome(layers: &mut [CompositedLayer], scale: f32, theme: Theme, cont
     }
 }
 
+/// Put every app's document in `theme`, and mark stale the picture of each that was in another.
+///
+/// The document's own viewport is what says which it is in, so there is no second record of it.
+/// The app is told nothing: its stylesheet's `prefers-color-scheme` rules are answered again
+/// when the frame resolves the document. A minimised window's is changed too, and is drawn when
+/// it comes back.
+#[cfg(feature = "kuid-desktop")]
+fn relight_guests(layers: &mut [CompositedLayer], theme: Theme) {
+    let scheme = theme.color_scheme();
+    for layer in layers.iter_mut() {
+        if layer.doc.inner().viewport().color_scheme == scheme {
+            continue;
+        }
+        layer.doc.inner_mut().viewport_mut().color_scheme = scheme;
+        layer.guest_raster.invalidate();
+    }
+}
+
 /// Whether a new rect leaves this layer's rasterised pixels valid.
 ///
 /// True when only the origin moved. A retained buffer holds what a surface drew at its own
@@ -13096,10 +13140,12 @@ fn replace_document(
     layer: &mut CompositedLayer,
     html: &str,
     scale: f32,
+    theme: Theme,
     now: f64,
     pointer: Option<kurbo::Point>,
 ) {
-    layer.doc = document_at(html, viewport_of(layer.content_rect(), scale), scale);
+    let size = viewport_of(layer.content_rect(), scale);
+    layer.doc = guest_document_at(html, size, scale, theme);
     if let Some(point) = pointer {
         // What is under a point is known once there is a layout.
         layer.doc.inner_mut().resolve(now);
@@ -14275,6 +14321,14 @@ impl Theme {
         match self {
             Theme::Dark => "dark",
             Theme::Light => "light",
+        }
+    }
+
+    /// What `prefers-color-scheme` answers in this theme.
+    fn color_scheme(self) -> blitz_traits::shell::ColorScheme {
+        match self {
+            Theme::Dark => blitz_traits::shell::ColorScheme::Dark,
+            Theme::Light => blitz_traits::shell::ColorScheme::Light,
         }
     }
 }
@@ -16727,13 +16781,14 @@ impl KuidApp {
         // rect otherwise. Sizing it to the whole rect would put the bottom `CHROME_H` of
         // every guest under the desktop's edge, which is the kind of off-by-a-bar that reads
         // as "the app is cut off" rather than as a mistake.
-        let doc = document_at(
+        let doc = guest_document_at(
             "<html><body></body></html>",
             viewport_of(
                 content_rect_for(role, edge, rect, role == SurfaceRole::Window),
                 scale,
             ),
             scale,
+            self.theme,
         );
 
         // The host's frame. A window that has just opened has said nothing about itself,
@@ -17276,6 +17331,8 @@ impl KuidApp {
         // `refresh_chrome` is about to do; what is left is the base, which is the shell's own
         // document and has just been drawn in a different appearance.
         self.base_raster.invalidate();
+        // The apps' documents follow in this same frame: they are drawn after this is read.
+        relight_guests(&mut self.composited, theme);
     }
 
     /// Put `target`'s control under the pointer and take every other layer's hover off.
@@ -17497,7 +17554,7 @@ impl KuidApp {
     /// Apply a surface patch (0x01 full-HTML replace / 0x02 dioxus mutation batch)
     /// to a composited layer's document, then repaint the desktop. (compositor/05)
     fn apply_layer_patch(&mut self, handle: SurfaceHandle, patch: &[u8]) {
-        let (scale, now) = (self.desktop_scale(), self.clock());
+        let (scale, now, theme) = (self.desktop_scale(), self.clock(), self.theme);
         let Some(layer) = self.composited.iter_mut().find(|l| l.handle == handle) else {
             return;
         };
@@ -17518,7 +17575,7 @@ impl KuidApp {
                 let pointer = self
                     .desktop_pointer
                     .filter(|_| self.pointer_in == Some(handle));
-                replace_document(layer, &html, scale, now, pointer);
+                replace_document(layer, &html, scale, theme, now, pointer);
                 self.surfaces.remove(&handle);
             }
             Some(0x02) => match serde_json::from_slice::<mutation::MutationBatch>(&patch[1..]) {
@@ -25483,6 +25540,45 @@ mod chrome_tests {
         }
     }
 
+    /// **An app's window follows the desk's theme**, in pixels: its document is made in the
+    /// theme in force, and the frame that reads a new theme off the desk's page draws the
+    /// window in it. The app sends nothing for it.
+    #[cfg(not(feature = "kuid-gpu"))]
+    #[test]
+    fn an_apps_window_is_drawn_in_the_desks_theme() {
+        const DARK: [u8; 3] = [0, 0, 255];
+        const LIGHT: [u8; 3] = [255, 0, 0];
+        let desk = |theme: &str| {
+            let html = format!("<html><body><div data-theme='{theme}'></div></body></html>");
+            theme_of(&document_at(&html, (320, 200), 1.0).inner())
+        };
+        let drawn = |layers: &mut [CompositedLayer]| -> [u8; 3] {
+            draw_guest(&mut layers[0], &mut SurfaceGpu::new(), 1.0, 0.0, None);
+            let image = layers[0].guest_raster.image().unwrap();
+            let at = ((image.height / 2 * image.width + image.width / 2) * 4) as usize;
+            image.data.data()[at..at + 3].try_into().unwrap()
+        };
+        let html = "<html><head><style>html,body{margin:0;height:100%}body{background:#f00}\
+                    @media (prefers-color-scheme: dark){body{background:#00f}}</style></head>\
+                    <body></body></html>";
+        for (from, to, before, after) in [("light", "", LIGHT, DARK), ("", "light", DARK, LIGHT)] {
+            let mut layers = vec![layer("a", true)];
+            replace_document(&mut layers[0], html, 1.0, desk(from), 0.0, None);
+            assert_eq!(drawn(&mut layers), before, "made in {from:?}");
+
+            relight_guests(&mut layers, desk(from));
+            assert!(!layers[0].guest_raster.is_stale(), "nothing changed");
+
+            relight_guests(&mut layers, desk(to));
+            assert_eq!(drawn(&mut layers), after, "changed to {to:?}");
+
+            let size = viewport_of(layers[0].content_rect(), 1.0);
+            resize_document(layers[0].doc.as_mut(), (size.0 / 2, size.1), 1.0);
+            layers[0].guest_raster.invalidate();
+            assert_eq!(drawn(&mut layers), after, "and keeps it when resized");
+        }
+    }
+
     /// **Enough of a window's title bar to hold it by stays inside Kotton's window** when
     /// that gets smaller, and when a window goes back to a place that is no longer there. A
     /// window that is within reach is not moved, a maximised one follows the work area, and
@@ -29924,7 +30020,7 @@ mod pointer_moves_into_layers {
     use super::{
         document_at, frame_cue, move_pointer_over_layers, replace_document, viewport_of,
         wear_desktop_shell, CompositedLayer, CursorSurface, DesktopCursor, ShellCursor,
-        SurfaceRole,
+        SurfaceRole, Theme,
     };
     use kurbo::{Point, Rect};
     use std::cell::Cell;
@@ -30214,9 +30310,16 @@ mod pointer_moves_into_layers {
         let mut layers = desk();
         let at = Point::new(150.0, 730.0);
         move_pointer_over_layers(&mut layers, None, at);
-        replace_document(&mut layers[DOCK], DOCK_HTML, SCALE, 0.0, Some(at));
+        replace_document(
+            &mut layers[DOCK],
+            DOCK_HTML,
+            SCALE,
+            Theme::Dark,
+            0.0,
+            Some(at),
+        );
         assert_eq!(dock_lit(&layers), vec!["contacts"]);
-        replace_document(&mut layers[DOCK], DOCK_HTML, SCALE, 0.0, None);
+        replace_document(&mut layers[DOCK], DOCK_HTML, SCALE, Theme::Dark, 0.0, None);
         assert_eq!(dock_lit(&layers), Vec::<&str>::new());
     }
 
