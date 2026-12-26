@@ -12,7 +12,7 @@ mod view;
 
 use blitz_dom::BaseDocument;
 use tokens::Theme;
-use view::{desk_html, dock_html, dock_size, half_rect, Motion, Person};
+use view::{desk_html, dock_html, dock_size, files_rect, half_rect, Motion, Person};
 
 const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 
@@ -116,6 +116,45 @@ fn the_dock_and_the_persons_spot_are_drawn_in_each_theme() {
             }
         }
     }
+}
+
+/// **Files is a dark folder on a tile of its own colour, with its word beside it**, in both
+/// themes, and nothing of it is outside where the desk reads a press on it.
+#[test]
+fn files_is_drawn_where_the_desk_reads_a_press() {
+    let person = Person::new("Marisol");
+    let (x0, y0, x1, y1) = files_rect();
+    let files = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+    for theme in THEMES {
+        let p = tokens::palette(theme);
+        let doc = laid_out(&person, theme);
+        let doc = doc.inner();
+        assert_eq!(rect(&doc, "files"), files);
+        let tile = rect(&doc, "files-tile");
+        assert_eq!((tile.0, tile.1, tile.3), (files.0, files.1, files.3));
+        assert!(files.2 < rect(&doc, "spot").0);
+
+        let dock = Picture::of(&dock_html(theme, &person), dock_size(&person));
+        let middle = (x0 + tokens::TILE / 2, y0 + tokens::TILE / 2);
+        assert_eq!(dock.at(middle.0, y0 + 4), p.files, "the tile");
+        assert_eq!(dock.at(middle.0, middle.1), p.files, "inside the folder");
+        assert_eq!(dock.at(x0, y0), p.dock, "the tile's corner is round");
+        assert!(dock.count(p.files_ink, tile) > 40, "the folder");
+        let word = rect(&doc, "files-word");
+        let inked = dock.count(p.ink, word);
+        assert!(inked > 20, "the word: {inked}");
+        // The word ends inside its room, and the gap after it is the dock's own.
+        let after = (word.2, word.1, word.2 + tokens::GAP as f32, word.3);
+        let room = ((after.2 - after.0) as usize) * ((after.3 as u32 - after.1 as u32) as usize);
+        assert_eq!(dock.count(p.dock, after), room);
+    }
+}
+
+/// **The widest dock fits the smallest window**, so no name pushes a part of it off.
+#[test]
+fn the_widest_dock_fits_the_smallest_window() {
+    let widest = tokens::GAP + tokens::NAME_MAX + dock_size(&Person::default()).0;
+    assert!(widest <= crate::MIN_WINDOW.0, "{widest}");
 }
 
 /// **A press reaches the half a person sees**: the desk works out from its tokens where each

@@ -4,27 +4,33 @@
 use std::cell::RefCell;
 
 use kotton_sdk::_generated::kotton::app::surface::{InputEvent, PointerKind};
+use kotton_sdk::app::launch;
 use kotton_sdk::identity::read_identity;
 use kotton_sdk::layer::{create_panel, PanelEdge, Size};
 use kotton_sdk::surface::Surface;
 use kotton_sdk::Guest;
 
-use crate::switch::Switch;
+use crate::dock::{Click, Dock};
 use crate::view::{desk_html, dock_html, dock_size, Motion, Person};
+
+/// The app Files is. The desk names this one id; the contract has no call that says what is
+/// installed.
+const FILES: &str = "kotton.files";
 
 struct Drawn {
     ground: Surface,
-    dock: Surface,
+    /// Where the dock is drawn.
+    strip: Surface,
     person: Person,
-    switch: Switch,
+    dock: Dock,
 }
 
 impl Drawn {
     fn draw(&self) -> Result<(), String> {
-        let theme = self.switch.theme();
+        let theme = self.dock.theme();
         // The contract has no call that says the person asked for less motion.
         commit(&self.ground, &desk_html(theme, Motion::Full))?;
-        commit(&self.dock, &dock_html(theme, &self.person))
+        commit(&self.strip, &dock_html(theme, &self.person))
     }
 }
 
@@ -57,9 +63,9 @@ impl Guest for Desk {
         let (width, height) = dock_size(&person);
         let drawn = Drawn {
             ground,
-            dock: create_panel(PanelEdge::Bottom, Size { width, height })?,
+            strip: create_panel(PanelEdge::Bottom, Size { width, height })?,
             person,
-            switch: Switch::default(),
+            dock: Dock::default(),
         };
         drawn.draw()?;
         DRAWN.with(|cell| *cell.borrow_mut() = Some(drawn));
@@ -73,17 +79,31 @@ impl Guest for Desk {
         DRAWN.with(|cell| {
             let mut slot = cell.borrow_mut();
             let Some(drawn) = slot.as_mut() else { return };
-            if surface.ordinal() != drawn.dock.ordinal() {
+            if surface.ordinal() != drawn.strip.ordinal() {
                 return;
             }
-            match at.kind {
-                PointerKind::Press => drawn.switch.press(at.x, at.y),
-                PointerKind::Release if drawn.switch.release(at.x, at.y) => {
+            let click = match at.kind {
+                PointerKind::Press => {
+                    drawn.dock.press(at.x, at.y);
+                    None
+                }
+                PointerKind::Release => drawn.dock.release(at.x, at.y),
+                _ => None,
+            };
+            match click {
+                Some(Click::Redraw) => {
                     if let Err(e) = drawn.draw() {
                         eprintln!("desk: the other theme was not drawn: {e}");
                     }
                 }
-                _ => {}
+                // The one ask for all three: the daemon opens Files, or raises its window
+                // when it is open, or brings the window back when it is minimised.
+                Some(Click::OpenFiles) => {
+                    if let Err(e) = launch(FILES, None) {
+                        eprintln!("desk: Files was not asked for: {e}");
+                    }
+                }
+                None => {}
             }
         });
     }

@@ -78,9 +78,15 @@ fontconfig headers (`libfontconfig1-dev`).
 
 `desk/` is a Kotton app like any other: a WebAssembly component built with
 [kotton-sdk](https://github.com/kottonllc/kotton-sdk), which `kuid` neither ships nor knows by
-name. It draws the background and a dock. The dock holds a switch between light and dark, and
-the person's spot: their initial and the name this device has for them, or a plain figure when
-it has none. The spot does nothing when it is clicked.
+name. It draws the background and a dock. The dock holds a switch between light and dark, Files,
+and the person's spot: their initial and the name this device has for them, or a plain figure
+when it has none. The spot does nothing when it is clicked.
+
+A click on Files asks the daemon, through the contract's `apps` interface, to open
+`kotton.files`. The desk names that one id itself. An app the desk asks for must be beside the
+daemon, in `apps/<id>/`. The desk makes the same ask when Files is open; a daemon that answers it
+with a restore has `kuid` bring the window to the front, out of a minimise too. When Files cannot
+be opened the desk's log says so, and the dock does not.
 
 `just desk` builds it to `desk/target/wasm32-wasip2/release/desk.wasm` and runs its checks. It
 fetches kotton-sdk at the commit `desk/Cargo.toml` names; `rust-toolchain.toml` names the
@@ -109,7 +115,7 @@ table above, the tests with and without the graphics-card renderer, and `just wi
 - `just desk` runs the desk's checks. It is not part of `just lint`; GitHub's `lint` job runs
   both. It checks formatting, clippy for the component and for
   the tests, the tests, the desk's pages in pixels on the processor, and that what it built is a
-  component that reaches no more of the contract than it draws with.
+  component that reaches no more of the contract than it draws with and the ask to open an app.
 - `just desk-pictures <folder>` draws the desk in `kuid` on a virtual display and saves
   `desk-light.png` and `desk-dark.png`. It needs what `just window` needs, and ImageMagick.
 - `just door-pictures <folder>` draws the front door's questions the same way and saves seven
@@ -136,7 +142,9 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 - A card does not scroll. The window asks to be no smaller than 520 by 660, which holds the
   tallest card, the recovery words. A display or a window manager that gives it less cuts a card
   off.
-- The dock lists no apps and opens none: the contract has no call that says what is installed.
+- The dock opens Files and no other app: the contract has no call that says what is installed.
+- At the commit this repository names, kotton does not link `apps` for a desk, so a daemon built
+  there does not start this one.
 - No daemon that ships starts `kuid`: `display-server.enabled` is off in kotton.
 - Nothing in the window reopens a closed desk.
 - A field has no selection, and nothing is copied out of one.

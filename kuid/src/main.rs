@@ -27825,6 +27825,18 @@ mod the_channel_closing {
         assert_eq!(wakes, 2);
     }
 
+    /// The daemon's way to bring a minimised window back is not read as a raise, which leaves
+    /// one where it is.
+    #[test]
+    fn a_restore_is_queued_as_a_restore_of_the_window_it_names() {
+        let handle = SurfaceHandle::mint();
+        let (events, _) = queued_by(&[KuidRequest::SurfaceRestore { handle }], true);
+        assert!(matches!(
+            events[..],
+            [KuidEvent::Restore { handle: h }, KuidEvent::Leave(_)] if h == handle
+        ));
+    }
+
     /// A reply that cannot be written asks the pump to leave by itself, with no further
     /// request: the daemon may be waiting on that very reply, and send nothing more.
     #[test]
@@ -30459,6 +30471,39 @@ mod prompt_in_the_app {
         desk.app.own_ground = None;
         assert!(desk.app.shown_layers().is_empty(), "it did not come back");
         assert_eq!(drawn(&mut desk), 0);
+    }
+
+    /// **A minimised window the daemon asks to restore comes back**: on screen, in front of the
+    /// one that took its place and lit, and the desk is told of it. A raise does not do that.
+    #[test]
+    fn a_restore_from_the_daemon_brings_a_minimised_window_back() {
+        let mut desk = Desk::new();
+        let rect = kurbo::Rect::new(0.0, 0.0, 400.0, 300.0);
+        let window =
+            |name, lit| super::chrome_tests::layer_at(name, SurfaceRole::Window, None, rect, lit);
+        let (files, other) = (window("files", true), window("other", false));
+        let handle = files.handle;
+        desk.app.composited.extend([other, files]);
+        desk.app.minimise_layer_at(1);
+        let shown = |desk: &Desk| {
+            let front = desk.app.composited.iter().rfind(|l| super::on_screen(l));
+            front.map(|l| (l.name.clone(), l.focused))
+        };
+        assert_eq!(shown(&desk), Some(("other".into(), true)));
+        while !desk.says_nothing() {}
+
+        desk.app
+            .handle_kuid_event(KuidEvent::Raise { handle }, &desk.events);
+        assert_eq!(shown(&desk), Some(("other".into(), true)));
+        while !desk.says_nothing() {}
+
+        desk.app
+            .handle_kuid_event(KuidEvent::Restore { handle }, &desk.events);
+        assert_eq!(shown(&desk), Some(("files".into(), true)));
+        assert!(matches!(
+            desk.said.try_recv(),
+            Ok(BackgroundMsg::WindowsChanged { .. })
+        ));
     }
 
     /// **A key held as a prompt comes is not typed into it** until it is up and pressed again.
