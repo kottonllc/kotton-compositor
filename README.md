@@ -47,11 +47,12 @@ asked there on a plain ground of `kuid`'s own. The app windows the desk left are
 |---|---|---|
 | Welcome | a name, and a passphrase twice | "Continue", once there is a name and the two are the same |
 | Unlock | the person's name, and their passphrase | "Unlock" |
-| The recovery offer | what the words are for, and that they are shown once | "Show them now" or "Later" |
+| The recovery offer | what the words are for, that they work with a host that keeps a sealed copy, and that they are shown once and can be made later | "Show them now" or "Later" |
 | The recovery words | the words, numbered | "I have written them down" |
-| No desk | that Kotton could not start the desk | "Close", which closes the window |
+| No desk | that Kotton could not open, and to start it again | "Close", which closes the window |
 
-A welcome or an unlock that is asked again says why. Escape answers none of these. A passphrase
+A welcome or an unlock that is asked again says why. After a wrong passphrase the card says how
+many tries are left before a wait, or how long the wait is. Escape answers none of these. A passphrase
 is drawn as dots and is typed with no input method. The words are in no log line, and `kuid` lets
 go of them when they are answered.
 

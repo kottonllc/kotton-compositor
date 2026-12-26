@@ -88,12 +88,12 @@ fn count(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// A wait, rounded up so that it is over when it says it is.
+/// A wait, in seconds under a minute and in minutes from there, rounded up so that it is over
+/// when it says it is.
 fn wait(seconds: u64) -> String {
     match seconds {
         0..=59 => count(seconds.max(1), "second", "seconds"),
-        60..=3599 => count(seconds.div_ceil(60), "minute", "minutes"),
-        _ => count(seconds.div_ceil(3600), "hour", "hours"),
+        _ => count(seconds.div_ceil(60), "minute", "minutes"),
     }
 }
 
@@ -114,16 +114,18 @@ fn refusal(prompt: &PlatformPrompt) -> Option<String> {
         }),
         PlatformPrompt::Unlock { refused, .. } => refused.map(|why| match why {
             UnlockRefusal::Wrong {
-                attempts_remaining: Some(n),
+                attempts_remaining: Some(n @ 1..),
             } => format!(
-                "That is not your passphrase. You have {} left.",
+                "That is not your passphrase. You have {} left before a short wait. Nothing is \
+                 lost.",
                 count(n.into(), "try", "tries")
             ),
-            UnlockRefusal::Wrong {
-                attempts_remaining: None,
-            } => "That is not your passphrase. Try again.".to_owned(),
+            UnlockRefusal::Wrong { .. } => "That is not your passphrase.".to_owned(),
             UnlockRefusal::Wait { seconds } => {
-                format!("Too many tries. Wait {}, then try again.", wait(seconds))
+                format!(
+                    "Too many tries. You can try again in {}. Your things are safe.",
+                    wait(seconds)
+                )
             }
             UnlockRefusal::Failed => "Kotton could not open your identity. Try again.".to_owned(),
         }),
@@ -134,7 +136,8 @@ fn refusal(prompt: &PlatformPrompt) -> Option<String> {
 /// What a card says, as markup.
 struct Card {
     title: String,
-    lede: &'static str,
+    /// A paragraph each.
+    lede: &'static [&'static str],
     /// Drawn under the fields.
     note: &'static str,
     /// Drawn between the text and the buttons. What is zeroed of it is said where it is built.
@@ -159,11 +162,11 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
                 note: if differ && chars(AGAIN) > 0 && chars(AGAIN) >= chars(PASSPHRASE) {
                     "The two passphrases are not the same."
                 } else {
-                    "Kotton cannot reset a passphrase. Choose one you will remember."
+                    "Only you can open this. If you forget it, your recovery words are the way back."
                 },
                 ..plain(
                     "Welcome to Kotton",
-                    "Make your identity. It lives on this computer and belongs to you.",
+                    &["Make your identity. It lives on this computer and belongs to you."],
                     "Continue",
                 )
             }
@@ -175,12 +178,17 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
             } else {
                 format!("Welcome back, {name}")
             };
-            plain(&title, "", "Unlock")
+            plain(&title, &[], "Unlock")
         }
         PlatformPrompt::RecoveryOffer => plain(
             "Recovery words",
-            "Twenty-four words that bring your identity back if you lose this computer. They are \
-             shown once, so have a pen and paper ready.",
+            &[
+                "Twenty-four words that help bring your identity back if you lose this computer. \
+                 They work with a host that keeps a sealed copy, which you can set up \
+                 later.",
+                "They are shown once, so have a pen and paper ready. If now is not a good time, \
+                 choose Later. You can make them any time.",
+            ],
             "Show them now",
         ),
         // The words are zeroed when dropped in the prompt that holds them and in the page made of
@@ -203,13 +211,13 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
                 .collect(),
             ..plain(
                 "Write these down",
-                "Keep them somewhere safe, in this order. Kotton keeps no copy.",
+                &["Keep them somewhere safe, in this order. Kotton keeps no copy."],
                 "I have written them down",
             )
         },
         _ => plain(
-            "Kotton has no desk to show",
-            "Kotton could not start the desk, so this window will close.",
+            "Kotton could not open",
+            &["Close it and start it again."],
             "Close",
         ),
     }
@@ -217,7 +225,7 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
 
 /// **`prompt`'s document**: one card, centred on a transparent ground the size of the layer.
 ///
-/// Every colour, length and size of type is a token but the card's width, which the consent
+/// Every colour, length and size of type is a token, the colours the `--door-` ones, but the card's width, which the consent
 /// card states the same way. What came from the daemon is escaped where it lands.
 pub(crate) fn html(
     prompt: &PlatformPrompt,
@@ -259,42 +267,45 @@ pub(crate) fn html(
         "<html data-theme=\"{theme}\" data-contrast=\"{contrast}\"><head><style>{TOKENS_CSS}\n\
          html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; }}\n\
          body {{ display: flex; align-items: center; justify-content: center;\n\
-           font-family: var(--font-ui); color: var(--color-text); }}\n\
+           font-family: var(--font-ui); }}\n\
          .card {{ width: 460px; max-width: 100%; box-sizing: border-box; padding: var(--space-8);\n\
            display: flex; flex-direction: column; gap: var(--space-5);\n\
-           background: var(--dialog-bg); border-radius: var(--dialog-radius);\n\
-           box-shadow: var(--elevation-window); }}\n\
+           background: var(--door-card); border-radius: var(--dialog-radius);\n\
+           border: var(--border-hairline) solid var(--door-edge);\n\
+           box-shadow: var(--door-shadow); color: var(--door-text);\n\
+           --color-text: var(--door-text); --color-text-secondary: var(--door-text-quiet);\n\
+           --color-text-tertiary: var(--door-text-quiet); }}\n\
          .title {{ font-size: var(--text-title); font-weight: var(--weight-medium);\n\
            line-height: var(--leading-title); letter-spacing: var(--tracking-tight);\n\
            overflow-wrap: anywhere; }}\n\
          .lede {{ margin-top: var(--space-2); font-size: var(--text-callout);\n\
            line-height: var(--leading-callout); color: var(--color-text-secondary); }}\n\
          .refused {{ font-size: var(--text-callout); line-height: var(--leading-callout);\n\
-           color: var(--color-danger); }}\n\
+           color: var(--door-danger); }}\n\
          .note {{ font-size: var(--text-footnote); line-height: var(--leading-footnote);\n\
            color: var(--color-text-secondary); }}\n\
          .label {{ margin: 0 0 var(--space-2); font-size: var(--text-footnote);\n\
            color: var(--color-text-secondary); }}\n\
          .well {{ display: flex; align-items: center; min-height: var(--space-10);\n\
            box-sizing: border-box; padding: var(--space-1) var(--space-3);\n\
-           border: var(--border-hairline) solid var(--input-border);\n\
-           border-radius: var(--input-radius); background: var(--input-bg);\n\
+           border: var(--border-hairline) solid var(--door-field-edge);\n\
+           border-radius: var(--input-radius); background: var(--door-field);\n\
            font-size: var(--text-callout); }}\n\
-         .on {{ border-color: var(--color-text); }}\n\
+         .on {{ border-color: var(--door-primary); }}\n\
          {FIELD_STYLE}\
          .words {{ display: grid; grid-template-columns: 1fr 1fr 1fr; gap: var(--space-2); }}\n\
          .word {{ display: flex; gap: var(--space-2); padding: var(--space-2);\n\
-           border-radius: var(--radius-sm); background: var(--color-surface-sunken);\n\
+           border-radius: var(--radius-sm); background: var(--door-tile);\n\
            font-size: var(--text-callout); }}\n\
-         .number {{ width: var(--space-5); text-align: right; color: var(--color-text-tertiary); }}\n\
+         .number {{ width: var(--space-5); text-align: right; color: var(--door-text-quiet); }}\n\
          .acts {{ display: flex; gap: var(--space-3); }}\n\
          .act {{ flex: 1; display: flex; align-items: center; justify-content: center;\n\
            min-height: var(--space-10); border-radius: var(--btn-radius);\n\
            font-size: var(--text-callout); font-weight: var(--weight-medium); }}\n\
-         .go {{ background: var(--btn-primary-bg); color: var(--btn-primary-fg); }}\n\
-         .later {{ background: var(--color-surface-sunken); color: var(--btn-secondary-fg); }}\n\
-         .shut {{ opacity: var(--opacity-disabled); }}\n\
-         .focused {{ box-shadow: var(--focus-ring); }}\n\
+         .go {{ background: var(--door-primary); color: var(--door-primary-text); }}\n\
+         .later {{ background: var(--door-quiet); color: var(--door-quiet-text); }}\n\
+         .shut {{ background: var(--door-shut); color: var(--door-shut-text); }}\n\
+         .focused {{ box-shadow: var(--door-focus); }}\n\
          </style></head><body>\n\
          <div class=\"card\" role=\"dialog\" aria-label=\"{title}\">\
          <div><div class=\"title\" role=\"heading\">{title}</div>{lede}</div>\
@@ -305,7 +316,7 @@ pub(crate) fn html(
          </body></html>",
         theme = theme.attr(),
         contrast = contrast.attr(),
-        lede = part("lede", lede),
+        lede = lede.iter().map(|p| part("lede", p)).collect::<String>(),
         refused = part("refused", &refusal(prompt).unwrap_or_default()),
         fields = form.html(),
         note = part("note", note),
@@ -504,14 +515,18 @@ mod tests {
                 "name cannot be used",
             ),
             (welcome(WelcomeRefusal::Failed), "could not be made"),
-            (wrong(Some(3)), "You have 3 tries left."),
-            (wrong(Some(1)), "You have 1 try left."),
-            (wrong(None), "not your passphrase. Try again."),
-            (waits(0), "Wait 1 second,"),
-            (waits(45), "Wait 45 seconds,"),
-            (waits(60), "Wait 1 minute,"),
-            (waits(61), "Wait 2 minutes,"),
-            (waits(3601), "Wait 2 hours,"),
+            (
+                wrong(Some(3)),
+                "passphrase. You have 3 tries left before a short wait. Nothing is lost.<",
+            ),
+            (wrong(Some(1)), "You have 1 try left before"),
+            (wrong(Some(0)), ">That is not your passphrase.<"),
+            (wrong(None), ">That is not your passphrase.<"),
+            (waits(0), "try again in 1 second. Your things are safe."),
+            (waits(59), "in 59 seconds."),
+            (waits(60), "in 1 minute."),
+            (waits(61), "in 2 minutes."),
+            (waits(3601), "in 61 minutes."),
             (unlock(UnlockRefusal::Failed), "could not open"),
         ] {
             assert!(page(&prompt).contains(says), "{says}");
@@ -603,6 +618,18 @@ mod tests {
         }
     }
 
+    /// **Later is as good an answer as now**: its button is the other's size, and is not shut.
+    #[test]
+    fn later_is_a_button_like_the_other() {
+        let offer = laid_out(PlatformPrompt::RecoveryOffer, SIZE);
+        let size = |id| {
+            let (x0, y0, x1, y1) = rect(&offer, &format!("#{id}"));
+            (x1 - x0, y1 - y0)
+        };
+        assert_eq!(size(PROMPT_ACT_ID), size(PROMPT_DECLINE_ID));
+        assert!(page(&PlatformPrompt::RecoveryOffer).contains("class=\"act later\""));
+    }
+
     /// The button that puts the words away is not where the one that asked for them was, so a
     /// second click there does not put them away.
     #[test]
@@ -636,6 +663,46 @@ mod tests {
         ));
     }
 
+    /// **Every word on a card is at least 4.5 to 1 with what is behind it**, in both themes and
+    /// with more contrast asked for.
+    #[test]
+    fn a_cards_words_are_readable_in_every_appearance() {
+        let luminance = |c: peniko::Color| {
+            let [r, g, b, _] = c.components.map(|c| match c {
+                c if c <= 0.04045 => c / 12.92,
+                c => ((c + 0.055) / 1.055).powf(2.4),
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        for (appearance, tokens) in [
+            ("light", crate::light_tokens(TOKENS_CSS)),
+            ("dark", crate::root_tokens(TOKENS_CSS)),
+            ("light, more", crate::more_tokens(TOKENS_CSS, Theme::Light)),
+            ("dark, more", crate::more_tokens(TOKENS_CSS, Theme::Dark)),
+        ] {
+            let token = |name: &str| {
+                let value = crate::resolve_token(&tokens, &format!("--door-{name}")).unwrap();
+                luminance(crate::parse_color(&value).unwrap())
+            };
+            for (words, behind) in [
+                ("text", "card"),
+                ("text-quiet", "card"),
+                ("danger", "card"),
+                ("text", "field"),
+                ("text-quiet", "field"),
+                ("text", "tile"),
+                ("text-quiet", "tile"),
+                ("primary-text", "primary"),
+                ("quiet-text", "quiet"),
+                ("shut-text", "shut"),
+            ] {
+                let (a, b) = (token(words), token(behind));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 4.5, "{appearance}: {words} on {behind}: {ratio}");
+            }
+        }
+    }
+
     /// The card's ground is the token file's in each theme, in pixels, and the style names no
     /// colour of its own.
     #[test]
@@ -655,7 +722,7 @@ mod tests {
                     Theme::Light => crate::light_tokens(TOKENS_CSS),
                     Theme::Dark => crate::root_tokens(TOKENS_CSS),
                 };
-                let token = crate::resolve_token(&token, "--dialog-bg").unwrap();
+                let token = crate::resolve_token(&token, "--door-card").unwrap();
                 let token = crate::parse_color(&token).unwrap().to_rgba8();
                 assert_eq!(buf[at..at + 4], [token.r, token.g, token.b, token.a]);
                 grounds.push(token);
