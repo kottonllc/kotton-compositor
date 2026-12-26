@@ -37,6 +37,12 @@ The daemon stops when `kuid` leaves with 0, or when it is told that the person c
 After 4 it does not start `kuid` again, and runs on without a window. After any other status it
 starts `kuid` again, and waits longer each time, up to a minute.
 
+## An app's window
+
+Enough of a window's title bar to hold it by is always inside Kotton's window, clear of the dock.
+`kuid` holds that wherever it puts a window: after a drag, after a resize of either window, and
+when a maximised window goes back. A window that is moved for it keeps its size.
+
 ## What it asks a person
 
 The daemon asks one question at a time, and `kuid` draws it on a card of its own above every
@@ -84,6 +90,11 @@ name. It draws the background and a dock. The dock holds a switch between light 
 and the person's spot: their initial and the name this device has for them, or a plain figure
 when it has none. The spot does nothing when it is clicked.
 
+What a click would act on has a ring while the pointer is on it. Files has a dot under its tile
+while it has a window, minimised or not. The daemon tells the desk that the open windows changed,
+and the desk asks for the list, which gives each window's app by name and not by id, so the dot
+is for any app whose name is Files. The desk keeps nothing else of the list.
+
 A click on Files asks the daemon, through the contract's `apps` interface, to open
 `kotton.files`. The desk names that one id itself. An app the desk asks for must be beside the
 daemon, in `apps/<id>/`. The desk makes the same ask when Files is open; a daemon that answers it
@@ -119,7 +130,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
 - `just desk` runs the desk's checks. It is not part of `just lint`; GitHub's `lint` job runs
   both. It checks formatting, clippy for the component and for
   the tests, the tests, the desk's pages in pixels on the processor, and that what it built is a
-  component that reaches no more of the contract than it draws with and the ask to open an app.
+  component that reaches no more of the contract than it draws with, the list of open windows
+  and the ask to open an app.
 - `just desk-pictures <folder>` draws the desk in `kuid` on a virtual display and saves
   `desk-light.png` and `desk-dark.png`. It needs what `just window` needs, and ImageMagick.
 - `just door-pictures <folder>` draws the front door's questions the same way and saves seven

@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 
 use crate::dock::{Click, Dock};
 use crate::tokens::{self, Theme};
-use crate::view::{desk_html, dock_html, dock_size, files_rect, half_rect, Motion, Person, Rect};
+use crate::view::{
+    desk_html, dock_html, dock_size, files_rect, half_rect, Files, Motion, Person, Rect,
+};
 
 const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 
@@ -15,8 +17,8 @@ fn pages() -> Vec<(Theme, String)> {
             [
                 desk_html(t, Motion::Full),
                 desk_html(t, Motion::Reduced),
-                dock_html(t, &Person::new("Marisol")),
-                dock_html(t, &Person::default()),
+                dock_html(t, &Person::new("Marisol"), Files::Open),
+                dock_html(t, &Person::default(), Files::Closed),
             ]
             .map(|html| (t, html))
         })
@@ -78,6 +80,7 @@ fn an_attribute_that_draws_is_refused() {
 fn a_page_draws_with_the_tokens_and_no_value_of_its_own() {
     const WORDS: &[&str] = &[
         "0",
+        "absolute",
         "border-box",
         "center",
         "column",
@@ -86,6 +89,7 @@ fn a_page_draws_with_the_tokens_and_no_value_of_its_own() {
         "hidden",
         "nowrap",
         "pointer",
+        "relative",
         "solid",
     ];
     let mut used = BTreeSet::new();
@@ -144,7 +148,7 @@ fn a_page_says_its_theme_and_the_desk_says_when_motion_is_reduced() {
 
 #[test]
 fn a_name_is_drawn_as_text_with_its_initial() {
-    let html = dock_html(Theme::Light, &Person::new("  élan <b>\"&  "));
+    let html = dock_html(Theme::Light, &Person::new("  élan <b>\"&  "), Files::Closed);
     assert!(html.contains(">É</div>"), "{html}");
     assert!(html.contains(">élan &lt;b&gt;&quot;&amp;</div>"), "{html}");
     assert!(html.contains("aria-label=\"élan &lt;b&gt;&quot;&amp;, this computer\""));
@@ -153,7 +157,7 @@ fn a_name_is_drawn_as_text_with_its_initial() {
 #[test]
 fn an_empty_name_draws_the_neutral_spot_in_a_narrower_dock() {
     let nobody = Person::new("  ");
-    let html = dock_html(Theme::Light, &nobody);
+    let html = dock_html(Theme::Light, &nobody, Files::Closed);
     assert!(html.contains("shoulders\"") && !html.contains("id=\"name\""));
     assert!(dock_size(&nobody).0 < dock_size(&Person::new("Jo")).0);
 }
@@ -161,7 +165,7 @@ fn an_empty_name_draws_the_neutral_spot_in_a_narrower_dock() {
 #[test]
 fn a_long_name_is_cut_and_the_dock_stops_growing() {
     let long = Person::new(&"Wilhelmina ".repeat(6));
-    assert!(dock_html(Theme::Light, &long).contains("\u{2026}</div>"));
+    assert!(dock_html(Theme::Light, &long, Files::Closed).contains("\u{2026}</div>"));
     let most = dock_size(&Person::default()).0 + tokens::GAP + tokens::NAME_MAX;
     assert!(dock_size(&long).0 <= most);
 }
@@ -177,7 +181,7 @@ fn files_is_left_of_the_persons_spot() {
     assert!(left > half_rect(Theme::Dark).2);
     assert!(right + tokens::GAP < dock_size(&Person::default()).0 - tokens::SPOT);
     for theme in THEMES {
-        let html = dock_html(theme, &Person::new("Jo"));
+        let html = dock_html(theme, &Person::new("Jo"), Files::Closed);
         let at = |id: &str| html.find(&format!("id=\"{id}\"")).unwrap();
         assert!(at("dark") < at("files") && at("files") < at("spot"));
         assert!(html.contains(">Files</div>"));
@@ -219,6 +223,27 @@ fn files_is_asked_for_when_it_is_pressed_and_let_go() {
     }
     assert_eq!(click(dark, dark), (Some(Click::Redraw), Theme::Dark));
     assert_eq!(click(files, files), opened(Theme::Dark));
+}
+
+/// Files is marked while a window of its own is open, one or many, and the dock is drawn again
+/// only when that changes. The list does not say less of a window that is minimised.
+#[test]
+fn files_is_marked_while_it_has_a_window() {
+    let mut dock = Dock::default();
+    for (names, changed, files) in [
+        (&[][..], false, Files::Closed),
+        (&["Notes", "files"], false, Files::Closed),
+        (&["Files"], true, Files::Open),
+        (&["Files", "Notes", "Files"], false, Files::Open),
+        (&["Notes"], true, Files::Closed),
+    ] {
+        assert_eq!(dock.windows(names.iter().copied()), changed, "{names:?}");
+        assert_eq!(dock.files(), files, "{names:?}");
+        let html = dock_html(dock.theme(), &Person::default(), files);
+        let open = files == Files::Open;
+        assert_eq!(html.contains("id=\"files-mark\""), open);
+        assert_eq!(html.contains("aria-label=\"Files, open\""), open);
+    }
 }
 
 /// `kuid` gives the dock the release of every press it had, at a position that can be outside

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use kotton_sdk::_generated::kotton::app::surface::{InputEvent, PointerKind};
 use kotton_sdk::app::launch;
 use kotton_sdk::identity::read_identity;
-use kotton_sdk::layer::{create_panel, PanelEdge, Size};
+use kotton_sdk::layer::{create_panel, list_windows, windows_changed, PanelEdge, Size};
 use kotton_sdk::surface::Surface;
 use kotton_sdk::Guest;
 
@@ -30,7 +30,12 @@ impl Drawn {
         let theme = self.dock.theme();
         // The contract has no call that says the person asked for less motion.
         commit(&self.ground, &desk_html(theme, Motion::Full))?;
-        commit(&self.strip, &dock_html(theme, &self.person))
+        self.draw_dock()
+    }
+
+    fn draw_dock(&self) -> Result<(), String> {
+        let html = dock_html(self.dock.theme(), &self.person, self.dock.files());
+        commit(&self.strip, &html)
     }
 }
 
@@ -108,8 +113,22 @@ impl Guest for Desk {
         });
     }
 
-    fn on_message(_msg: String) -> Result<(), String> {
-        Ok(())
+    /// The host says when the open windows have changed, and nothing about how.
+    fn on_message(msg: String) -> Result<(), String> {
+        if !windows_changed(&msg) {
+            return Ok(());
+        }
+        let windows = list_windows();
+        DRAWN.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(drawn) = slot.as_mut() else {
+                return Ok(());
+            };
+            match drawn.dock.windows(windows.iter().map(|w| w.name.as_str())) {
+                true => drawn.draw_dock(),
+                false => Ok(()),
+            }
+        })
     }
 
     fn on_surface_error(reason: String) {

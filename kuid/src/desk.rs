@@ -12,12 +12,16 @@ mod view;
 
 use blitz_dom::BaseDocument;
 use tokens::Theme;
-use view::{desk_html, dock_html, dock_size, files_rect, half_rect, Motion, Person};
+use view::{desk_html, dock_html, dock_size, files_rect, half_rect, Files, Motion, Person};
 
 const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 
 fn laid_out(person: &Person, theme: Theme) -> Box<dyn blitz_dom::Document> {
-    let mut doc = crate::document_at(&dock_html(theme, person), dock_size(person), 1.0);
+    let mut doc = crate::document_at(
+        &dock_html(theme, person, Files::Closed),
+        dock_size(person),
+        1.0,
+    );
     doc.inner_mut().resolve(0.0);
     doc
 }
@@ -90,7 +94,10 @@ fn the_dock_and_the_persons_spot_are_drawn_in_each_theme() {
         let p = tokens::palette(theme);
         for person in [Person::new("Marisol"), Person::default()] {
             let doc = laid_out(&person, theme);
-            let dock = Picture::of(&dock_html(theme, &person), dock_size(&person));
+            let dock = Picture::of(
+                &dock_html(theme, &person, Files::Closed),
+                dock_size(&person),
+            );
             let (w, h) = dock.1;
             for (x, y) in [(w / 2, 4), (w - 6, h / 2), (6, h / 2)] {
                 assert_eq!(dock.at(x, y), p.dock, "{x}, {y}");
@@ -134,7 +141,10 @@ fn files_is_drawn_where_the_desk_reads_a_press() {
         assert_eq!((tile.0, tile.1, tile.3), (files.0, files.1, files.3));
         assert!(files.2 < rect(&doc, "spot").0);
 
-        let dock = Picture::of(&dock_html(theme, &person), dock_size(&person));
+        let dock = Picture::of(
+            &dock_html(theme, &person, Files::Closed),
+            dock_size(&person),
+        );
         let middle = (x0 + tokens::TILE / 2, y0 + tokens::TILE / 2);
         assert_eq!(dock.at(middle.0, y0 + 4), p.files, "the tile");
         assert_eq!(dock.at(middle.0, middle.1), p.files, "inside the folder");
@@ -147,6 +157,58 @@ fn files_is_drawn_where_the_desk_reads_a_press() {
         let after = (word.2, word.1, word.2 + tokens::GAP as f32, word.3);
         let room = ((after.2 - after.0) as usize) * ((after.3 as u32 - after.1 as u32) as usize);
         assert_eq!(dock.count(p.dock, after), room);
+    }
+}
+
+/// **What is under the pointer is lit, and nothing else is**: the ring round Files' tile from
+/// anywhere on Files, and a ring inside the half that a click would choose. **A dot under the
+/// tile says that Files is open**, lit or not, in both themes.
+#[test]
+fn the_dock_lights_what_is_under_the_pointer_and_marks_files_while_it_is_open() {
+    let person = Person::default();
+    let size = dock_size(&person);
+    let (x0, y0, x1, y1) = files_rect();
+    let on_ring = (x0 + tokens::TILE / 2, y0 - 1);
+    let on_mark = (x0 + tokens::TILE / 2, y0 + tokens::MARK_TOP + 2);
+    for (theme, other) in [(Theme::Light, Theme::Dark), (Theme::Dark, Theme::Light)] {
+        let p = tokens::palette(theme);
+        let middle = |of| {
+            let (x0, y0, x1, y1) = half_rect(of);
+            (((x0 + x1) / 2) as f32, ((y0 + y1) / 2) as f32)
+        };
+        let foot = |of| {
+            (
+                half_rect(of).0 + tokens::HALF_WIDTH / 2,
+                half_rect(of).3 - 1,
+            )
+        };
+        for (files, mark) in [(Files::Closed, p.dock), (Files::Open, p.ink)] {
+            let html = dock_html(theme, &person, files);
+            let word = ((x1 - 4) as f32, (y0 + 4) as f32);
+            let tile = ((x0 + 9) as f32, (y1 - 9) as f32);
+            for (pointer, ring, half) in [
+                (None, p.dock, p.dock),
+                (Some((3.0, 3.0)), p.dock, p.dock),
+                (Some(tile), p.quiet, p.dock),
+                (Some(word), p.quiet, p.dock),
+                (Some(middle(other)), p.dock, p.quiet),
+                (Some(middle(theme)), p.dock, p.dock),
+            ] {
+                let mut doc = crate::document_at(&html, size, 1.0);
+                doc.inner_mut().resolve(0.0);
+                if let Some((x, y)) = pointer {
+                    crate::drawn::hover(&mut doc.inner_mut(), x, y);
+                }
+                doc.inner_mut().resolve(0.0);
+                let dock = Picture(crate::through_blitz::pixels(&mut *doc, size), size);
+                assert_eq!(dock.at(on_ring.0, on_ring.1), ring, "{pointer:?}");
+                assert_eq!(dock.at(on_mark.0, on_mark.1), mark, "{pointer:?}");
+                let at = foot(other);
+                assert_eq!(dock.at(at.0, at.1), half, "{pointer:?}");
+                let at = foot(theme);
+                assert_eq!(dock.at(at.0, at.1), p.chosen, "{pointer:?}");
+            }
+        }
     }
 }
 
