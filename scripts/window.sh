@@ -34,6 +34,11 @@ fail() {
     exit 1
 }
 
+# How many tenths of a second to wait for kuid to draw something or to answer. The build here
+# draws on the processor and unoptimised, and takes seconds for each frame of a prompt on a
+# machine that is busy with something else. A wait ends as soon as what it is for is there.
+tries=600
+
 # Starts kuid with this script holding the daemon's end of its input, on descriptor 3.
 start() {
     rm -f "$work/in"
@@ -67,7 +72,7 @@ gone() {
 }
 
 opens() {
-    for _ in $(seq 100); do
+    for _ in $(seq "$tries"); do
         kill -0 "$pid" 2>/dev/null || fail "kuid left before a window opened"
         if xwininfo -name "kuid window check" > "$work/window" 2>/dev/null \
             && grep -q 'Map State: IsViewable' "$work/window"; then
@@ -77,7 +82,7 @@ opens() {
         fi
         sleep 0.1
     done
-    fail "no window after ten seconds"
+    fail "no window after a minute"
 }
 
 # ask <json>: sends one frame.
@@ -92,14 +97,14 @@ ask() {
 # given the keyboard by name.
 answers() {
     ask "$raise"
-    for _ in $(seq 100); do
+    for _ in $(seq "$tries"); do
         ! grep -q 'the platform is asking' "$work/err" || break
         sleep 0.1
     done
     xdotool search --name "kuid window check" windowfocus --sync
     xdotool type --delay 20 sxm
     xdotool key --delay 20 Left BackSpace a Return
-    for _ in $(seq 100); do
+    for _ in $(seq "$tries"); do
         if grep -qa '"PromptAnswered":{"id":7,' "$work/out"; then
             grep -qa '"PromptAnswered":{"id":7,"answer":{"Typed":"sam"}}' "$work/out" \
                 || fail "the prompt was answered with something other than what was typed"
@@ -108,7 +113,7 @@ answers() {
         fi
         sleep 0.1
     done
-    fail "no answer to the prompt after ten seconds"
+    fail "no answer to the prompt after a minute"
 }
 
 # door <id> <prompt> <answer> <key>...: raises one question of the front door, waits until it is
@@ -125,11 +130,11 @@ asks() {
     local id="$1" prompt="$2"
     ask "{\"PromptRaise\":{\"id\":$id,\"prompt\":$prompt}}"
     local drawn="/the platform is asking/ { asked++ } asked == $id && /raster:.* prompt/ { drawn = 1 } END { exit !drawn }"
-    for _ in $(seq 100); do
+    for _ in $(seq "$tries"); do
         ! awk "$drawn" "$work/err" || break
         sleep 0.1
     done
-    awk "$drawn" "$work/err" || fail "question $id was not drawn after ten seconds"
+    awk "$drawn" "$work/err" || fail "question $id was not drawn after a minute"
     [ "$id" -ne 1 ] || xdotool search --name '^Kotton$' windowfocus --sync
 }
 
@@ -139,7 +144,7 @@ types() {
     local id="$1" answer="$2"
     shift 2
     xdotool key --delay 20 "$@"
-    for _ in $(seq 100); do
+    for _ in $(seq "$tries"); do
         if grep -qa "\"PromptAnswered\":{\"id\":$id," "$work/out"; then
             grep -qaF "\"PromptAnswered\":{\"id\":$id,\"answer\":$answer}" "$work/out" \
                 || fail "question $id was answered with something other than what was typed"
@@ -147,7 +152,7 @@ types() {
         fi
         sleep 0.1
     done
-    fail "no answer to question $id after ten seconds"
+    fail "no answer to question $id after a minute"
 }
 
 start
@@ -206,7 +211,7 @@ xdotool key --delay 20 h o
 sleep 0.5
 before="$(rasters)"
 ask "$close"
-for _ in $(seq 100); do
+for _ in $(seq "$tries"); do
     [ "$(rasters)" -le "$before" ] || break
     sleep 0.1
 done
@@ -216,7 +221,7 @@ door 3 "$unlock" '{"Typed":"horse"}' h o r s e Return
 ask "${open/kuid window check/Kotton}"
 door 4 "$unlock" '{"Typed":"horse"}' h o r s e Return
 ask '{"SurfaceOpen":{"handle":"00000000-0000-4000-8000-000000000002","role":"Window","title":"an app","edge":null,"width":320,"height":240}}'
-for _ in $(seq 100); do
+for _ in $(seq "$tries"); do
     ! grep -q 'raster:.* chrome' "$work/err" || break
     sleep 0.1
 done

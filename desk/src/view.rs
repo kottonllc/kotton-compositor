@@ -70,18 +70,22 @@ fn width_of(name: &str) -> f32 {
 
 /// The size of dock to ask for, so that it ends where what it holds ends.
 pub fn dock_size(person: &Person) -> (u32, u32) {
-    use tokens::{DOCK_HEIGHT, DOCK_PAD, GAP, HAIR, HALF_WIDTH, SPOT};
+    use tokens::{DOCK_HEIGHT, DOCK_PAD, GAP, HAIR, SPOT};
     let name = match person.name.is_empty() {
         true => 0,
         false => GAP + width_of(&person.shown()).ceil() as u32,
     };
-    // The rule is a hair wide, and so is the outline on each side.
-    let width = 2 * (HAIR + DOCK_PAD) + 2 * HALF_WIDTH + GAP + HAIR + GAP + SPOT + name;
+    let (_, _, files_end, _) = files_rect();
+    // A rule is a hair wide, and so is the dock's outline.
+    let width = files_end + GAP + HAIR + GAP + SPOT + name + DOCK_PAD + HAIR;
     (width, DOCK_HEIGHT)
 }
 
-/// Where the half of the switch for `theme` is in the dock: left, top, right, bottom.
-pub fn half_rect(theme: Theme) -> (u32, u32, u32, u32) {
+/// A part of the dock: left, top, right, bottom.
+pub type Rect = (u32, u32, u32, u32);
+
+/// Where the half of the switch for `theme` is in the dock.
+pub fn half_rect(theme: Theme) -> Rect {
     use tokens::{DOCK_HEIGHT, DOCK_PAD, HAIR, HALF_HEIGHT, HALF_WIDTH};
     let n = match theme {
         Theme::Light => 0,
@@ -94,6 +98,14 @@ pub fn half_rect(theme: Theme) -> (u32, u32, u32, u32) {
     (x, y, x + HALF_WIDTH, y + HALF_HEIGHT)
 }
 
+/// Where Files is in the dock: its tile, and the word beside it.
+pub fn files_rect() -> Rect {
+    use tokens::{DOCK_HEIGHT, FILES_WORD, GAP, HAIR, TILE};
+    let (_, _, switch_end, _) = half_rect(Theme::Dark);
+    let (x, y) = (switch_end + GAP + HAIR + GAP, (DOCK_HEIGHT - TILE) / 2);
+    (x, y, x + TILE + GAP + FILES_WORD, y + TILE)
+}
+
 /// The page behind every window.
 pub fn desk_html(theme: Theme, motion: Motion) -> String {
     let motion = match motion {
@@ -103,7 +115,7 @@ pub fn desk_html(theme: Theme, motion: Motion) -> String {
     page(theme, motion, "html,body{background:var(--ground)}", "")
 }
 
-/// The dock: the switch between light and dark, and the person's spot.
+/// The dock: the switch between light and dark, Files, and the person's spot.
 pub fn dock_html(theme: Theme, person: &Person) -> String {
     let half = |of: Theme, word: &str| {
         let on = of == theme;
@@ -129,9 +141,14 @@ pub fn dock_html(theme: Theme, person: &Person) -> String {
     };
     let body = format!(
         "<div class=\"dock\"><div class=\"switch\" role=\"radiogroup\" aria-label=\"Theme\">\
-         {}{}</div><div class=\"rule\"></div>{spot}</div>",
+         {}{}</div><div class=\"rule\"></div>\
+         <div class=\"app\" id=\"files\" role=\"button\" aria-label=\"Files\">\
+         <div class=\"tile\" id=\"files-tile\">{}</div>\
+         <div class=\"name\" id=\"files-word\">Files</div></div>\
+         <div class=\"rule\"></div>{spot}</div>",
         half(Theme::Light, "Light"),
         half(Theme::Dark, "Dark"),
+        tokens::folder(theme),
     );
     page(theme, "", DOCK_CSS, &body)
 }
@@ -150,6 +167,10 @@ display:flex;align-items:center;justify-content:center;cursor:pointer;\
 font-size:var(--word-size);font-weight:var(--name-weight);color:var(--quiet)}
 .on{background:var(--chosen);color:var(--chosen-ink);cursor:default}
 .rule{flex-shrink:0;width:var(--hair);height:var(--rule-height);background:var(--rule)}
+.app{display:flex;align-items:center;gap:var(--gap);flex-shrink:0;cursor:pointer}
+.app .name{width:var(--files-word)}
+.tile{flex-shrink:0;width:var(--tile);height:var(--tile);border-radius:var(--tile-radius);\
+background:var(--files);display:flex;align-items:center;justify-content:center}
 .person{display:flex;align-items:center;gap:var(--gap);cursor:default}
 .spot{box-sizing:border-box;flex-shrink:0;width:var(--spot);height:var(--spot);\
 border:var(--spot-ring) solid var(--quiet);border-radius:var(--spot-radius);\

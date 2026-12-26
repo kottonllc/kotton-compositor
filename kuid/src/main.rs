@@ -99,7 +99,7 @@ mod mutation;
 /// The status `kuid` ends with where it can show no window: on a machine with no graphics card,
 /// and in a build without `kuid-desktop`. Not 0, which is the person closing the window and
 /// stops the daemon (`kotton_wire::kuid_ipc`, "How the compositor ends").
-const NO_WINDOW_HERE: u8 = 4;
+const NO_WINDOW_HERE: u8 = kotton_wire::kuid_ipc::KUID_NO_WINDOW as u8;
 
 /// This build shows no window.
 #[cfg(not(feature = "kuid-desktop"))]
@@ -762,9 +762,10 @@ struct KuidApp {
     /// Last known pointer position (logical px), updated on `CursorMoved`.
     /// `MouseInput` events carry no coordinates, so we reuse this.
     last_pointer: (f32, f32),
-    /// Whether the left button is currently held. Gates move-event forwarding:
-    /// we forward moves ONLY during a drag, never on idle cursor movement.
-    left_button_held: bool,
+    /// What had the press while the left button is down ([`PressHolder`]), and so what the release
+    /// is for. `None` when the button is up, when the press was a prompt's or started a drag,
+    /// and once what had it is gone.
+    held: Option<PressHolder>,
     /// When the last drag-move was forwarded. Throttles moves to ~60fps so the
     /// runner round-trips can't back up and stutter the drag.
     last_move_at: std::time::Instant,
@@ -1088,8 +1089,8 @@ fn gpu_verdict(adapter: Option<&anyrender_vello::wgpu::AdapterInfo>) -> GpuVerdi
 ///
 /// `Some(line)` means *do not open a window, print this and exit with
 /// [`NO_WINDOW_HERE`]*. It is not 0: the daemon reads 0 as the person closing the window and
-/// stops, and here it is to go on running without one, as the line says. It starts `kuid`
-/// again after a wait, as after any other status, and is refused again.
+/// stops, and here it is to go on running without one, as the line says. It does not start
+/// `kuid` again after this status, as it does after any other.
 ///
 /// **Before, not after — that is the whole of the reordering.** [`report_gpu_adapter`]
 /// ran after `View::resume()`, and the failure it existed to describe happens *inside*
@@ -11259,7 +11260,7 @@ fn chrome_html(
     // an unfocused window's wear the quiet one until the pointer is on the group, and then
     // they light like macOS's. There is no `:hover` and no `:focus` to lean on — the chrome
     // document is never handed a pointer event, because the bar is the host's and a click in
-    // it is decided in `pointer_to_layer` — so both facts are written into the markup, the
+    // it is decided in `press_on_layer` — so both facts are written into the markup, the
     // way `focused` already was.
     let lamp = |c: FrameControl| {
         if !focused && !marks {
@@ -12938,11 +12939,7 @@ fn move_pointer_over_layers(
     point: kurbo::Point,
 ) -> PointerMoveRoute {
     let under = layer_under(layers, point);
-    let inside = under.filter(|&i| {
-        let layer = &layers[i];
-        let on_frame = layer.chrome.is_some() && frame_gesture_at(layer.rect, point).is_some();
-        !on_frame && layer.content_rect().contains(point)
-    });
+    let inside = content_under(layers, point);
     let now_in = inside.map(|i| layers[i].handle);
     let mut repaint = false;
     if was_in != now_in {
@@ -12958,6 +12955,17 @@ fn move_pointer_over_layers(
         now_in,
         repaint,
     }
+}
+
+/// The front-most layer `point` reaches, if it is in that layer's **content** rather than on
+/// its frame or in a strip the host carved out of a panel.
+#[cfg(feature = "kuid-desktop")]
+fn content_under(layers: &[CompositedLayer], point: kurbo::Point) -> Option<usize> {
+    layer_under(layers, point).filter(|&i| {
+        let layer = &layers[i];
+        let on_frame = layer.chrome.is_some() && frame_gesture_at(layer.rect, point).is_some();
+        !on_frame && layer.content_rect().contains(point)
+    })
 }
 
 /// Hover whatever is under `point` (logical desktop coordinates) in this layer's document.
@@ -16194,16 +16202,88 @@ enum DragKind {
     },
 }
 
-/// Which pointer phase to drive into a composited layer's doc. (compositor/05)
-///
-/// A press and a release, and not a move: a move changes nothing in a layer but its hover,
-/// and is routed by [`move_pointer_over_layers`]. `Move` stood here unconstructed until
-/// then, which is what `TASK-a-pointer-move-is-not-routed-into-a-composited-guest` was.
+/// What had the press while the left button is down. The release is for it and for nothing
+/// else, wherever the pointer is by then.
 #[cfg(feature = "kuid-desktop")]
-#[derive(Clone, Copy)]
-enum LayerPointer {
-    Down,
-    Up,
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PressHolder {
+    /// A guest's surface: a layer's content, or the desktop's own. `at` is where the press
+    /// was, in the surface's own logical coordinates.
+    Surface {
+        handle: SurfaceHandle,
+        at: (f32, f32),
+    },
+    /// One of the host's controls on this window's frame.
+    Control {
+        handle: SurfaceHandle,
+        control: FrameControl,
+    },
+}
+
+#[cfg(feature = "kuid-desktop")]
+impl PressHolder {
+    fn handle(self) -> SurfaceHandle {
+        match self {
+            PressHolder::Surface { handle, .. } | PressHolder::Control { handle, .. } => handle,
+        }
+    }
+}
+
+/// How the button comes up in a layer's document ([`button_up_in`]).
+#[cfg(feature = "kuid-desktop")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonUp {
+    /// Over the layer, which clicks what is there.
+    Over,
+    /// Somewhere else, which clicks nothing.
+    Elsewhere,
+}
+
+/// The blitz event for the left button going down or up in a layer's document.
+#[cfg(feature = "kuid-desktop")]
+fn layer_pointer_event(
+    doc: &dyn blitz_dom::Document,
+    lx: f32,
+    ly: f32,
+    button: blitz_traits::events::MouseEventButton,
+    buttons: blitz_traits::events::MouseEventButtons,
+) -> blitz_traits::events::BlitzPointerEvent {
+    blitz_traits::events::BlitzPointerEvent {
+        id: blitz_traits::events::BlitzPointerId::Mouse,
+        is_primary: true,
+        coords: layer_pointer_coords(doc, lx, ly),
+        button,
+        buttons,
+        mods: Default::default(),
+        details: Default::default(),
+        element: Default::default(),
+        // Multi-touch bookkeeping, new in blitz 0.3.0-beta.2: the list of
+        // pointers currently pressed, used to populate a touch event's
+        // `touches`. kuid synthesises one `BlitzPointerId::Mouse` pointer
+        // per composited layer and never a touch, so an empty list is the
+        // accurate value rather than a placeholder — it is also what
+        // blitz-dom itself defaults to when it builds an event.
+        active_pointers: Default::default(),
+    }
+}
+
+/// Let the button up in a layer's document, at content-local coordinates.
+///
+/// blitz clicks whatever is under a main button that comes up, and the root when nothing is.
+/// So a release that is not over the layer is given to it as another button's, which ends the
+/// press and clicks nothing, and the hover its position made is taken off again.
+#[cfg(feature = "kuid-desktop")]
+fn button_up_in(layer: &mut CompositedLayer, lx: f32, ly: f32, how: ButtonUp) {
+    use blitz_traits::events::{MouseEventButton, UiEvent};
+    let button = match how {
+        ButtonUp::Over => MouseEventButton::Main,
+        ButtonUp::Elsewhere => MouseEventButton::Auxiliary,
+    };
+    let up = layer_pointer_event(layer.doc.as_ref(), lx, ly, button, Default::default());
+    layer.doc.handle_ui_event(UiEvent::PointerUp(up));
+    if how == ButtonUp::Elsewhere {
+        pointer_left_layer(layer);
+    }
 }
 
 #[cfg(feature = "kuid-desktop")]
@@ -16225,7 +16305,7 @@ impl KuidApp {
             background_tx,
             modifiers: winit::keyboard::ModifiersState::empty(),
             last_pointer: (0.0, 0.0),
-            left_button_held: false,
+            held: None,
             last_move_at: std::time::Instant::now(),
             why,
             prompt_ime: None,
@@ -16311,6 +16391,9 @@ impl KuidApp {
         // device does (`desktop_became`'s order); the question stays up and is drawn again
         // on the next frame of whichever desktop there is (`DEC-0081`).
         if handle != self.desktop {
+            if let Some(was) = self.desktop {
+                self.forget_press_on(was);
+            }
             if let Some(p) = self.prompt.as_mut() {
                 p.raster.release();
                 p.built = None;
@@ -16661,15 +16744,24 @@ impl KuidApp {
         }
         self.ghosts.extend(ghost);
         self.surfaces.remove(&handle);
+        self.forget_press_on(handle);
         self.report_windows();
         self.say_closed(handle);
         self.request_desktop_redraw();
+    }
+
+    /// The surface for `handle` is gone: if it had the press, the release is for nothing.
+    fn forget_press_on(&mut self, handle: SurfaceHandle) {
+        if self.held.is_some_and(|held| held.handle() == handle) {
+            self.held = None;
+        }
     }
 
     /// Close every layer the desk that has just closed left, at once: with no desk to fade over
     /// there is no ghost. What was focused, dragged or under the pointer was one of them.
     fn close_what_the_desk_left(&mut self) {
         self.drag = None;
+        self.held = None;
         self.focused_layer = None;
         self.pointer_in = None;
         let left = std::mem::take(&mut self.composited);
@@ -17074,7 +17166,7 @@ impl KuidApp {
     /// on.** Since the owner's ruling of 2026-09-19 the marks appear together, macOS's way,
     /// so sliding from close to minimise changes what is under the pointer and changes
     /// nothing on screen. The field is still kept per control — the press in
-    /// `pointer_to_layer` reads it — and only the crossing into or out of the three squares
+    /// `press_on_layer` reads it — and only the crossing into or out of the three squares
     /// costs a rebuild.
     fn set_hover(&mut self, target: Option<(usize, FrameControl)>) {
         let scale = self.desktop_scale();
@@ -17322,16 +17414,17 @@ impl KuidApp {
         self.request_desktop_redraw();
     }
 
-    /// Drive a pointer event into the front-most composited layer under the given
+    /// Drive a left press into the front-most composited layer under the given
     /// **logical** desktop coordinates, translated to layer-local coords, by calling
     /// the layer doc's Blitz UI driver directly (BlitzApplication only drives OS-window
     /// docs, and a layer has none). Focuses the hit layer. Returns `true` if a layer
     /// handled it (so the caller must not also route the event to the shell).
     /// (compositor/05 input routing — Stage 1.)
-    fn pointer_to_layer(&mut self, logical_x: f64, logical_y: f64, kind: LayerPointer) -> bool {
-        use blitz_traits::events::{
-            BlitzPointerEvent, BlitzPointerId, MouseEventButton, MouseEventButtons, UiEvent,
-        };
+    ///
+    /// What took it is noted in [`Self::held`], which is what [`Self::release_held`] sends the
+    /// release to.
+    fn press_on_layer(&mut self, logical_x: f64, logical_y: f64) -> bool {
+        use blitz_traits::events::{MouseEventButton, MouseEventButtons, UiEvent};
         // Front-most first, by reach rather than by the painted rect — see [`layer_under`],
         // which is also what the hover path picks by, so the press and the cue cannot land
         // on different windows.
@@ -17359,15 +17452,9 @@ impl KuidApp {
                     // press started — a control the pointer has left is not the one being
                     // pressed.
                     self.set_hover(Some((idx, control)));
-                    if matches!(kind, LayerPointer::Up) {
-                        // On release, like every control a person can slide off before
-                        // committing to.
-                        match control {
-                            FrameControl::Close => self.close_layer(handle),
-                            FrameControl::Minimise => self.minimise_layer_at(idx),
-                            FrameControl::Maximise => self.maximise_layer_at(idx),
-                        }
-                    }
+                    // It acts on release, like every control a person can slide off before
+                    // committing to.
+                    self.held = Some(PressHolder::Control { handle, control });
                     return true;
                 }
                 // **The frame is where a window is moved and resized from, and both are the
@@ -17377,28 +17464,22 @@ impl KuidApp {
                 // guest, which has no verb to start one, steer one or refuse one.
                 Some(gesture @ (FrameGesture::Resize(_) | FrameGesture::Move)) => {
                     self.set_hover(None);
-                    if matches!(kind, LayerPointer::Down) {
-                        self.raise_layer(idx);
-                        self.drag = Some(FrameDrag {
-                            handle,
-                            press: point,
-                            kind: match gesture {
-                                FrameGesture::Resize(edges) => {
-                                    DragKind::Resize { edges, start: rect }
-                                }
-                                // Where in the window the pointer took hold of it, so the
-                                // window follows rather than jumping its origin to the
-                                // pointer.
-                                _ => DragKind::Move {
-                                    grab: point - rect.origin(),
-                                },
+                    self.raise_layer(idx);
+                    self.drag = Some(FrameDrag {
+                        handle,
+                        press: point,
+                        kind: match gesture {
+                            FrameGesture::Resize(edges) => DragKind::Resize { edges, start: rect },
+                            // Where in the window the pointer took hold of it, so the
+                            // window follows rather than jumping its origin to the
+                            // pointer.
+                            _ => DragKind::Move {
+                                grab: point - rect.origin(),
                             },
-                            moved: false,
-                            pending: None,
-                        });
-                    }
-                    // Consumed either way, so a release that ends a drag does not fall
-                    // through to the guest or to the shell behind it.
+                        },
+                        moved: false,
+                        pending: None,
+                    });
                     return true;
                 }
                 // Not the host's: the press is the guest's, and the hover is taken off
@@ -17414,9 +17495,7 @@ impl KuidApp {
         // A press anywhere in a guest raises it, the way clicking a window does. A pinned
         // layer is not raised — `raise_layer` answers nothing for one — and keeps the
         // position it has.
-        if matches!(kind, LayerPointer::Down) {
-            self.raise_layer(idx);
-        }
+        self.raise_layer(idx);
         // Where it ended up. Not `len() - 1`: the raise moves a window to the front of the
         // *app stack*, which is before every panel, and a panel does not move at all.
         let Some(idx) = self.composited.iter().position(|l| l.handle == handle) else {
@@ -17426,39 +17505,20 @@ impl KuidApp {
         let content = self.composited[idx].content_rect();
         let lx = (logical_x - content.x0) as f32;
         let ly = (logical_y - content.y0) as f32;
-        {
-            let layer = &mut self.composited[idx];
-            let coords = layer_pointer_coords(layer.doc.as_ref(), lx, ly);
-            let buttons = match kind {
-                LayerPointer::Down => MouseEventButtons::from(MouseEventButton::Main),
-                LayerPointer::Up => MouseEventButtons::default(),
-            };
-            let pe = BlitzPointerEvent {
-                id: BlitzPointerId::Mouse,
-                is_primary: true,
-                coords,
-                button: MouseEventButton::Main,
-                buttons,
-                mods: Default::default(),
-                details: Default::default(),
-                element: Default::default(),
-                // Multi-touch bookkeeping, new in blitz 0.3.0-beta.2: the list of
-                // pointers currently pressed, used to populate a touch event's
-                // `touches`. kuid synthesises one `BlitzPointerId::Mouse` pointer
-                // per composited layer and never a touch, so an empty list is the
-                // accurate value rather than a placeholder — it is also what
-                // blitz-dom itself defaults to when it builds an event.
-                active_pointers: Default::default(),
-            };
-            let event = match kind {
-                LayerPointer::Down => UiEvent::PointerDown(pe),
-                LayerPointer::Up => UiEvent::PointerUp(pe),
-            };
-            layer.doc.handle_ui_event(event);
-        }
-        if matches!(kind, LayerPointer::Down) {
-            self.focused_layer = Some(handle);
-        }
+        let layer = &mut self.composited[idx];
+        let down = layer_pointer_event(
+            layer.doc.as_ref(),
+            lx,
+            ly,
+            MouseEventButton::Main,
+            MouseEventButtons::from(MouseEventButton::Main),
+        );
+        layer.doc.handle_ui_event(UiEvent::PointerDown(down));
+        self.focused_layer = Some(handle);
+        self.held = Some(PressHolder::Surface {
+            handle,
+            at: (lx, ly),
+        });
 
         // **And on to the guest, which is the half that was missing.** Driving the blitz UI
         // event above moves a caret and sets native focus inside the layer's document; it
@@ -17474,42 +17534,122 @@ impl KuidApp {
         // their clicks at the surface they happened on and the SDK routes each into its own
         // virtual DOM (RFC-0087 stage 3a).
         use kotton_wire::ipc::types::{InputEventPayload, PointerAction};
-        let event = match kind {
-            LayerPointer::Down => InputEventPayload::Pointer {
+        let _ = self.background_tx.send(BackgroundMsg::Input {
+            handle,
+            event: InputEventPayload::Pointer {
                 x: lx,
                 y: ly,
                 button_pressed: true,
                 action: PointerAction::Down,
             },
-            LayerPointer::Up => {
-                let target = self.surfaces.get(&handle).and_then(|state| {
-                    click_target_in(self.composited[idx].doc.as_ref(), state, lx, ly)
-                });
-                match target {
-                    Some(element_id) => InputEventPayload::Dom {
-                        element_id,
-                        event_type: "click".to_string(),
-                        x: lx,
-                        y: ly,
-                        value: None,
-                    },
-                    // No listener under the pointer: the guest still hears the release, the
-                    // way it does on a window, because a press it was told about and a
-                    // release it was not is a guest left holding a button down.
-                    None => InputEventPayload::Pointer {
-                        x: lx,
-                        y: ly,
-                        button_pressed: false,
-                        action: PointerAction::Up,
-                    },
+        });
+        self.request_desktop_redraw();
+        true
+    }
+
+    /// Send the release at `point` (**logical** desktop coordinates) to what had the press, and
+    /// forget the press. Returns `false` when that is the desktop's own surface, whose events
+    /// go through its window and are the caller's to pass on.
+    ///
+    /// A release with no press before it — one whose press was a prompt's, or whose surface has
+    /// closed — reaches nothing.
+    fn release_held(&mut self, point: kurbo::Point) -> bool {
+        let Some(held) = self.held.take() else {
+            return true;
+        };
+        if Some(held.handle()) == self.desktop {
+            return false;
+        }
+        let Some(idx) = self
+            .composited
+            .iter()
+            .position(|l| l.handle == held.handle())
+        else {
+            return true;
+        };
+        match held {
+            PressHolder::Control { handle, control } => {
+                let on_it = layer_under(&self.composited, point) == Some(idx)
+                    && frame_gesture_at(self.composited[idx].rect, point)
+                        == Some(FrameGesture::Control(control));
+                if on_it {
+                    match control {
+                        FrameControl::Close => self.close_layer(handle),
+                        FrameControl::Minimise => self.minimise_layer_at(idx),
+                        FrameControl::Maximise => self.maximise_layer_at(idx),
+                    }
                 }
             }
+            PressHolder::Surface { handle, .. } => self.release_to_layer(idx, handle, point),
+        }
+        true
+    }
+
+    /// Let the button up in the layer that had the press, and tell its guest. It is a click only
+    /// when the pointer is still over that layer's content; anywhere else the guest hears a
+    /// release at a position that may be outside its own bounds.
+    fn release_to_layer(&mut self, idx: usize, handle: SurfaceHandle, point: kurbo::Point) {
+        use kotton_wire::ipc::types::{InputEventPayload, PointerAction};
+        let how = match content_under(&self.composited, point) == Some(idx) {
+            true => ButtonUp::Over,
+            false => ButtonUp::Elsewhere,
+        };
+        let layer = &mut self.composited[idx];
+        let content = layer.content_rect();
+        let (x, y) = ((point.x - content.x0) as f32, (point.y - content.y0) as f32);
+        button_up_in(layer, x, y, how);
+        let target = match how {
+            ButtonUp::Over => self
+                .surfaces
+                .get(&handle)
+                .and_then(|state| click_target_in(layer.doc.as_ref(), state, x, y)),
+            ButtonUp::Elsewhere => None,
+        };
+        let event = match target {
+            Some(element_id) => InputEventPayload::Dom {
+                element_id,
+                event_type: "click".to_string(),
+                x,
+                y,
+                value: None,
+            },
+            // Nothing clicked: the guest still hears the release, because a press it was told
+            // about and a release it was not is a guest left holding a button down.
+            None => InputEventPayload::Pointer {
+                x,
+                y,
+                button_pressed: false,
+                action: PointerAction::Up,
+            },
         };
         let _ = self
             .background_tx
             .send(BackgroundMsg::Input { handle, event });
         self.request_desktop_redraw();
-        true
+    }
+
+    /// A prompt has come while the button is down. The release will be the prompt's, so the
+    /// surface that had the press is told that the pointer has left it, with no button down.
+    fn take_the_press_away(&mut self) {
+        use kotton_wire::ipc::types::{InputEventPayload, PointerAction};
+        let Some(PressHolder::Surface { handle, at: (x, y) }) = self.held.take() else {
+            return;
+        };
+        if Some(handle) == self.own_ground {
+            return;
+        }
+        if let Some(layer) = self.composited.iter_mut().find(|l| l.handle == handle) {
+            button_up_in(layer, x, y, ButtonUp::Elsewhere);
+        }
+        let _ = self.background_tx.send(BackgroundMsg::Input {
+            handle,
+            event: InputEventPayload::Pointer {
+                x,
+                y,
+                button_pressed: false,
+                action: PointerAction::Leave,
+            },
+        });
     }
 
     /// Take a wheel step to the composited layer under the given **logical** desktop
@@ -17841,7 +17981,8 @@ impl KuidApp {
                 // Idle moves are still dropped — each costs a runner round-trip
                 // and would starve clicks. During a drag no clicks happen, so
                 // this is safe. (If a drag feels rough, coalesce here.)
-                if self.left_button_held {
+                if matches!(self.held, Some(PressHolder::Surface { handle: h, .. }) if h == handle)
+                {
                     // Coalesce: cap drag-moves to ~60fps. Forwarding every
                     // CursorMoved backs up the runner round-trips and makes the
                     // drag stutter. last_pointer is always current (above), so the
@@ -17874,7 +18015,6 @@ impl KuidApp {
                     return;
                 }
                 let pressed = *state == ElementState::Pressed;
-                self.left_button_held = pressed;
                 let scale = self
                     .inner
                     .windows
@@ -17896,7 +18036,14 @@ impl KuidApp {
                         button_pressed: true,
                         action: PointerAction::Down,
                     }
-                } else if let Some(element_id) = self.find_click_target(window_id, handle, x, y) {
+                } else if let Some(element_id) = self
+                    .find_click_target(window_id, handle, x, y)
+                    // A layer over the shell there has the pointer, so nothing was clicked.
+                    .filter(|_| {
+                        let point = kurbo::Point::new(x.into(), y.into());
+                        layer_under(self.shown_layers(), point).is_none()
+                    })
+                {
                     InputEventPayload::Dom {
                         element_id,
                         event_type: "click".to_string(),
@@ -18847,6 +18994,7 @@ impl KuidApp {
                 self.ghosts.extend(ghost);
                 self.composited.retain(|l| l.handle != handle);
                 self.surfaces.remove(&handle);
+                self.forget_press_on(handle);
                 if was_layer {
                     focus_the_front_window(&mut self.composited);
                     self.report_windows();
@@ -18955,6 +19103,7 @@ impl KuidApp {
                 // Whatever the pointer was doing to a window, it stops: the desk is the
                 // prompt's now.
                 self.end_drag();
+                self.take_the_press_away();
                 self.ask_prompt_ime();
                 self.request_desktop_redraw();
             }
@@ -19295,7 +19444,7 @@ impl winit::application::ApplicationHandler for KuidApp {
         &mut self,
         event_loop: &dyn winit::event_loop::ActiveEventLoop,
         window_id: winit::window::WindowId,
-        event: winit::event::WindowEvent,
+        mut event: winit::event::WindowEvent,
     ) {
         // **The close button is the way out.**
         // `TASK-closing-the-desktop-window-does-what-quit-does`: a person who closes the
@@ -19358,7 +19507,7 @@ impl winit::application::ApplicationHandler for KuidApp {
         // desktop window hosts layers. A click that misses every layer falls through
         // to the shell and clears guest focus.
         if Some(window_id) == self.desktop_window() && !self.shown_layers().is_empty() {
-            use winit::event::{ButtonSource, ElementState, MouseButton, WindowEvent};
+            use winit::event::{ElementState, WindowEvent};
             // **A move lights what it is over, in exactly one place.** The frame's controls
             // are the host's and are lit by `hover_over_frame`; the item under the pointer in
             // a layer's content is lit in that layer's document, and the layer it left is
@@ -19438,6 +19587,13 @@ impl winit::application::ApplicationHandler for KuidApp {
                     self.key_scroll_focused_layer(&ke.logical_key);
                 }
             }
+        }
+
+        // **A press and its release are one surface's** ([`Self::held`]).
+        use winit::event::{ButtonSource, ElementState, MouseButton, WindowEvent};
+        let mut under_a_layer = false;
+        if Some(window_id) == self.desktop_window() {
+            let scale = self.desktop_scale() as f64;
             if let WindowEvent::PointerButton {
                 button: ButtonSource::Mouse(MouseButton::Left),
                 state,
@@ -19446,26 +19602,26 @@ impl winit::application::ApplicationHandler for KuidApp {
                 ..
             } = &event
             {
-                let scale = self.desktop_scale() as f64;
-                let (lx, ly) = (position.x / scale, position.y / scale);
-                let kind = match state {
-                    ElementState::Pressed => LayerPointer::Down,
-                    ElementState::Released => LayerPointer::Up,
-                };
-                // **The release ends the drag, wherever it lands.** Not in
-                // `pointer_to_layer`, which resolves the layer *under the pointer* — and a
-                // window dragged off the left edge is released over the shell, over another
-                // window, or over nothing at all. A drag cleared only when the release
-                // happened to land back on its own frame is a window that keeps following
-                // the pointer with the button up.
-                if matches!(kind, LayerPointer::Up) && self.end_drag() {
-                    return;
-                }
-                if self.pointer_to_layer(lx, ly, kind) {
-                    return; // handled by a layer — don't let the shell process it too
-                }
-                if matches!(kind, LayerPointer::Down) {
-                    self.focused_layer = None; // clicked the shell, not a guest
+                let point = kurbo::Point::new(position.x / scale, position.y / scale);
+                if *state == ElementState::Pressed {
+                    if !self.shown_layers().is_empty() {
+                        if self.press_on_layer(point.x, point.y) {
+                            return; // handled by a layer — don't let the shell process it too
+                        }
+                        self.focused_layer = None; // clicked the shell, not a guest
+                    }
+                    self.held = self.desktop.map(|handle| PressHolder::Surface {
+                        handle,
+                        at: (point.x as f32, point.y as f32),
+                    });
+                } else {
+                    // **The release ends the drag, wherever it lands**: a window dragged off
+                    // the left edge is released over the shell, over another window, or over
+                    // nothing at all.
+                    if self.end_drag() || self.release_held(point) {
+                        return;
+                    }
+                    under_a_layer = layer_under(self.shown_layers(), point).is_some();
                 }
             }
         }
@@ -19488,6 +19644,13 @@ impl winit::application::ApplicationHandler for KuidApp {
             && Some(window_id) == self.desktop_window();
 
         self.capture_input(window_id, &event);
+        // blitz clicks whatever is under a release. When a layer is, the shell's document lets
+        // its button up with nothing under the pointer.
+        if under_a_layer {
+            if let WindowEvent::PointerButton { position, .. } = &mut event {
+                *position = winit::dpi::PhysicalPosition::new(-1.0, -1.0);
+            }
+        }
         self.inner.window_event(event_loop, window_id, event);
         // The shell's document may have changed what it asks the cursor to be; this is where
         // that choice reaches the window, if no layer's frame overrides it.
@@ -24884,7 +25047,7 @@ mod chrome_tests {
     /// RFC-0087's fifth invariant, as the only thing that could break it: the
     /// one function that reorders layers. The designated app cannot raise its
     /// menubar by asking, and it cannot raise it by clicking on it either —
-    /// `pointer_to_layer` reaches this same function.
+    /// `press_on_layer` reaches this same function.
     #[test]
     fn a_panel_cannot_be_raised_into_the_app_stack() {
         let mut layers = vec![
@@ -27825,6 +27988,18 @@ mod the_channel_closing {
         assert_eq!(wakes, 2);
     }
 
+    /// The daemon's way to bring a minimised window back is not read as a raise, which leaves
+    /// one where it is.
+    #[test]
+    fn a_restore_is_queued_as_a_restore_of_the_window_it_names() {
+        let handle = SurfaceHandle::mint();
+        let (events, _) = queued_by(&[KuidRequest::SurfaceRestore { handle }], true);
+        assert!(matches!(
+            events[..],
+            [KuidEvent::Restore { handle: h }, KuidEvent::Leave(_)] if h == handle
+        ));
+    }
+
     /// A reply that cannot be written asks the pump to leave by itself, with no further
     /// request: the daemon may be waiting on that very reply, and send nothing more.
     #[test]
@@ -28997,7 +29172,7 @@ mod desktop_replacement {
 
 /// **A composited layer scrolls.**
 ///
-/// Until this unit it could not: `pointer_to_layer` synthesised `PointerDown`, `PointerUp`
+/// Until this unit it could not: `press_on_layer` synthesised `PointerDown`, `PointerUp`
 /// and `PointerMove` and nothing else, and a `WindowEvent::MouseWheel` was never turned into
 /// anything a layer's document saw — so blitz's own scrolling, which it applies inside
 /// `window_event` for the document that owns an OS window, had no input to act on inside a
@@ -29086,7 +29261,7 @@ mod layer_scrolling {
     /// The first half is the *negative control*, and it is what makes this test mean
     /// something rather than merely pass: it delivers the three events the unfixed code
     /// delivered — `PointerMove`, `PointerDown`, `PointerUp`, built here exactly as
-    /// `pointer_to_layer` builds them — and asserts the offset is still zero. That is the
+    /// `press_on_layer` builds them — and asserts the offset is still zero. That is the
     /// whole repertoire a composited layer had, so the first half *is* the unfixed code, run
     /// against the same document, failing to scroll it. Delete [`wheel_into_layer`] and the
     /// second half is what the first half asserts.
@@ -30051,7 +30226,7 @@ mod layer_media_queries {
 #[cfg(all(test, feature = "kuid-desktop"))]
 mod prompt_in_the_app {
     use super::*;
-    use kotton_wire::ipc::types::InputEventPayload;
+    use kotton_wire::ipc::types::{InputEventPayload, PointerAction};
     use kotton_wire::ipc::SecretText;
     use kotton_wire::PlatformPrompt;
     use winit::application::ApplicationHandler as _;
@@ -30459,6 +30634,271 @@ mod prompt_in_the_app {
         desk.app.own_ground = None;
         assert!(desk.app.shown_layers().is_empty(), "it did not come back");
         assert_eq!(drawn(&mut desk), 0);
+    }
+
+    /// What guests were sent, in order: which surface, and what the pointer did where.
+    fn sent(desk: &mut Desk) -> Vec<(SurfaceHandle, String)> {
+        std::iter::from_fn(|| desk.said.try_recv().ok())
+            .filter_map(|said| match said {
+                BackgroundMsg::Input { handle, event } => Some((handle, event)),
+                _ => None,
+            })
+            .map(|(handle, event)| {
+                let what = match event {
+                    InputEventPayload::Pointer {
+                        x,
+                        y,
+                        button_pressed,
+                        action,
+                    } => {
+                        assert_eq!(button_pressed, matches!(action, PointerAction::Down));
+                        format!("{action:?} {x} {y}")
+                    }
+                    InputEventPayload::Dom { event_type, .. } => event_type,
+                    other => format!("{other:?}"),
+                };
+                (handle, what)
+            })
+            .collect()
+    }
+
+    fn left_button(desk: &mut Desk, state: ElementState, (x, y): (f64, f64)) {
+        desk.event(WindowEvent::PointerButton {
+            device_id: None,
+            state,
+            position: winit::dpi::PhysicalPosition::new(x, y),
+            primary: true,
+            button: winit::event::ButtonSource::Mouse(winit::event::MouseButton::Left),
+        });
+    }
+
+    /// A pointer event as [`sent`] tells it.
+    fn heard(
+        handle: SurfaceHandle,
+        (x, y): (f32, f32),
+        action: PointerAction,
+    ) -> (SurfaceHandle, String) {
+        (handle, format!("{action:?} {x} {y}"))
+    }
+
+    const NOTHING: [(SurfaceHandle, String); 0] = [];
+    const IN_THE_WINDOW: (f64, f64) = (50.0, 200.0);
+    const ON_THE_DOCK: (f64, f64) = (150.0, 220.0);
+
+    /// A desk with a window, and a dock over part of it. All of each is one thing to click.
+    fn a_window_under_a_dock() -> (Desk, SurfaceHandle, SurfaceHandle) {
+        let mut desk = Desk::new();
+        let mut layer = |role, edge, rect| {
+            let mut layer = super::chrome_tests::layer_at("w", role, edge, rect, true);
+            let html = "<html><body style=\"margin:0\">\
+                        <div style=\"height:400px\">x</div></body></html>";
+            layer.doc = document_at(html, viewport_of(layer.content_rect(), 1.0), 1.0);
+            layer.doc.inner_mut().resolve(0.0);
+            let handle = layer.handle;
+            let hit = layer.doc.inner().hit(10.0, 10.0).expect("a node");
+            let state = desk.app.surfaces.entry(handle).or_default();
+            state.element_of.insert(hit.node_id, 1);
+            state
+                .listeners
+                .entry(1)
+                .or_default()
+                .push("click".to_owned());
+            desk.app.composited.push(layer);
+            handle
+        };
+        let window = layer(
+            SurfaceRole::Window,
+            None,
+            kurbo::Rect::new(0.0, 0.0, 400.0, 300.0),
+        );
+        let dock = layer(
+            SurfaceRole::Panel,
+            Some(kotton_wire::PanelEdge::Bottom),
+            kurbo::Rect::new(100.0, 200.0, 300.0, 260.0),
+        );
+        (desk, window, dock)
+    }
+
+    /// **A press and its release are one surface's.** The release goes to what had the press, at
+    /// its position there, wherever the pointer is; it is a click only when it is still over it.
+    #[test]
+    fn a_release_goes_to_the_surface_that_had_the_press_and_to_no_other() {
+        use ElementState::{Pressed, Released};
+        use PointerAction::{Down, Up};
+        let bar = CHROME_H as f32;
+        let (mut desk, window, dock) = a_window_under_a_dock();
+
+        left_button(&mut desk, Pressed, IN_THE_WINDOW);
+        left_button(&mut desk, Released, ON_THE_DOCK);
+        assert_eq!(
+            sent(&mut desk),
+            [
+                heard(window, (50.0, 200.0 - bar), Down),
+                heard(window, (150.0, 220.0 - bar), Up),
+            ]
+        );
+        left_button(&mut desk, Pressed, ON_THE_DOCK);
+        left_button(&mut desk, Released, IN_THE_WINDOW);
+        assert_eq!(
+            sent(&mut desk),
+            [
+                heard(dock, (50.0, 20.0), Down),
+                heard(dock, (-50.0, 0.0), Up),
+            ]
+        );
+        left_button(&mut desk, Pressed, ON_THE_DOCK);
+        left_button(&mut desk, Released, ON_THE_DOCK);
+        assert_eq!(
+            sent(&mut desk),
+            [heard(dock, (50.0, 20.0), Down), (dock, "click".to_owned())]
+        );
+        left_button(&mut desk, Released, ON_THE_DOCK);
+        assert_eq!(sent(&mut desk), NOTHING, "a second release has no press");
+
+        // Past every layer, on the desk's own surface.
+        left_button(&mut desk, Pressed, ON_THE_DOCK);
+        left_button(&mut desk, Released, (700.0, 500.0));
+        assert_eq!(
+            sent(&mut desk),
+            [
+                heard(dock, (50.0, 20.0), Down),
+                heard(dock, (600.0, 300.0), Up),
+            ]
+        );
+    }
+
+    /// The same for the desk's own surface, under a layer. Each half has a desk of its own: the
+    /// app drops a window that is not there after any event it passes on.
+    #[test]
+    fn a_press_on_the_desk_let_go_over_the_dock_is_the_desks() {
+        use PointerAction::{Down, Up};
+        const PAST_THEM: (f64, f64) = (700.0, 500.0);
+        let (mut desk, _, _) = a_window_under_a_dock();
+        let ground = desk.app.desktop.expect("a desktop is open");
+        left_button(&mut desk, ElementState::Pressed, PAST_THEM);
+        assert_eq!(sent(&mut desk), [heard(ground, (700.0, 500.0), Down)]);
+
+        let (mut desk, _, _) = a_window_under_a_dock();
+        let ground = desk.app.desktop.expect("a desktop is open");
+        desk.app.held = Some(PressHolder::Surface {
+            handle: ground,
+            at: (700.0, 500.0),
+        });
+        left_button(&mut desk, ElementState::Released, ON_THE_DOCK);
+        assert_eq!(sent(&mut desk), [heard(ground, (150.0, 220.0), Up)]);
+        assert_eq!(desk.app.held, None);
+    }
+
+    /// **A press that was the frame's gives no guest its release**: one that moved the window,
+    /// and one on a control, which acts only when it is let go on that control.
+    #[test]
+    fn a_press_on_a_frame_and_a_release_on_the_dock_reach_no_guest() {
+        use ElementState::{Pressed, Released};
+        let (mut desk, window, _) = a_window_under_a_dock();
+        let frame = desk.app.composited[0].rect;
+        let close = control_rect_of(frame, FrameControl::Close).center();
+        let close = (close.x, close.y);
+        for on_the_frame in [(200.0, 18.0), close] {
+            left_button(&mut desk, Pressed, on_the_frame);
+            left_button(&mut desk, Released, ON_THE_DOCK);
+            assert_eq!(sent(&mut desk), NOTHING);
+            assert!(desk.app.held.is_none() && desk.app.drag.is_none());
+        }
+
+        // Nor does a control act on a press that was not on it.
+        left_button(&mut desk, Pressed, ON_THE_DOCK);
+        left_button(&mut desk, Released, close);
+        left_button(&mut desk, Released, close);
+        assert_eq!(desk.app.composited.len(), 2, "the window is still there");
+        sent(&mut desk);
+        left_button(&mut desk, Pressed, close);
+        left_button(&mut desk, Released, close);
+        assert_eq!(
+            sent(&mut desk),
+            [(window, "CloseRequest".to_owned())],
+            "and it closes when both are on the control"
+        );
+    }
+
+    /// **A surface that closes takes its press with it**, however it closed.
+    #[test]
+    fn a_surface_that_closes_mid_press_leaves_no_press_behind() {
+        let closes: [fn(&mut Desk, SurfaceHandle); 3] = [
+            |desk, handle| {
+                desk.app
+                    .handle_kuid_event(KuidEvent::Close { handle }, &desk.events)
+            },
+            |desk, handle| desk.app.close_layer(handle),
+            |desk, _| desk.close(),
+        ];
+        for close in closes {
+            let (mut desk, window, _) = a_window_under_a_dock();
+            left_button(&mut desk, ElementState::Pressed, IN_THE_WINDOW);
+            assert_eq!(desk.app.held.map(PressHolder::handle), Some(window));
+            close(&mut desk, window);
+            assert_eq!(desk.app.held, None);
+            sent(&mut desk);
+            left_button(&mut desk, ElementState::Released, ON_THE_DOCK);
+            assert_eq!(sent(&mut desk), NOTHING);
+        }
+    }
+
+    /// **A prompt that comes mid-press takes the release.** The guest hears that the pointer
+    /// left it with no button down, and never a release it could take for a click; and a press
+    /// that answers a prompt gives nobody its release.
+    #[test]
+    fn a_prompt_leaves_no_guest_holding_a_press_and_gives_none_a_release() {
+        use ElementState::{Pressed, Released};
+        use PointerAction::{Down, Leave};
+        let (mut desk, _, dock) = a_window_under_a_dock();
+        left_button(&mut desk, Pressed, ON_THE_DOCK);
+        desk.raise(3, unlock());
+        assert_eq!(
+            sent(&mut desk),
+            [
+                heard(dock, (50.0, 20.0), Down),
+                heard(dock, (50.0, 20.0), Leave),
+            ]
+        );
+        left_button(&mut desk, Released, ON_THE_DOCK);
+        left_button(&mut desk, Pressed, ON_THE_DOCK);
+        desk.app
+            .handle_kuid_event(KuidEvent::PromptWithdraw { id: 3 }, &desk.events);
+        left_button(&mut desk, Released, ON_THE_DOCK);
+        assert_eq!(sent(&mut desk), NOTHING);
+    }
+
+    /// **A minimised window the daemon asks to restore comes back**: on screen, in front of the
+    /// one that took its place and lit, and the desk is told of it. A raise does not do that.
+    #[test]
+    fn a_restore_from_the_daemon_brings_a_minimised_window_back() {
+        let mut desk = Desk::new();
+        let rect = kurbo::Rect::new(0.0, 0.0, 400.0, 300.0);
+        let window =
+            |name, lit| super::chrome_tests::layer_at(name, SurfaceRole::Window, None, rect, lit);
+        let (files, other) = (window("files", true), window("other", false));
+        let handle = files.handle;
+        desk.app.composited.extend([other, files]);
+        desk.app.minimise_layer_at(1);
+        let shown = |desk: &Desk| {
+            let front = desk.app.composited.iter().rfind(|l| super::on_screen(l));
+            front.map(|l| (l.name.clone(), l.focused))
+        };
+        assert_eq!(shown(&desk), Some(("other".into(), true)));
+        while !desk.says_nothing() {}
+
+        desk.app
+            .handle_kuid_event(KuidEvent::Raise { handle }, &desk.events);
+        assert_eq!(shown(&desk), Some(("other".into(), true)));
+        while !desk.says_nothing() {}
+
+        desk.app
+            .handle_kuid_event(KuidEvent::Restore { handle }, &desk.events);
+        assert_eq!(shown(&desk), Some(("files".into(), true)));
+        assert!(matches!(
+            desk.said.try_recv(),
+            Ok(BackgroundMsg::WindowsChanged { .. })
+        ));
     }
 
     /// **A key held as a prompt comes is not typed into it** until it is up and pressed again.

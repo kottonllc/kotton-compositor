@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::collections::BTreeSet;
 
-use crate::switch::Switch;
+use crate::dock::{Click, Dock};
 use crate::tokens::{self, Theme};
-use crate::view::{desk_html, dock_html, dock_size, half_rect, Motion, Person};
+use crate::view::{desk_html, dock_html, dock_size, files_rect, half_rect, Motion, Person, Rect};
 
 const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 
@@ -71,7 +71,7 @@ fn an_attribute_that_draws_is_refused() {
 }
 
 /// **Every colour, length and size the pages draw with is one `tokens` names.** Outside the
-/// tokens' own rule, a declaration holds names of tokens, words of CSS from the list here,
+/// tokens' own rule, and the folder the tokens draw, a declaration holds names of tokens, words of CSS from the list here,
 /// and zero; no element has a style of its own, or in the body any attribute but those
 /// [`attributes_refused`] lets by; and every name used is one of the tokens'.
 #[test]
@@ -92,7 +92,10 @@ fn a_page_draws_with_the_tokens_and_no_value_of_its_own() {
     for (theme, html) in pages() {
         let tokens = tokens::css(theme);
         assert_eq!(html.matches(&tokens).count(), 1);
-        let html = html.replace(&tokens, "");
+        let folder = tokens::folder(theme);
+        let folders = usize::from(html.contains("class=\"dock\""));
+        assert_eq!(html.matches(&folder).count(), folders);
+        let html = html.replace(&tokens, "").replace(&folder, "");
         assert!(!html.contains("style="), "{html}");
         let root = &html[html.find("<html").unwrap()..html.find("<head").unwrap()];
         let body = &html[html.find("<body").unwrap()..];
@@ -163,14 +166,82 @@ fn a_long_name_is_cut_and_the_dock_stops_growing() {
     assert!(dock_size(&long).0 <= most);
 }
 
+fn middle((x0, y0, x1, y1): Rect) -> (f32, f32) {
+    ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0)
+}
+
+/// Files is between the switch and the person's spot, whoever the person is.
+#[test]
+fn files_is_left_of_the_persons_spot() {
+    let (left, _, right, _) = files_rect();
+    assert!(left > half_rect(Theme::Dark).2);
+    assert!(right + tokens::GAP < dock_size(&Person::default()).0 - tokens::SPOT);
+    for theme in THEMES {
+        let html = dock_html(theme, &Person::new("Jo"));
+        let at = |id: &str| html.find(&format!("id=\"{id}\"")).unwrap();
+        assert!(at("dark") < at("files") && at("files") < at("spot"));
+        assert!(html.contains(">Files</div>"));
+    }
+}
+
+/// A press and a release on Files ask for it, every time and in either theme, and change
+/// nothing in the desk. One that starts or ends anywhere else does not.
+#[test]
+fn files_is_asked_for_when_it_is_pressed_and_let_go() {
+    let files = middle(files_rect());
+    let (light, dark) = (
+        middle(half_rect(Theme::Light)),
+        middle(half_rect(Theme::Dark)),
+    );
+    let (x0, y0, x1, y1) = files_rect();
+    let (x0, y0, x1, y1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+    let mut dock = Dock::default();
+    let mut click = |down: (f32, f32), up: (f32, f32)| {
+        dock.press(down.0, down.1);
+        let click = dock.release(up.0, up.1);
+        assert_eq!(dock.release(up.0, up.1), None, "a release with no press");
+        (click, dock.theme())
+    };
+    let opened = |theme| (Some(Click::OpenFiles), theme);
+    assert_eq!(click(files, files), opened(Theme::Light));
+    assert_eq!(click(files, files), opened(Theme::Light), "asked again");
+    assert_eq!(click((x0, y0), (x1 - 1.0, y1 - 1.0)), opened(Theme::Light));
+    for (down, up) in [
+        (files, dark),
+        (dark, files),
+        (light, files),
+        (files, (x0 - 1.0, y0)),
+        (files, (x1, y0)),
+        ((x0, y0 - 1.0), files),
+        ((x0, y1), files),
+    ] {
+        assert_eq!(click(down, up), (None, Theme::Light), "{down:?} {up:?}");
+    }
+    assert_eq!(click(dark, dark), (Some(Click::Redraw), Theme::Dark));
+    assert_eq!(click(files, files), opened(Theme::Dark));
+}
+
+/// `kuid` gives the dock the release of every press it had, at a position that can be outside
+/// the dock. It ends the press and opens nothing, and so does a release with no press.
+#[test]
+fn a_release_outside_what_was_pressed_ends_the_press_and_opens_nothing() {
+    let files = middle(files_rect());
+    let mut dock = Dock::default();
+    assert_eq!(dock.release(files.0, files.1), None, "only the release");
+    for outside in [(-40.0, -300.0), (files.0, -1.0), (5000.0, files.1)] {
+        dock.press(files.0, files.1);
+        assert_eq!(dock.release(outside.0, outside.1), None);
+        assert_eq!(dock.release(files.0, files.1), None, "the press is over");
+    }
+}
+
 #[test]
 fn the_theme_changes_when_the_other_half_is_pressed_and_let_go() {
-    let middle = |t| {
-        let (x0, y0, x1, y1) = half_rect(t);
-        ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0)
-    };
-    let (light, dark) = (middle(Theme::Light), middle(Theme::Dark));
-    let mut switch = Switch::default();
+    let (light, dark) = (
+        middle(half_rect(Theme::Light)),
+        middle(half_rect(Theme::Dark)),
+    );
+    let mut switch = Dock::default();
     assert_eq!(switch.theme(), Theme::Light, "a desk starts light");
     // A press, a release, and the theme after them.
     for (down, up, changed, after) in [
@@ -182,8 +253,12 @@ fn the_theme_changes_when_the_other_half_is_pressed_and_let_go() {
         (light, light, true, Theme::Light),
     ] {
         switch.press(down.0, down.1);
-        assert_eq!(switch.release(up.0, up.1), changed);
+        assert_eq!(switch.release(up.0, up.1), changed.then_some(Click::Redraw));
         assert_eq!(switch.theme(), after);
     }
-    assert!(!switch.release(dark.0, dark.1), "a release with no press");
+    assert_eq!(
+        switch.release(dark.0, dark.1),
+        None,
+        "a release with no press"
+    );
 }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Every colour, length and type size the desk draws with, for both themes.
 //!
-//! The pages name these as custom properties and write no value of their own.
+//! The pages name these as custom properties and write no value of their own. The renderer
+//! resolves no custom property inside an SVG, so the one drawing the dock holds is made here
+//! too, by [`folder`], with its values written out.
 
 /// Which of the two palettes is drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,7 +31,7 @@ pub struct Palette {
     pub dock: &'static str,
     /// The dock's outline.
     pub edge: &'static str,
-    /// The line between the switch and the person's spot.
+    /// The lines between the switch, Files and the person's spot.
     pub rule: &'static str,
     /// The person's initial and name.
     pub ink: &'static str,
@@ -39,6 +41,10 @@ pub struct Palette {
     pub chosen: &'static str,
     /// The word on it.
     pub chosen_ink: &'static str,
+    /// The tile Files is drawn on.
+    pub files: &'static str,
+    /// The folder on it.
+    pub files_ink: &'static str,
 }
 
 pub const LIGHT: Palette = Palette {
@@ -50,6 +56,8 @@ pub const LIGHT: Palette = Palette {
     quiet: "#C4D6CC",
     chosen: "#C4D6CC",
     chosen_ink: "#173A31",
+    files: "#F6D55C",
+    files_ink: "#1D1B16",
 };
 
 pub const DARK: Palette = Palette {
@@ -61,6 +69,8 @@ pub const DARK: Palette = Palette {
     quiet: "#C4D6CC",
     chosen: "#2A4A41",
     chosen_ink: "#F3EFE2",
+    files: "#F6D55C",
+    files_ink: "#1D1B16",
 };
 
 pub fn palette(theme: Theme) -> &'static Palette {
@@ -90,11 +100,21 @@ pub const HALF_WIDTH: u32 = 60;
 pub const HALF_HEIGHT: u32 = 32;
 pub const HALF_RADIUS: u32 = 16;
 
+/// An app's tile, and the word beside it.
+pub const TILE: u32 = 52;
+pub const TILE_RADIUS: u32 = 14;
+/// The room for the word Files at [`NAME_SIZE`].
+pub const FILES_WORD: u32 = 32;
+/// The folder on the tile, and its line in the drawing's own units, 24 to a side.
+pub const FOLDER: u32 = 26;
+pub const FOLDER_LINE: f32 = 1.6;
+
 pub const SPOT: u32 = 52;
 pub const SPOT_RADIUS: u32 = 26;
 pub const SPOT_RING: f32 = 1.5;
-/// The most a name takes. A longer one is cut short.
-pub const NAME_MAX: u32 = 168;
+/// The most a name takes, so that the dock fits the smallest window kuid opens. A longer one
+/// is cut short.
+pub const NAME_MAX: u32 = 160;
 /// The figure in the spot of somebody with no name.
 pub const HEAD: u32 = 12;
 pub const HEAD_RADIUS: u32 = 6;
@@ -109,6 +129,17 @@ pub const INITIAL_SIZE: u32 = 18;
 pub const NAME_WEIGHT: u32 = 600;
 pub const INITIAL_WEIGHT: u32 = 700;
 
+/// The folder on Files' tile.
+pub fn folder(theme: Theme) -> String {
+    format!(
+        "<svg aria-hidden=\"true\" width=\"{FOLDER}\" height=\"{FOLDER}\" viewBox=\"0 0 24 24\" \
+         fill=\"none\" stroke=\"{}\" stroke-width=\"{FOLDER_LINE}\" stroke-linecap=\"round\" \
+         stroke-linejoin=\"round\"><path d=\"M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 \
+         1-2 2H5a2 2 0 0 1-2-2z\"/></svg>",
+        palette(theme).files_ink
+    )
+}
+
 /// The custom properties for one theme, as one `:root` rule.
 pub fn css(theme: Theme) -> String {
     let p = palette(theme);
@@ -122,6 +153,7 @@ pub fn css(theme: Theme) -> String {
         ("quiet", p.quiet),
         ("chosen", p.chosen),
         ("chosen-ink", p.chosen_ink),
+        ("files", p.files),
         ("face", FACE),
         ("whole", "100%"),
     ] {
@@ -136,6 +168,9 @@ pub fn css(theme: Theme) -> String {
         ("half-width", HALF_WIDTH as f32),
         ("half-height", HALF_HEIGHT as f32),
         ("half-radius", HALF_RADIUS as f32),
+        ("tile", TILE as f32),
+        ("tile-radius", TILE_RADIUS as f32),
+        ("files-word", FILES_WORD as f32),
         ("spot", SPOT as f32),
         ("spot-radius", SPOT_RADIUS as f32),
         ("spot-ring", SPOT_RING),
