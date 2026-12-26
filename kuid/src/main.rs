@@ -55,6 +55,8 @@ mod desk;
 #[cfg(feature = "kuid-desktop")]
 mod door;
 #[cfg(feature = "kuid-desktop")]
+mod drawn;
+#[cfg(feature = "kuid-desktop")]
 mod field;
 #[cfg(any(feature = "kuid-desktop", test))]
 mod fonts;
@@ -1497,10 +1499,11 @@ struct SurfaceRaster {
     /// The renderer that owns this surface's scratch context, kept so that a re-raster at
     /// the same size reuses its allocations rather than rebuilding them.
     rasteriser: anyrender_vello_cpu::VelloCpuImageRenderer,
-    /// The pixels, as the frame blits them. `None` means *rasterise it again* — the same
-    /// contract the recordings this replaced carried, so every invalidation site that was
-    /// right before is still right.
+    /// The last pixels drawn, as the frame blits them, kept while a new raster is owed.
+    /// `None` until the first, and after [`Self::release`].
     image: Option<peniko::ImageData>,
+    /// Whether the document has changed since `image` was drawn. Always so with no `image`.
+    stale: bool,
     /// The size `image` was rasterised at, in physical pixels; `(0, 0)` before the first.
     size: (u32, u32),
 }
@@ -1521,36 +1524,40 @@ impl SurfaceRaster {
             rasteriser:
                 <anyrender_vello_cpu::VelloCpuImageRenderer as anyrender::ImageRenderer>::new(0, 0),
             image: None,
+            stale: true,
             size: (0, 0),
         }
     }
 
-    /// Throw the pixels away: this surface has committed, been resized or been re-framed.
+    /// Ask for these pixels to be drawn again: this surface has committed, been resized or been
+    /// re-framed. The pixels stay until they are, as [`SurfaceTexture`]'s texture does: a
+    /// surface that is still moving is invalidated as soon as it is drawn, and the frame blits
+    /// it after that.
     fn invalidate(&mut self) {
-        self.image = None;
+        self.stale = true;
     }
 
     /// Whether the next frame has to rasterise this surface before it can blit it.
     fn is_stale(&self) -> bool {
-        self.image.is_none()
+        self.stale
     }
 
     /// Give up the pixels **and whatever holds them** — the fourth verb of the buffer
     /// contract, and the one the desktop being replaced calls.
     ///
-    /// On this build it is [`Self::invalidate`] with a different reason, because a
-    /// `peniko::ImageData` is host memory and belongs to nobody. On [`SurfaceTexture`] it
-    /// is not: there the pixels are a `wgpu::Texture` on the desktop window's device, and a
-    /// buffer that merely went stale would still be holding it. Both builds carry the verb
-    /// so [`desktop_became`] is one function rather than two — the same reason `new`,
-    /// `invalidate` and `is_stale` are on both.
+    /// On this build it only frees memory, because a `peniko::ImageData` is the host's and
+    /// belongs to no device. On [`SurfaceTexture`] it is more: there the pixels are a
+    /// `wgpu::Texture` on the desktop window's device, and a buffer that merely went stale
+    /// would still be holding it. Both builds carry the verb so [`desktop_became`] is one
+    /// function rather than two — the same reason `new`, `invalidate` and `is_stale` are on
+    /// both.
     fn release(&mut self) {
         self.image = None;
+        self.stale = true;
         self.size = (0, 0);
     }
 
-    /// What this surface last drew, or `None` for the one frame between an invalidation and
-    /// the next raster.
+    /// What this surface last drew, or `None` if it has drawn nothing.
     fn image(&self) -> Option<&peniko::ImageData> {
         self.image.as_ref()
     }
@@ -1564,6 +1571,7 @@ impl SurfaceRaster {
     /// is what keeps those one test rather than two.
     #[cfg(test)]
     fn assume_drawn(&mut self) {
+        self.stale = false;
         self.image = Some(peniko::ImageData {
             data: peniko::Blob::new(std::sync::Arc::new(vec![0u8; 4])),
             format: peniko::ImageFormat::Rgba8,
@@ -1607,6 +1615,7 @@ impl SurfaceRaster {
         // meaning `image` has.
         if w == 0 || h == 0 || w > u16::MAX as u32 || h > u16::MAX as u32 {
             self.image = None;
+            self.stale = true;
             return;
         }
         if self.size != (w, h) {
@@ -1647,6 +1656,7 @@ impl SurfaceRaster {
             &mut buf,
         );
         self.rasteriser.reset();
+        self.stale = false;
         self.image = Some(peniko::ImageData {
             data: peniko::Blob::new(std::sync::Arc::new(buf)),
             // What `vello_cpu` writes: premultiplied RGBA8. Saying so is what lets the
@@ -2392,6 +2402,38 @@ fn rasterise_surface(
     draw: impl FnOnce(&mut anyrender_vello::VelloScenePainter<'_, '_>),
 ) {
     buf.rasterise(gpu, w, h, draw);
+}
+
+/// Lay out and draw a layer's guest into its own buffer, if what is there is no longer what the
+/// document draws. Returns whether it did. `pointer` is where the pointer is on the desktop, if
+/// this layer's document holds it.
+///
+/// **An animating guest is never done changing**, so its buffer is stale again as soon as it is
+/// drawn, and the next frame draws it again. This frame blits the pixels just made: a scrolled
+/// guest animates until its scrollbar has faded.
+#[cfg(feature = "kuid-desktop")]
+fn draw_guest(
+    layer: &mut CompositedLayer,
+    gpu: &mut SurfaceGpu,
+    scale: f64,
+    now: f64,
+    pointer: Option<kurbo::Point>,
+) -> bool {
+    let stale = layer.guest_raster.is_stale();
+    if stale {
+        let origin = layer.content_rect().origin();
+        let inside = pointer.map(|p| ((p.x - origin.x) as f32, (p.y - origin.y) as f32));
+        let mut inner = layer.doc.inner_mut();
+        drawn::resolve(&mut inner, now, inside);
+        let (w, h) = inner.viewport().window_size;
+        rasterise_surface(&mut layer.guest_raster, gpu, w, h, |scene| {
+            blitz_paint::paint_scene(scene, &mut inner, scale, w, h, 0, 0);
+        });
+    }
+    if layer.doc.inner().is_animating() {
+        layer.guest_raster.invalidate();
+    }
+    stale
 }
 
 /// **The frame, as one wgpu render pass Kotton owns** — the shape `WindowServer` and `DWM`
@@ -12096,13 +12138,13 @@ fn viewport_of(content: kurbo::Rect, scale: f32) -> (u32, u32) {
 fn document_at(html: &str, size: (u32, u32), scale: f32) -> Box<dyn blitz_dom::Document> {
     use blitz_dom::DocumentConfig;
     use blitz_html::HtmlDocument;
-    Box::new(HtmlDocument::from_html(
+    Box::new(drawn::DrawnDocument(HtmlDocument::from_html(
         html,
         DocumentConfig {
             viewport: Some(viewport_with(size, scale)),
             ..fonts::config()
         },
-    ))
+    )))
 }
 
 /// Give a live document a new size, the way a resize does.
@@ -12879,7 +12921,7 @@ fn layer_pointer_coords(
 #[cfg(feature = "kuid-desktop")]
 fn wheel_into_layer(doc: &mut dyn blitz_dom::Document, lx: f32, ly: f32, dx: f64, dy: f64) {
     use blitz_traits::events::{BlitzWheelDelta, BlitzWheelEvent, UiEvent};
-    doc.inner_mut().set_hover_to(lx, ly);
+    drawn::hover(&mut doc.inner_mut(), lx, ly);
     let coords = layer_pointer_coords(doc, lx, ly);
     doc.handle_ui_event(UiEvent::Wheel(BlitzWheelEvent {
         delta: BlitzWheelDelta::Pixels(dx, dy),
@@ -12924,7 +12966,7 @@ struct PointerMoveRoute {
 /// case is [`pointer_left_layer`] on its own, in `window_event`.
 ///
 /// **Nothing crosses to a guest.** The hover is applied to the layer's document, which is
-/// this process's copy, by blitz's own hit test at content-local coordinates. No
+/// this process's copy, by [`drawn::hover`] at content-local coordinates. No
 /// `InputEventPayload` is built: a guest learns that a pointer is idling over it from no
 /// message, and a position outside its content rect never reaches its document at all —
 /// the pick above is what decides whose document is asked, and only that one is. That is
@@ -12984,10 +13026,7 @@ fn hover_in_layer(layer: &mut CompositedLayer, point: kurbo::Point) -> bool {
     let content = layer.content_rect();
     let (lx, ly) = ((point.x - content.x0) as f32, (point.y - content.y0) as f32);
     let coords = layer_pointer_coords(layer.doc.as_ref(), lx, ly);
-    let changed = layer
-        .doc
-        .inner_mut()
-        .set_hover_to(coords.page_x, coords.page_y);
+    let changed = drawn::hover(&mut layer.doc.inner_mut(), coords.page_x, coords.page_y);
     if changed {
         layer.guest_raster.invalidate();
     }
@@ -13060,14 +13099,14 @@ const KEY_PAGE_OVERLAP: f64 = 40.0;
 #[cfg(feature = "kuid-desktop")]
 fn key_scroll_into_layer(doc: &mut dyn blitz_dom::Document, dx: f64, dy: f64) -> bool {
     let node = {
-        let inner = doc.inner();
+        let mut inner = doc.inner_mut();
         // The viewport is physical pixels and a hit test is answered in CSS ones, which is
         // the same division `viewport_of` does in the other direction.
         let (pw, ph) = inner.viewport().window_size;
         let scale = inner.viewport().scale_f64();
         let cx = (pw as f64 / scale / 2.0) as f32;
         let cy = (ph as f64 / scale / 2.0) as f32;
-        inner.hit(cx, cy).map(|h| h.node_id)
+        drawn::hit(&mut inner, cx, cy)
     };
     let Some(node) = node else {
         return false;
@@ -13094,14 +13133,13 @@ fn key_scroll_into_layer(doc: &mut dyn blitz_dom::Document, dx: f64, dy: f64) ->
 /// wrong place, which reads as clicks landing on whatever is that far into the window.
 #[cfg(feature = "kuid-desktop")]
 fn click_target_in(
-    doc: &dyn blitz_dom::Document,
+    doc: &mut dyn blitz_dom::Document,
     state: &mutation::SurfaceState,
     x: f32,
     y: f32,
 ) -> Option<u64> {
     // 0.3: hit-testing / node access live on BaseDocument, reached via inner().
-    let hit = doc.inner().hit(x, y)?;
-    let mut node_id = hit.node_id;
+    let mut node_id = drawn::hit(&mut doc.inner_mut(), x, y)?;
     loop {
         if let Some(&element_id) = state.element_of.get(&node_id) {
             if state
@@ -16009,10 +16047,10 @@ fn ground_html(theme: Theme, contrast: Contrast) -> String {
 #[cfg(feature = "kuid-desktop")]
 fn ground_document(theme: Theme, contrast: Contrast) -> Box<dyn blitz_dom::Document> {
     use blitz_html::HtmlDocument;
-    Box::new(HtmlDocument::from_html(
+    Box::new(drawn::DrawnDocument(HtmlDocument::from_html(
         &ground_html(theme, contrast),
         crate::fonts::config(),
-    ))
+    )))
 }
 
 /// The attribution slot's document: which app the person is in, in the host's words.
@@ -17602,7 +17640,7 @@ impl KuidApp {
             ButtonUp::Over => self
                 .surfaces
                 .get(&handle)
-                .and_then(|state| click_target_in(layer.doc.as_ref(), state, x, y)),
+                .and_then(|state| click_target_in(layer.doc.as_mut(), state, x, y)),
             ButtonUp::Elsewhere => None,
         };
         let event = match target {
@@ -18226,15 +18264,15 @@ impl KuidApp {
     /// a Dioxus element with a registered "click" listener.  Returns the first
     /// matching ElementId, or `None` if no listener is found before the root.
     fn find_click_target(
-        &self,
+        &mut self,
         window_id: winit::window::WindowId,
         handle: SurfaceHandle,
         x: f32,
         y: f32,
     ) -> Option<u64> {
-        let view = self.inner.windows.get(&window_id)?;
+        let view = self.inner.windows.get_mut(&window_id)?;
         let state = self.surfaces.get(&handle)?;
-        click_target_in(view.doc.as_ref(), state, x, y)
+        click_target_in(view.doc.as_mut(), state, x, y)
     }
 
     /// Render a window by compositing its document(s) ourselves, rather than letting
@@ -18366,9 +18404,16 @@ impl KuidApp {
             let Some(mut view) = self.inner.windows.remove(&window_id) else {
                 return false;
             };
+            // Where the pointer is, for the document that holds it.
+            let (pointer, pointer_in) = (self.desktop_pointer, self.pointer_in);
             let (w, h, scale) = {
                 let mut inner = view.doc.inner_mut();
-                inner.resolve(now);
+                let over_shell = pointer.filter(|_| pointer_in.is_none());
+                drawn::resolve(
+                    &mut inner,
+                    now,
+                    over_shell.map(|p| (p.x as f32, p.y as f32)),
+                );
                 let (w, h) = inner.viewport().window_size;
                 (w, h, inner.viewport().scale_f64())
             };
@@ -18413,14 +18458,8 @@ impl KuidApp {
                 if own_ground || !is_drawn(layer) {
                     continue;
                 }
-                if layer.guest_raster.is_stale() {
-                    layer.doc.inner_mut().resolve(now);
-                    let (lw, lh) = layer.doc.inner().viewport().window_size;
-                    let doc = &mut layer.doc;
-                    rasterise_surface(&mut layer.guest_raster, gpu, lw, lh, |scene| {
-                        let mut inner = doc.inner_mut();
-                        blitz_paint::paint_scene(scene, &mut inner, scale, lw, lh, 0, 0);
-                    });
+                let inside = pointer.filter(|_| pointer_in == Some(layer.handle));
+                if draw_guest(layer, gpu, scale, now, inside) {
                     rastered.push("guest");
                 }
                 if layer.chrome_raster.is_stale() {
@@ -18471,11 +18510,6 @@ impl KuidApp {
                         });
                         rastered.push("chrome");
                     }
-                }
-                // An animating guest is never done changing, so its buffer is dropped as
-                // soon as it is used: *changed* includes *still moving*.
-                if layer.doc.inner().is_animating() {
-                    layer.guest_raster.invalidate();
                 }
             }
             if self.attribution_raster.is_stale() {
@@ -18635,12 +18669,16 @@ impl KuidApp {
         // ([`frame_times`]); a composited one has more stages ([`FrameStages`]).
         let timing = frame_times();
         let t0 = std::time::Instant::now();
+        let pointer = self
+            .desktop_pointer
+            .filter(|_| Some(window_id) == self.desktop_window())
+            .map(|p| (p.x as f32, p.y as f32));
         let Some(view) = self.inner.windows.get_mut(&window_id) else {
             return false;
         };
         let (w, h, scale) = {
             let mut inner = view.doc.inner_mut();
-            inner.resolve(now);
+            drawn::resolve(&mut inner, now, pointer);
             let (w, h) = inner.viewport().window_size;
             (w, h, inner.viewport().scale_f64())
         };
@@ -18794,10 +18832,10 @@ impl KuidApp {
                 // screen wants a second base, and deciding whether that is a second OS
                 // window or a second view of one is output policy, which nothing here
                 // builds. Nothing in the tree opens a second `Background`.
-                let doc = Box::new(HtmlDocument::from_html(
+                let doc = Box::new(drawn::DrawnDocument(HtmlDocument::from_html(
                     "<html><body></body></html>",
                     crate::fonts::config(),
-                ));
+                )));
                 let window_id =
                     self.show_background(handle, doc, &name, (width, height), event_loop);
                 self.own_ground = None;
@@ -18817,9 +18855,8 @@ impl KuidApp {
                             Some(0x01) => {
                                 if let Some(view) = self.inner.windows.get_mut(&window_id) {
                                     let html = String::from_utf8_lossy(&patch[1..]);
-                                    let new_doc = Box::new(HtmlDocument::from_html(
-                                        &html,
-                                        crate::fonts::config(),
+                                    let new_doc = Box::new(drawn::DrawnDocument(
+                                        HtmlDocument::from_html(&html, crate::fonts::config()),
                                     ));
                                     view.replace_document(new_doc, false);
                                     view.request_redraw();
@@ -18889,9 +18926,8 @@ impl KuidApp {
                                     html_preview = %&html[..html.len().min(120)],
                                     "kuid: replacing document"
                                 );
-                                let new_doc = Box::new(HtmlDocument::from_html(
-                                    &html,
-                                    crate::fonts::config(),
+                                let new_doc = Box::new(drawn::DrawnDocument(
+                                    HtmlDocument::from_html(&html, crate::fonts::config()),
                                 ));
                                 view.replace_document(new_doc, false);
                                 view.request_redraw();
@@ -26940,6 +26976,63 @@ mod chrome_tests {
             .is_some(),
             "ui/tokens.css declares --panel-radius"
         );
+    }
+
+    /// **A window that scrolls is drawn in every frame of it.** A scrolled document animates
+    /// until its scrollbar has faded, so its buffer is stale again as soon as it is drawn; the
+    /// frame that comes next still has the pixels just made.
+    #[cfg(not(feature = "kuid-gpu"))]
+    #[test]
+    fn a_window_keeps_its_picture_while_it_scrolls() {
+        use anyrender::ImageRenderer as _;
+        let (w, h) = (240u32, 200u32);
+        let frame = kurbo::Rect::new(0.0, 0.0, w as f64, h as f64);
+        let mut layers = vec![layer_at("files", SurfaceRole::Window, None, frame, true)];
+        let rows = "<div style='height:40px;background:#00ff00'>row</div>".repeat(200);
+        layers[0].doc = document_at(
+            &format!(
+                "<html style='height:100%'><body style='margin:0;height:100%'>\
+                 <div style='height:100%;overflow-y:auto'>{rows}</div></body></html>"
+            ),
+            viewport_of(layers[0].content_rect(), 1.0),
+            1.0,
+        );
+        let composited = |layers: &mut Vec<CompositedLayer>| -> [u8; 3] {
+            draw_guest(&mut layers[0], &mut SurfaceGpu::new(), 1.0, 0.0, None);
+            let empty = SurfaceBuffer::new();
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            anyrender_vello_cpu::VelloCpuImageRenderer::new(w, h).render(
+                |scene| {
+                    compose_frame(
+                        &mut SceneFrame::new(scene, peniko::Color::BLACK),
+                        &empty,
+                        layers,
+                        &[],
+                        &empty,
+                        None,
+                        None,
+                        Theme::Dark,
+                        Contrast::Standard,
+                        1.0,
+                        0.0,
+                    );
+                },
+                &mut out,
+            );
+            let at = ((150 * w + 120) * 4) as usize;
+            [out[at], out[at + 1], out[at + 2]]
+        };
+        const ROWS: [u8; 3] = [0, 255, 0];
+        assert_eq!(composited(&mut layers), ROWS, "before it scrolls");
+        for step in 0..3 {
+            wheel_into_layer(layers[0].doc.as_mut(), 120.0, 100.0, 0.0, -60.0);
+            layers[0].guest_raster.invalidate();
+            assert_eq!(composited(&mut layers), ROWS, "wheel step {step}");
+            assert!(
+                layers[0].guest_raster.is_stale(),
+                "the scrollbar is fading, so the next frame draws again"
+            );
+        }
     }
 
     /// **A window under the band is sharp beside the pill and softened under it.**
