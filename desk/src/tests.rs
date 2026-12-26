@@ -221,6 +221,20 @@ fn files_is_asked_for_when_it_is_pressed_and_let_go() {
     assert_eq!(click(files, files), opened(Theme::Dark));
 }
 
+/// `kuid` gives the dock the release of every press it had, at a position that can be outside
+/// the dock. It ends the press and opens nothing, and so does a release with no press.
+#[test]
+fn a_release_outside_what_was_pressed_ends_the_press_and_opens_nothing() {
+    let files = middle(files_rect());
+    let mut dock = Dock::default();
+    assert_eq!(dock.release(files.0, files.1), None, "only the release");
+    for outside in [(-40.0, -300.0), (files.0, -1.0), (5000.0, files.1)] {
+        dock.press(files.0, files.1);
+        assert_eq!(dock.release(outside.0, outside.1), None);
+        assert_eq!(dock.release(files.0, files.1), None, "the press is over");
+    }
+}
+
 #[test]
 fn the_theme_changes_when_the_other_half_is_pressed_and_let_go() {
     let (light, dark) = (

@@ -15,7 +15,8 @@ kottonllc/kotton is the page it is held to.
 
 ## How it starts
 
-The daemon starts `kuid` and holds the other end of its standard input and output. Those two
+The daemon starts `kuid` when `kuid`, the desk and a display are there and nothing is recorded
+that says otherwise, and holds the other end of its standard input and output. Those two
 pipes are the whole conversation: `kuid` opens no socket to the daemon, and no path or token is handed to
 it. It opens a window when the daemon asks for the desktop surface or asks a person something,
 and logs to standard error. A frame in either direction is at most `MAX_KUID_FRAME_LEN` bytes.
@@ -33,7 +34,8 @@ There is no tray.
 | 4 | the machine has no graphics card, or this build shows no window |
 
 The daemon stops when `kuid` leaves with 0, or when it is told that the person closed the window.
-After any other status it starts `kuid` again, and waits longer each time, up to a minute.
+After 4 it does not start `kuid` again, and runs on without a window. After any other status it
+starts `kuid` again, and waits longer each time, up to a minute.
 
 ## What it asks a person
 
@@ -85,8 +87,9 @@ when it has none. The spot does nothing when it is clicked.
 A click on Files asks the daemon, through the contract's `apps` interface, to open
 `kotton.files`. The desk names that one id itself. An app the desk asks for must be beside the
 daemon, in `apps/<id>/`. The desk makes the same ask when Files is open; a daemon that answers it
-with a restore has `kuid` bring the window to the front, out of a minimise too. When Files cannot
-be opened the desk's log says so, and the dock does not. The desk needs a daemon
+with a restore has `kuid` bring the window to the front, out of a minimise too. The ask is only
+queued: when Files is missing or does not start, the daemon's log says so and the desk is not
+told. The desk logs an ask that was refused, and the dock shows neither. The desk needs a daemon
 at or after the commit of kotton that `Cargo.toml` names.
 
 `just desk` builds it to `desk/target/wasm32-wasip2/release/desk.wasm` and runs its checks. It
@@ -144,7 +147,6 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
   tallest card, the recovery words. A display or a window manager that gives it less cuts a card
   off.
 - The dock opens Files and no other app: the contract has no call that says what is installed.
-- No daemon that ships starts `kuid`: `display-server.enabled` is off in kotton.
 - Nothing in the window reopens a closed desk.
 - A field has no selection, and nothing is copied out of one.
 - Nothing reduces motion. `kuid` follows what the desk's page says, and the desk has no setting
