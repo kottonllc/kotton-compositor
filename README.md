@@ -86,7 +86,8 @@ A click on Files asks the daemon, through the contract's `apps` interface, to op
 `kotton.files`. The desk names that one id itself. An app the desk asks for must be beside the
 daemon, in `apps/<id>/`. The desk makes the same ask when Files is open; a daemon that answers it
 with a restore has `kuid` bring the window to the front, out of a minimise too. When Files cannot
-be opened the desk's log says so, and the dock does not.
+be opened the desk's log says so, and the dock does not. The desk needs a daemon
+at or after the commit of kotton that `Cargo.toml` names.
 
 `just desk` builds it to `desk/target/wasm32-wasip2/release/desk.wasm` and runs its checks. It
 fetches kotton-sdk at the commit `desk/Cargo.toml` names; `rust-toolchain.toml` names the
@@ -143,8 +144,6 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
   tallest card, the recovery words. A display or a window manager that gives it less cuts a card
   off.
 - The dock opens Files and no other app: the contract has no call that says what is installed.
-- At the commit this repository names, kotton does not link `apps` for a desk, so a daemon built
-  there does not start this one.
 - No daemon that ships starts `kuid`: `display-server.enabled` is off in kotton.
 - Nothing in the window reopens a closed desk.
 - A field has no selection, and nothing is copied out of one.
