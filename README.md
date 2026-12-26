@@ -26,10 +26,14 @@ There is no tray.
 
 | Exit status | Why `kuid` left |
 |---|---|
-| 0 | the person closed the window, or the machine has no graphics card |
+| 0 | the person closed the window |
 | 1 | the event loop ended with no reason given |
 | 2 | the daemon sent a frame `kuid` cannot read |
-| 3 | the daemon's channel ended, or a write to it failed, and nobody closed the window; the daemon is to start `kuid` again |
+| 3 | the daemon's channel ended, or a write to it failed, and nobody closed the window |
+| 4 | the machine has no graphics card, or this build shows no window |
+
+The daemon stops when `kuid` leaves with 0, or when it is told that the person closed the window.
+After any other status it starts `kuid` again, and waits longer each time, up to a minute.
 
 ## What it asks a person
 
@@ -62,9 +66,9 @@ cargo build --release -p kuid --features kuid-desktop,kuid-gpu
 
 | Features | What it is |
 |---|---|
-| `kuid-desktop,kuid-gpu` | what ships. It draws on a graphics card. On a machine with none it says so and exits without opening a window |
+| `kuid-desktop,kuid-gpu` | what ships. It draws on a graphics card. On a machine with none it says so and exits with status 4 without opening a window |
 | `kuid-desktop` | draws on the processor. Only the checks use it |
-| none | exits at once, for a machine that shows no window |
+| none | exits at once with status 4, for a machine that shows no window |
 
 `rust-toolchain.toml` names the compiler. The build also needs Python 3, and on Linux the
 fontconfig headers (`libfontconfig1-dev`).

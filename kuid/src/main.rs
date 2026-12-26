@@ -31,11 +31,10 @@
 //!
 //! # Feature gates
 //! Compiled with the `kuid-desktop` feature for GPU-capable nodes.
-//! Without it the binary exits with status 0 immediately, which
-//! `supervise_kuid` treats as a clean intentional no-op shutdown.
+//! Without it the binary exits at once with [`NO_WINDOW_HERE`].
 
 // Used only by the desktop build below. Gated rather than removed: without the
-// `kuid-desktop` feature this binary is a no-op that exits 0, so these look
+// `kuid-desktop` feature this binary is a no-op, so these look
 // unused to a default build and are load-bearing to a featured one.
 #[cfg(feature = "kuid-desktop")]
 use field::{
@@ -97,7 +96,12 @@ mod mutation;
 // Headless stub (no kuid-desktop feature)
 // ---------------------------------------------------------------------------
 
-/// On headless nodes, exit 0 so `supervise_kuid` stops cleanly.
+/// The status `kuid` ends with where it can show no window: on a machine with no graphics card,
+/// and in a build without `kuid-desktop`. Not 0, which is the person closing the window and
+/// stops the daemon (`kotton_wire::kuid_ipc`, "How the compositor ends").
+const NO_WINDOW_HERE: u8 = 4;
+
+/// This build shows no window.
 #[cfg(not(feature = "kuid-desktop"))]
 fn main() {
     // stderr, not stdout: stdout is the surface channel's wire now (kuserd
@@ -118,7 +122,7 @@ fn main() {
         .with_target(false)
         .init();
     tracing_log::LogTracer::init().ok();
-    std::process::exit(0);
+    std::process::exit(NO_WINDOW_HERE.into());
 }
 
 // ---------------------------------------------------------------------------
@@ -180,7 +184,7 @@ fn main() -> io::Result<std::process::ExitCode> {
     // half-way through building a device.
     if let Some(line) = refuse_without_a_gpu() {
         tracing::warn!("{line}");
-        return Ok(std::process::ExitCode::SUCCESS);
+        return Ok(std::process::ExitCode::from(NO_WINDOW_HERE));
     }
     let event_loop = blitz_shell::create_default_event_loop();
     // 0.3: the proxy is a BlitzShellProxy wrapping winit's proxy; it owns the
@@ -225,8 +229,8 @@ enum Leaving {
 
 #[cfg(feature = "kuid-desktop")]
 impl Leaving {
-    /// The exit status. A machine with no graphics card also ends with 0
-    /// ([`refuse_without_a_gpu`]).
+    /// The exit status: 0 for the person closing the window and for nothing else. A machine
+    /// that can show no window ends with [`NO_WINDOW_HERE`] before there is a reason here.
     fn status(self) -> u8 {
         match self {
             Self::Closed => 0,
@@ -1082,13 +1086,10 @@ fn gpu_verdict(adapter: Option<&anyrender_vello::wgpu::AdapterInfo>) -> GpuVerdi
 /// Ask wgpu what this machine has, **before anything builds a surface**, and refuse here
 /// if the answer is not a GPU.
 ///
-/// `Some(line)` means *do not open a window, print this and exit 0*. Exit 0 is how the
-/// daemon is told: `supervise_kuid` reads a clean exit as *this node shows no window* and
-/// stops supervising rather than restarting into the same refusal, which is exactly what
-/// it already does for a `kuid` built without `kuid-desktop` at all. The compositor
-/// channel is a pair of pipes made by that spawn, so the exit **is** the message on it;
-/// a wire variant announcing an exit that the exit already announces would be a second
-/// thing to keep true.
+/// `Some(line)` means *do not open a window, print this and exit with
+/// [`NO_WINDOW_HERE`]*. It is not 0: the daemon reads 0 as the person closing the window and
+/// stops, and here it is to go on running without one, as the line says. It starts `kuid`
+/// again after a wait, as after any other status, and is refused again.
 ///
 /// **Before, not after — that is the whole of the reordering.** [`report_gpu_adapter`]
 /// ran after `View::resume()`, and the failure it existed to describe happens *inside*
@@ -28234,6 +28235,19 @@ mod leaving_the_runtime {
             let (_daemon, ours) = UnixStream::pair().expect("a socket pair");
             let (status, _) = status_after(Pipe(ours), |app| leave(app, &Loop, why));
             assert_eq!(status, 2);
+        }
+    }
+
+    /// Status 0 stops the daemon, so only the person closing the window ends with it.
+    #[test]
+    fn only_a_window_the_person_closed_ends_with_status_0() {
+        assert_eq!(Leaving::Closed.status(), 0);
+        for other in [
+            Leaving::ChannelEnded.status(),
+            Leaving::Refused.status(),
+            NO_WINDOW_HERE,
+        ] {
+            assert_ne!(other, 0);
         }
     }
 
