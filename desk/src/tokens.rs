@@ -105,6 +105,15 @@ pub const TILE: u32 = 52;
 pub const TILE_RADIUS: u32 = 14;
 /// The room for the word Files at [`NAME_SIZE`].
 pub const FILES_WORD: u32 = 32;
+/// The ring that says the pointer is on something a click acts on: round Files' tile, and
+/// inside the half of the switch that is not chosen.
+pub const RING: u32 = 2;
+/// The dot under the tile while Files is open: its size, and where it is from the tile's own
+/// top left corner.
+pub const MARK: u32 = 4;
+pub const MARK_RADIUS: u32 = 2;
+pub const MARK_LEFT: u32 = (TILE - MARK) / 2;
+pub const MARK_TOP: u32 = TILE + 4;
 /// The folder on the tile, and its line in the drawing's own units, 24 to a side.
 pub const FOLDER: u32 = 26;
 pub const FOLDER_LINE: f32 = 1.6;
@@ -170,6 +179,11 @@ pub fn css(theme: Theme) -> String {
         ("half-radius", HALF_RADIUS as f32),
         ("tile", TILE as f32),
         ("tile-radius", TILE_RADIUS as f32),
+        ("ring", RING as f32),
+        ("mark", MARK as f32),
+        ("mark-radius", MARK_RADIUS as f32),
+        ("mark-left", MARK_LEFT as f32),
+        ("mark-top", MARK_TOP as f32),
         ("files-word", FILES_WORD as f32),
         ("spot", SPOT as f32),
         ("spot-radius", SPOT_RADIUS as f32),

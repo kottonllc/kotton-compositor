@@ -6677,7 +6677,15 @@ mod window_tween {
                 rect, layers[0].rect,
                 "step {k} moved nothing, so it tests nothing"
             );
-            let _ = place_layer_in(&mut layers, 0, rect, 1.0, Theme::Dark, Contrast::Standard);
+            let _ = place_layer_in(
+                &mut layers,
+                0,
+                rect,
+                work,
+                1.0,
+                Theme::Dark,
+                Contrast::Standard,
+            );
             assert_eq!(
                 layers[0].rect, rect,
                 "step {k}: the placing path did not place"
@@ -6928,7 +6936,16 @@ mod window_tween {
             let now = T0 + f64::from(k) * DT;
             if k == 8 {
                 let rect = moved[0].rect + delta;
-                let _ = place_layer_in(&mut moved, 0, rect, 1.0, Theme::Dark, Contrast::Standard);
+                let work = work_area_of(&moved, 1440.0, 900.0);
+                let _ = place_layer_in(
+                    &mut moved,
+                    0,
+                    rect,
+                    work,
+                    1.0,
+                    Theme::Dark,
+                    Contrast::Standard,
+                );
             }
             let a = window_tween(&paint(&mut still, &mut g1, now, 1.0).0).unwrap();
             let b = window_tween(&paint(&mut moved, &mut g2, now, 1.0).0).unwrap();
@@ -12195,6 +12212,9 @@ fn chrome_viewport(rect: kurbo::Rect, scale: f32) -> (u32, u32) {
 /// the geometry `rect` and lay both of its documents out in it — and answer the size the
 /// guest is to be told, when its content size changed.
 ///
+/// **A window is placed within reach of `work`** ([`within_reach`]), whoever asks and wherever
+/// they ask for: every way a live window comes to be somewhere ends here.
+///
 /// A free function for the reason [`drop_layer`] is one: a method on `KuidApp` cannot be
 /// reached from a test without a winit event loop, and this is the one path a drag and an
 /// edge-drag take. **It starts no tween**
@@ -12210,11 +12230,16 @@ fn place_layer_in(
     layers: &mut [CompositedLayer],
     idx: usize,
     rect: kurbo::Rect,
+    work: kurbo::Rect,
     scale: f32,
     theme: Theme,
     contrast: Contrast,
 ) -> Option<(SurfaceHandle, u32, u32)> {
     let layer = layers.get_mut(idx)?;
+    let rect = match layer.role {
+        SurfaceRole::Window => within_reach(rect, work),
+        SurfaceRole::Panel | SurfaceRole::Background => rect,
+    };
     let before = layer.content_rect();
     let kept = moved_only(layer, rect);
     layer.rect = rect;
@@ -12238,6 +12263,35 @@ fn place_layer_in(
     }
     let (width, height) = resize_for_guest(before, content)?;
     Some((layer.handle, width, height))
+}
+
+/// **Put every window where the work area now has it**: a maximised one fills it, and any
+/// other stays where it is, or as near to that as keeps it within reach. Answers the sizes the
+/// guests are to be told.
+///
+/// Minimised windows too: one comes back where it was, and that has to be somewhere.
+#[cfg(feature = "kuid-desktop")]
+#[must_use = "the guests are told their new sizes from this answer"]
+fn refit_windows_in(
+    layers: &mut [CompositedLayer],
+    (desk_w, desk_h): (f64, f64),
+    scale: f32,
+    theme: Theme,
+    contrast: Contrast,
+) -> Vec<(SurfaceHandle, u32, u32)> {
+    let work = work_area_of(layers, desk_w, desk_h);
+    (0..layers.len())
+        .filter(|&idx| layers[idx].role == SurfaceRole::Window)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|idx| {
+            let rect = match layers[idx].restore {
+                Some(_) => work,
+                None => layers[idx].rect,
+            };
+            place_layer_in(layers, idx, rect, work, scale, theme, contrast)
+        })
+        .collect()
 }
 
 /// **The close a window is seen to make**: its pixels, taken into a [`Ghost`] with a close
@@ -12352,22 +12406,21 @@ fn restore_layer(layers: &mut [CompositedLayer], idx: usize) -> bool {
 
 /// Fill the content area, or go back to where the window was.
 ///
-/// Returns the rect the layer now has, so the caller can lay the guest's document and the
-/// frame out in it — geometry the host changed, which is the one thing about a window a
-/// guest cannot be left to discover for itself.
+/// Returns the rect the layer is to have and leaves the one it has alone: [`place_layer_in`]
+/// is what gives a layer its rect, and it reads the old one to know that the contents have to
+/// be laid out and drawn again and that the guest has a new size to hear.
 ///
 /// `restore` is `Some` exactly while maximised, so this is a toggle over one field rather
 /// than a bool and a rect that can disagree.
 #[cfg(feature = "kuid-desktop")]
 fn toggle_maximise(layer: &mut CompositedLayer, full: kurbo::Rect) -> kurbo::Rect {
-    layer.rect = match layer.restore.take() {
+    match layer.restore.take() {
         Some(was) => was,
         None => {
             layer.restore = Some(layer.rect);
             full
         }
-    };
-    layer.rect
+    }
 }
 
 /// **The whole of what [`KuidApp::minimise_layer_at`] does to the stack**: the window leaves
@@ -12464,7 +12517,8 @@ fn maximise_layer_in(
     // Both documents are laid out in the new rect. The guest is not asked — a window that
     // could refuse to be resized would be an app placing itself — and is told its new size
     // from this answer, by the method.
-    let told = place_layer_in(layers, idx, rect, scale, theme, contrast);
+    let told = place_layer_in(layers, idx, rect, full, scale, theme, contrast);
+    let rect = layers[idx].rect;
     start_transition(
         layers,
         idx,
@@ -13019,8 +13073,9 @@ fn content_under(layers: &[CompositedLayer], point: kurbo::Point) -> Option<usiz
 /// miss — and a layer's DOM listeners live in the guest, where a blitz event dispatched here
 /// never arrives. [`wheel_into_layer`] sets hover the same way, for the same document.
 ///
-/// Only [`move_pointer_over_layers`] calls this, and only for the layer whose content rect
-/// holds `point`, so the position a document is given here is always one inside it.
+/// [`move_pointer_over_layers`] calls this, and [`replace_document`], and only for the layer
+/// whose content rect holds `point`, so the position a document is given here is always one
+/// inside it.
 #[cfg(feature = "kuid-desktop")]
 fn hover_in_layer(layer: &mut CompositedLayer, point: kurbo::Point) -> bool {
     let content = layer.content_rect();
@@ -13031,6 +13086,25 @@ fn hover_in_layer(layer: &mut CompositedLayer, point: kurbo::Point) -> bool {
         layer.guest_raster.invalidate();
     }
     changed
+}
+
+/// Give `layer` a whole new document. `pointer` is where the pointer is on the desktop, if the
+/// document this one replaces held it: the new one holds it from the start, or what is under a
+/// pointer that stays still would lose its hover at every commit.
+#[cfg(feature = "kuid-desktop")]
+fn replace_document(
+    layer: &mut CompositedLayer,
+    html: &str,
+    scale: f32,
+    now: f64,
+    pointer: Option<kurbo::Point>,
+) {
+    layer.doc = document_at(html, viewport_of(layer.content_rect(), scale), scale);
+    if let Some(point) = pointer {
+        // What is under a point is known once there is a layout.
+        layer.doc.inner_mut().resolve(now);
+        hover_in_layer(layer, point);
+    }
 }
 
 /// Tell this layer's document the pointer has left it. Returns whether anything was lit,
@@ -13654,7 +13728,7 @@ fn layer_under(layers: &[CompositedLayer], point: kurbo::Point) -> Option<usize>
 /// stops at the dock's.
 ///
 /// It is one bound with two sides rather than two rules, which is why it is one function
-/// that both [`dragged_rect`] and [`resized_rect`] call: a gesture that could put the bar
+/// that both [`within_reach`] and [`resized_rect`] call: a gesture that could put the bar
 /// under a panel is a gesture that loses the window, and a press in the bar's pixels resolves
 /// to the panel above it whichever gesture put it there.
 ///
@@ -13710,6 +13784,18 @@ fn grabbable_x0(x0: f64, width: f64, work: kurbo::Rect) -> f64 {
     x0.max(x1_min - width).min(x0_max)
 }
 
+/// `rect` moved, and never resized, so that enough of its title bar to hold it by is inside
+/// `work`: [`grabbable_x0`] across and [`grabbable_top`] down. One already there is returned
+/// as it is.
+#[cfg(feature = "kuid-desktop")]
+fn within_reach(rect: kurbo::Rect, work: kurbo::Rect) -> kurbo::Rect {
+    let at = kurbo::Point::new(
+        grabbable_x0(rect.x0, rect.width(), work),
+        grabbable_top(rect.y0, work),
+    );
+    rect + (at - rect.origin())
+}
+
 /// Where a dragged window goes: held at `grab` from the pointer, and stopped by its own bar.
 ///
 /// **The bound, and what the owner first ruled** (2026-09-19): *"You can drag windows
@@ -13748,9 +13834,7 @@ fn dragged_rect(
     grab: kurbo::Vec2,
     work: kurbo::Rect,
 ) -> kurbo::Rect {
-    let x0 = grabbable_x0(pointer.x - grab.x, size.width, work);
-    let y0 = grabbable_top(pointer.y - grab.y, work);
-    kurbo::Rect::new(x0, y0, x0 + size.width, y0 + size.height)
+    within_reach(kurbo::Rect::from_origin_size(pointer - grab, size), work)
 }
 
 /// Where the grabbed edges of `start` go when the pointer has travelled `(dx, dy)`.
@@ -13972,7 +14056,7 @@ fn panel_rect_of_with(
 /// like [`work_area_of`] and [`layer_under`] beside it, and for the same reason: building a
 /// [`KuidApp`] needs a window, a display and a tokio runtime, so a rule left inside the event
 /// arm is a rule nothing can state. The caller does the two things that need `self` —
-/// [`KuidApp::place_layer`] and [`KuidApp::refit_maximised`].
+/// [`KuidApp::place_layer`] and [`KuidApp::refit_windows`].
 ///
 /// `None` means *nothing to do*, and it covers three cases that are one sentence: the handle
 /// names no layer, or names a layer that is not a `Panel`, or names a panel that is already
@@ -16200,7 +16284,7 @@ fn apply_resize_in(
     let rect = resized_rect(start, edges, by.x, by.y, work);
     (
         true,
-        place_layer_in(layers, idx, rect, scale, theme, contrast),
+        place_layer_in(layers, idx, rect, work, scale, theme, contrast),
     )
 }
 
@@ -17253,10 +17337,13 @@ impl KuidApp {
             return;
         }
         let scale = self.desktop_scale();
+        let (desk_w, desk_h) = self.desktop_size();
+        let work = work_area_of(&self.composited, desk_w, desk_h);
         let told = place_layer_in(
             &mut self.composited,
             idx,
             rect,
+            work,
             scale,
             self.theme,
             self.contrast,
@@ -17268,6 +17355,7 @@ impl KuidApp {
     /// **Send the guest the size [`place_layer_in`] answered**, when it answered one.
     ///
     /// The one send for every caller of `place_layer_in` — [`Self::place_layer`],
+    /// [`Self::refit_windows`] through [`refit_windows_in`],
     /// [`Self::maximise_layer_at`] through [`maximise_layer_in`],
     /// [`Self::apply_pending_resize`] through [`apply_resize_in`], and [`Self::end_drag`]
     /// through [`end_drag_in`]. That function's
@@ -17409,11 +17497,10 @@ impl KuidApp {
     /// Apply a surface patch (0x01 full-HTML replace / 0x02 dioxus mutation batch)
     /// to a composited layer's document, then repaint the desktop. (compositor/05)
     fn apply_layer_patch(&mut self, handle: SurfaceHandle, patch: &[u8]) {
-        let scale = self.desktop_scale();
+        let (scale, now) = (self.desktop_scale(), self.clock());
         let Some(layer) = self.composited.iter_mut().find(|l| l.handle == handle) else {
             return;
         };
-        let content = layer.content_rect();
         // **A commit is the definition of "changed".** Both patch kinds edit the document
         // the recording was taken from, so the recording is dropped here rather than at each
         // arm — a new arm that forgot would leave a layer painting last second's picture
@@ -17428,7 +17515,10 @@ impl KuidApp {
                 // undid the sizing `open` had got right: the guest was laid out `CHROME_H`
                 // too tall and painted `CHROME_H` past the frame's bottom edge, under the
                 // bar's own promise that the boundary is always visible.
-                layer.doc = document_at(&html, viewport_of(content, scale), scale);
+                let pointer = self
+                    .desktop_pointer
+                    .filter(|_| self.pointer_in == Some(handle));
+                replace_document(layer, &html, scale, now, pointer);
                 self.surfaces.remove(&handle);
             }
             Some(0x02) => match serde_json::from_slice::<mutation::MutationBatch>(&patch[1..]) {
@@ -17776,7 +17866,8 @@ impl KuidApp {
     /// Re-place everything whose geometry is a function of the output's size.
     ///
     /// A panel is anchored to an edge of the output, so a resize moves it; a maximised
-    /// window fills the work area, so it moves with the bands. Called when the desktop
+    /// window fills the work area, so it moves with the bands; and any other window that would
+    /// be left out of reach is brought back. Called when the desktop
     /// window resizes, which is the only thing that changes the output here.
     ///
     /// Without it a dock stays where the bottom edge *used to be*, which is the shape of
@@ -17810,28 +17901,24 @@ impl KuidApp {
         for (idx, rect) in panels {
             self.place_layer(idx, rect);
         }
-        self.refit_maximised(desk_w, desk_h);
+        self.refit_windows();
     }
 
-    /// Put every maximised window back in the work area.
+    /// Put every window where the work area now has it ([`refit_windows_in`]).
     ///
     /// Its own function because two things move a band: the output resizing, and a panel
     /// asking for a new size ([`KuidEvent::Resize`]). A maximised window that followed only
     /// the first would be left overlapping a dock that had just grown.
-    fn refit_maximised(&mut self, desk_w: f64, desk_h: f64) {
+    fn refit_windows(&mut self) {
         // First, so a resize still waiting for its frame cannot undo what this places.
         self.apply_pending_resize();
-        let full = work_area_of(&self.composited, desk_w, desk_h);
-        let maximised: Vec<usize> = self
-            .composited
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.restore.is_some())
-            .map(|(i, _)| i)
-            .collect();
-        for idx in maximised {
-            self.place_layer(idx, full);
+        let desk = self.desktop_size();
+        let scale = self.desktop_scale();
+        let told = refit_windows_in(&mut self.composited, desk, scale, self.theme, self.contrast);
+        for size in told {
+            self.tell_the_guest_its_size(Some(size));
         }
+        self.request_desktop_redraw();
     }
 
     /// What the pointer is over: the frame control to light, and the cursor to show
@@ -19071,7 +19158,7 @@ impl KuidApp {
                 };
                 self.place_layer(idx, rect);
                 // The band moved, so the work area did.
-                self.refit_maximised(desk_w, desk_h);
+                self.refit_windows();
             }
             // **What the window is about, in the host's chrome.** The bar is rebuilt
             // rather than edited, so [`chrome_html`] stays the one description of the
@@ -22989,6 +23076,11 @@ pub(crate) mod through_blitz {
                 blitz_traits::shell::ColorScheme::Dark,
             ));
         doc.inner_mut().resolve(0.0);
+        pixels(&mut doc, (w, h))
+    }
+
+    /// A document that is laid out, as pixels.
+    pub(crate) fn pixels(doc: &mut dyn blitz_dom::Document, (w, h): (u32, u32)) -> Vec<u8> {
         let mut r = VelloCpuImageRenderer::new(w, h);
         let mut buf = vec![0u8; (w * h * 4) as usize];
         r.render(
@@ -25315,19 +25407,140 @@ mod chrome_tests {
     /// The half that is easy to lose is the second: a maximise that kept "was maximised" as
     /// a flag has nothing to go back to, because the old rect is not derivable from anything
     /// on screen once the window is filling it.
+    ///
+    /// **And the contents go with the window, both ways, in the next frame.** They stayed at
+    /// the old size until some input drew them again, and the guest was never told, because
+    /// the rect was changed before the placing that compares the two sizes.
     #[test]
     fn maximise_takes_the_content_area_and_restores_to_where_it_was() {
-        let mut layer = layer("a", true);
+        let layer = layer("a", true);
         let was = layer.rect;
         let full = work_area_of(&[], 1440.0, 900.0);
 
-        assert_eq!(toggle_maximise(&mut layer, full), full);
-        assert_eq!(layer.rect, full);
-        assert_eq!(layer.restore, Some(was), "it remembers where it came from");
+        let handle = layer.handle;
+        let mut layers = vec![layer];
+        // One press of the control, with the pictures the last frame drew.
+        let press = |layers: &mut Vec<CompositedLayer>| {
+            layers[0].guest_raster.assume_drawn();
+            layers[0].chrome_raster.assume_drawn();
+            maximise_layer_in(
+                layers,
+                &mut Vec::new(),
+                0,
+                full,
+                Motion::Full,
+                1.0,
+                Theme::Dark,
+                Contrast::Standard,
+            )
+        };
+        // The contents are the window's size in the frame that comes next, and drawn in it.
+        let follows = |layer: &CompositedLayer, told: Option<(SurfaceHandle, u32, u32)>| {
+            let size = viewport_of(layer.content_rect(), 1.0);
+            assert_eq!(told, Some((handle, size.0, size.1)), "the guest is told");
+            assert_eq!(layer.doc.inner().viewport().window_size, size, "laid out");
+            assert!(layer.guest_raster.is_stale(), "and drawn again");
+            assert!(layer.chrome_raster.is_stale(), "with its bar");
+        };
 
-        assert_eq!(toggle_maximise(&mut layer, full), was);
-        assert_eq!(layer.rect, was);
-        assert_eq!(layer.restore, None, "and forgets once it is back");
+        let told = press(&mut layers);
+        assert_eq!(layers[0].rect, full);
+        assert_eq!(layers[0].restore, Some(was), "it remembers its old place");
+        follows(&layers[0], told);
+
+        let told = press(&mut layers);
+        assert_eq!(layers[0].rect, was);
+        assert_eq!(layers[0].restore, None, "and forgets once it is back");
+        follows(&layers[0], told);
+    }
+
+    /// **The pixels too**: the frame after a maximise holds the guest at the new size.
+    #[cfg(not(feature = "kuid-gpu"))]
+    #[test]
+    fn the_frame_after_a_maximise_draws_the_contents_at_the_new_size() {
+        let mut layers = vec![layer("a", true)];
+        let draw = |layer: &mut CompositedLayer| {
+            draw_guest(layer, &mut SurfaceGpu::new(), 1.0, 0.0, None);
+            let image = layer.guest_raster.image().unwrap();
+            (image.width, image.height)
+        };
+        let small = viewport_of(layers[0].content_rect(), 1.0);
+        resize_document(layers[0].doc.as_mut(), small, 1.0);
+        assert_eq!(draw(&mut layers[0]), small);
+        let full = work_area_of(&[], 1440.0, 900.0);
+        for size in [viewport_of(content_rect_of(full), 1.0), small] {
+            let _ = maximise_layer_in(
+                &mut layers,
+                &mut Vec::new(),
+                0,
+                full,
+                Motion::Full,
+                1.0,
+                Theme::Dark,
+                Contrast::Standard,
+            );
+            assert_eq!(draw(&mut layers[0]), size);
+        }
+    }
+
+    /// **Enough of a window's title bar to hold it by stays inside Kotton's window** when
+    /// that gets smaller, and when a window goes back to a place that is no longer there. A
+    /// window that is within reach is not moved, a maximised one follows the work area, and
+    /// none of them changes size for being moved.
+    #[test]
+    fn a_window_stays_within_reach_when_kottons_window_shrinks() {
+        let at = |name, x: f64, y: f64| {
+            let rect = kurbo::Rect::from_origin_size((x, y), (400.0, 300.0));
+            layer_at(name, SurfaceRole::Window, None, rect, false)
+        };
+        let desk = (800.0, 600.0);
+        let mut layers = vec![
+            at("right", 1000.0, 100.0),
+            at("below", 100.0, 700.0),
+            at("near", 200.0, 150.0),
+            at("minimised", 1300.0, 800.0),
+            at("maximised", 1000.0, 700.0),
+        ];
+        layers[3].minimised = true;
+        let work = work_area_of(&layers, desk.0, desk.1);
+        let handle = layers[4].handle;
+        let was = layers[4].rect;
+        let maximise = |layers: &mut Vec<CompositedLayer>, full| {
+            maximise_layer_in(
+                layers,
+                &mut Vec::new(),
+                4,
+                full,
+                Motion::Full,
+                1.0,
+                Theme::Dark,
+                Contrast::Standard,
+            )
+        };
+        let _ = maximise(&mut layers, kurbo::Rect::new(0.0, 0.0, 1440.0, 900.0));
+
+        let told = refit_windows_in(&mut layers, desk, 1.0, Theme::Dark, Contrast::Standard);
+        let content = content_rect_of(work);
+        let size = (content.width() as u32, content.height() as u32);
+        assert_eq!(told, [(handle, size.0, size.1)], "only what changed size");
+        assert_eq!(layers[4].rect, work);
+        assert_eq!(layers[2].rect.origin(), kurbo::Point::new(200.0, 150.0));
+
+        // And back, to a place that is outside by now.
+        let _ = maximise(&mut layers, work);
+        assert_ne!(layers[4].rect, was);
+        for layer in &layers {
+            assert_eq!(layer.rect.size(), was.size(), "{}", layer.name);
+            let bar = kurbo::Rect::new(
+                layer.rect.x0,
+                layer.rect.y0,
+                layer.rect.x1,
+                layer.rect.y0 + CHROME_H,
+            );
+            let seen = bar.intersect(work);
+            assert!(seen.width() >= GRABBABLE_W, "{}: {bar:?}", layer.name);
+            assert_eq!(seen.height(), CHROME_H, "{}: {bar:?}", layer.name);
+        }
     }
 
     /// **The work-area rule** (RFC-0087 stage 3c): each panel reserves a band, and what is
@@ -29709,8 +29922,9 @@ mod layer_scrolling {
 mod pointer_moves_into_layers {
     use super::chrome_tests::layer_at;
     use super::{
-        document_at, frame_cue, move_pointer_over_layers, viewport_of, wear_desktop_shell,
-        CompositedLayer, CursorSurface, DesktopCursor, ShellCursor, SurfaceRole,
+        document_at, frame_cue, move_pointer_over_layers, replace_document, viewport_of,
+        wear_desktop_shell, CompositedLayer, CursorSurface, DesktopCursor, ShellCursor,
+        SurfaceRole,
     };
     use kurbo::{Point, Rect};
     use std::cell::Cell;
@@ -29990,6 +30204,20 @@ mod pointer_moves_into_layers {
             Vec::<&str>::new(),
             "the dock item stayed lit after the pointer left"
         );
+    }
+
+    /// **A document that replaces the one under a still pointer is lit where that one was**, so
+    /// a dock drawn again after a click does not go dark under it. One the pointer is not in
+    /// is lit nowhere.
+    #[test]
+    fn a_commit_under_a_still_pointer_keeps_the_hover() {
+        let mut layers = desk();
+        let at = Point::new(150.0, 730.0);
+        move_pointer_over_layers(&mut layers, None, at);
+        replace_document(&mut layers[DOCK], DOCK_HTML, SCALE, 0.0, Some(at));
+        assert_eq!(dock_lit(&layers), vec!["contacts"]);
+        replace_document(&mut layers[DOCK], DOCK_HTML, SCALE, 0.0, None);
+        assert_eq!(dock_lit(&layers), Vec::<&str>::new());
     }
 
     /// Leaving one layer for another unlights the first: at no point are two layers lit.

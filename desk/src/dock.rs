@@ -2,7 +2,11 @@
 //! What the dock answers to: a press and a release on the same part of it.
 
 use super::tokens::Theme;
-use super::view::{files_rect, half_rect, Rect};
+use super::view::{files_rect, half_rect, Files, Rect};
+
+/// What Files is called where the contract lists the open windows: the name in its manifest,
+/// as the person approved it. The list has no app's id.
+const FILES_NAME: &str = "Files";
 
 /// A part of the dock that does something when it is clicked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +27,7 @@ pub enum Click {
 #[derive(Debug, Default)]
 pub struct Dock {
     theme: Theme,
+    files: Files,
     /// The part a press landed on, until it is let go.
     pressed: Option<Part>,
 }
@@ -30,6 +35,20 @@ pub struct Dock {
 impl Dock {
     pub fn theme(&self) -> Theme {
         self.theme
+    }
+
+    pub fn files(&self) -> Files {
+        self.files
+    }
+
+    /// Take the names of the apps with an open window, minimised or not, one for each window.
+    /// Answers whether the dock is drawn differently for it.
+    pub fn windows<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) -> bool {
+        let files = match names.into_iter().any(|name| name == FILES_NAME) {
+            true => Files::Open,
+            false => Files::Closed,
+        };
+        std::mem::replace(&mut self.files, files) != files
     }
 
     pub fn press(&mut self, x: f32, y: f32) {

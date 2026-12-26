@@ -11,6 +11,14 @@ pub enum Motion {
     Reduced,
 }
 
+/// Whether Files has a window, minimised or not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Files {
+    #[default]
+    Closed,
+    Open,
+}
+
 /// Whose desk it is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Person {
@@ -116,7 +124,7 @@ pub fn desk_html(theme: Theme, motion: Motion) -> String {
 }
 
 /// The dock: the switch between light and dark, Files, and the person's spot.
-pub fn dock_html(theme: Theme, person: &Person) -> String {
+pub fn dock_html(theme: Theme, person: &Person, files: Files) -> String {
     let half = |of: Theme, word: &str| {
         let on = of == theme;
         format!(
@@ -139,12 +147,19 @@ pub fn dock_html(theme: Theme, person: &Person) -> String {
             escaped(&person.shown()),
         )
     };
+    let (label, mark) = match files {
+        Files::Closed => ("Files", ""),
+        Files::Open => (
+            "Files, open",
+            "<div class=\"mark\" id=\"files-mark\"></div>",
+        ),
+    };
     let body = format!(
         "<div class=\"dock\"><div class=\"switch\" role=\"radiogroup\" aria-label=\"Theme\">\
          {}{}</div><div class=\"rule\"></div>\
-         <div class=\"app\" id=\"files\" role=\"button\" aria-label=\"Files\">\
+         <div class=\"app\" id=\"files\" role=\"button\" aria-label=\"{label}\">\
          <div class=\"tile\" id=\"files-tile\">{}</div>\
-         <div class=\"name\" id=\"files-word\">Files</div></div>\
+         <div class=\"name\" id=\"files-word\">Files</div>{mark}</div>\
          <div class=\"rule\"></div>{spot}</div>",
         half(Theme::Light, "Light"),
         half(Theme::Dark, "Dark"),
@@ -162,15 +177,20 @@ display:flex;align-items:center;gap:var(--gap);\
 border:var(--hair) solid var(--edge);border-radius:var(--dock-radius);\
 font-family:var(--face);white-space:nowrap}
 .switch{display:flex;flex-shrink:0}
-.half{width:var(--half-width);height:var(--half-height);border-radius:var(--half-radius);\
+.half{box-sizing:border-box;width:var(--half-width);height:var(--half-height);border-radius:var(--half-radius);\
 display:flex;align-items:center;justify-content:center;cursor:pointer;\
 font-size:var(--word-size);font-weight:var(--name-weight);color:var(--quiet)}
+.half:hover{border:var(--ring) solid var(--quiet)}
 .on{background:var(--chosen);color:var(--chosen-ink);cursor:default}
+.on:hover{border:0}
 .rule{flex-shrink:0;width:var(--hair);height:var(--rule-height);background:var(--rule)}
-.app{display:flex;align-items:center;gap:var(--gap);flex-shrink:0;cursor:pointer}
+.app{position:relative;display:flex;align-items:center;gap:var(--gap);flex-shrink:0;cursor:pointer}
 .app .name{width:var(--files-word)}
 .tile{flex-shrink:0;width:var(--tile);height:var(--tile);border-radius:var(--tile-radius);\
 background:var(--files);display:flex;align-items:center;justify-content:center}
+.app:hover .tile{box-shadow:0 0 0 var(--ring) var(--quiet)}
+.mark{position:absolute;left:var(--mark-left);top:var(--mark-top);\
+width:var(--mark);height:var(--mark);border-radius:var(--mark-radius);background:var(--ink)}
 .person{display:flex;align-items:center;gap:var(--gap);cursor:default}
 .spot{box-sizing:border-box;flex-shrink:0;width:var(--spot);height:var(--spot);\
 border:var(--spot-ring) solid var(--quiet);border-radius:var(--spot-radius);\
