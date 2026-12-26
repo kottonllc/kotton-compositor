@@ -12966,7 +12966,7 @@ struct PointerMoveRoute {
 /// case is [`pointer_left_layer`] on its own, in `window_event`.
 ///
 /// **Nothing crosses to a guest.** The hover is applied to the layer's document, which is
-/// this process's copy, by blitz's own hit test at content-local coordinates. No
+/// this process's copy, by [`drawn::hover`] at content-local coordinates. No
 /// `InputEventPayload` is built: a guest learns that a pointer is idling over it from no
 /// message, and a position outside its content rect never reaches its document at all —
 /// the pick above is what decides whose document is asked, and only that one is. That is
