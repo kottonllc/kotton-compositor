@@ -45,11 +45,13 @@ fail() {
 # machine that is busy with something else. A wait ends as soon as what it is for is there.
 tries=600
 
-# Starts kuid with this script holding the daemon's end of its input, on descriptor 3.
+# Starts kuid with this script holding the daemon's end of its input, on descriptor 3. kuid is
+# handed an end of two pipes besides, which no program it starts may have.
 start() {
     rm -f "$work/in"
     mkfifo "$work/in"
-    WAYLAND_DISPLAY='' KUID_RASTER_LOG=1 "$kuid" < "$work/in" > "$work/out" 2> "$work/err" &
+    WAYLAND_DISPLAY='' KUID_RASTER_LOG=1 "$kuid" < "$work/in" > "$work/out" 2> "$work/err" \
+        142< <(:) 143> >(cat > /dev/null) &
     pid=$!
     exec 3> "$work/in"
 }
@@ -243,6 +245,7 @@ cat > "$work/bin/zenity" << 'EOF'
 set -eu
 cd "${KUID_WINDOW_WORK:?}"
 echo "$@" >> dialogs
+env | grep '^KOTTON_' >> kottons || true
 until [ -e ends ]; do sleep 0.1; done
 mv ends ended
 cat ended
@@ -401,6 +404,7 @@ done
 ! grep -qE '^(KOTTON|KUID)_' "$given" || fail "the program was given a variable of Kotton's"
 leaves "with file dialogs opened and ended"
 [ "$(wc -l < "$work/dialogs")" -eq 3 ] || fail "a dialog was opened that was not to be"
+[ ! -s "$work/kottons" ] || fail "a dialog was given a variable of Kotton's"
 ! grep -qE 'a\.pdf|letter' "$work/dialogs" || fail "a dialog was given the name of a file"
 ! grep -qE 'a\.pdf|letter' "$work/err" || fail "the log holds the name of a file"
 ! grep -qE 'none here|secret|unknown\.kind' "$work/err" || fail "the log holds a file that was opened outside"

@@ -72,21 +72,10 @@ const OPENER: &str = if cfg!(target_os = "macos") {
 #[cfg(unix)]
 const SAYS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Whether `name` is an environment variable of Kotton's.
-#[cfg(unix)]
-fn is_kottons(name: &std::ffi::OsStr) -> bool {
-    let name = name.as_encoded_bytes();
-    [
-        "KOTTON_", "KUID_", "KUSERD_", "KVAULTD_", "KSYNCD_", "KQUICD_",
-    ]
-    .iter()
-    .any(|ours| name.starts_with(ours.as_bytes()))
-}
-
 /// The call that opens the file at `path`, from a process with the environment variables `named`.
 /// Its three standard streams are the null device, so it holds no end of the daemon's channel or of
-/// the log. It has a process group of its own, so what is sent to `kuid`'s does not end it. Every
-/// other descriptor of `kuid`'s is opened to close at a start.
+/// the log. It has a process group of its own, so what is sent to `kuid`'s does not end it. No
+/// other descriptor of `kuid`'s outlives the start ([`crate::handed`]).
 #[cfg(unix)]
 fn opening(path: &Path, named: impl Iterator<Item = std::ffi::OsString>) -> std::process::Command {
     use std::os::unix::process::CommandExt as _;
@@ -98,7 +87,7 @@ fn opening(path: &Path, named: impl Iterator<Item = std::ffi::OsString>) -> std:
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    for ours in named.filter(|name| is_kottons(name)) {
+    for ours in named.filter(|name| crate::handed::is_kottons(name)) {
         opening.env_remove(ours);
     }
     opening

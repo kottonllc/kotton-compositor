@@ -560,7 +560,7 @@ impl Note {
             About::Outside(_) => {
                 let body = "<div class=\"kept\">A readable copy will be on this computer, outside \
                             Kotton, while it is open. Kotton removes it when you are done, when \
-                            you lock and when Kotton quits.</div>";
+                            you lock or when Kotton quits, or as soon after as it can.</div>";
                 (body.to_owned(), "Open")
             }
         };
@@ -987,7 +987,8 @@ mod tests {
             said(".kept"),
             [
                 "A readable copy will be on this computer, outside Kotton, while it is open. \
-              Kotton removes it when you are done, when you lock and when Kotton quits."
+              Kotton removes it when you are done, when you lock or when Kotton quits, or as soon after \
+              as it can."
             ]
         );
         assert_eq!(said(".act"), ["Cancel", "Open"]);

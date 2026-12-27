@@ -132,10 +132,17 @@ nothing is answered. Neither the file's name nor its place is in a log, and `kui
 | macOS | `/usr/bin/open` |
 | Windows | `ShellExecuteW`, by the verb `open` |
 
-On Linux and macOS that program has the null device for its three standard streams, a process group
-of its own, and none of Kotton's environment variables. One that ends with a failure within five
-seconds is `NoProgram`, and one still running then has the file. On Windows the call starts the
-program with `kuid`'s environment and hands it no handle of `kuid`'s, as Microsoft documents it.
+On Linux and macOS that program has the null device for its three standard streams, and a process
+group of its own. One that ends with a failure within five seconds is `NoProgram`, and one still
+running then has the file. On Windows the call takes no handle to give the program; this was not run
+on Windows.
+
+As `kuid` starts, on every computer, it takes every environment variable of Kotton's out of its own
+environment but those that begin `KUID_`, so no program it starts is given one. The `KUID_` ones are
+its own: whether the window draws a frame, and three switches for its log. It reads them later and
+keeps them. On Linux and macOS the program that opens a file is not given those either; on Windows
+it is. On Linux and macOS, any descriptor `kuid` was itself started with beyond the standard three
+is marked then too, and closes in every program `kuid` starts.
 
 ## Build
 

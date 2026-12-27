@@ -61,6 +61,8 @@ mod field;
 #[cfg(any(feature = "kuid-desktop", test))]
 mod fonts;
 #[cfg(feature = "kuid-desktop")]
+mod handed;
+#[cfg(feature = "kuid-desktop")]
 mod mutation;
 #[cfg(feature = "kuid-desktop")]
 mod outside;
@@ -180,6 +182,8 @@ fn wants_client_decorations() -> bool {
 /// The status it ends with is [`Leaving`]'s.
 #[cfg(feature = "kuid-desktop")]
 fn main() -> io::Result<std::process::ExitCode> {
+    // Before there is another thread: the environment is the whole process's.
+    handed::keep_from_programs();
     start_logging();
     // `DEC-0076`, and the first thing this process does after it can speak. Nothing has
     // been created yet — no event loop, no window, no surface, no tokio runtime — so a
