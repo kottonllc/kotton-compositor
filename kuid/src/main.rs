@@ -13078,6 +13078,19 @@ fn wheel_into_layer(doc: &mut dyn blitz_dom::Document, lx: f32, ly: f32, dx: f64
     }));
 }
 
+/// A wheel step in pixels.
+///
+/// Lines, the way blitz's own wheel handling reads them: one line is 20 CSS pixels
+/// (`blitz_dom`'s `handle_wheel`), and using the same number here means a wheel over a layer and
+/// a wheel over the shell move by the same amount.
+#[cfg(feature = "kuid-desktop")]
+fn wheel_pixels(delta: &winit::event::MouseScrollDelta) -> (f64, f64) {
+    match delta {
+        winit::event::MouseScrollDelta::LineDelta(x, y) => (*x as f64 * 20.0, *y as f64 * 20.0),
+        winit::event::MouseScrollDelta::PixelDelta(pos) => (pos.x, pos.y),
+    }
+}
+
 /// What one pointer move over the desktop did among the composited layers.
 #[cfg(feature = "kuid-desktop")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15230,11 +15243,13 @@ fn place_note<'p>(
         None if desktop == Some(picking.handle) => work,
         None => return None,
     };
-    Some((picking.note.as_mut()?, pick::Note::rect(over, work)))
+    let note = picking.note.as_mut()?;
+    let rect = note.rect(over, work);
+    Some((note, rect))
 }
 
 /// Lay out and draw the note into its own buffer, if what is there is not it. Returns whether it
-/// did.
+/// did. One that was scrolled is drawn again until its scrollbar has faded, as [`draw_guest`] does.
 #[cfg(feature = "kuid-desktop")]
 fn draw_note(
     note: &mut pick::Note,
@@ -15250,6 +15265,7 @@ fn draw_note(
         scale as f32,
         theme,
         contrast,
+        now,
     );
     let Some(doc) = note.doc.as_mut().filter(|_| note.raster.is_stale()) else {
         return false;
@@ -15260,6 +15276,9 @@ fn draw_note(
         let mut inner = doc.inner_mut();
         blitz_paint::paint_scene(scene, &mut inner, scale, w, h, 0, 0);
     });
+    if doc.inner().is_animating() {
+        note.raster.invalidate();
+    }
     true
 }
 
@@ -17975,6 +17994,50 @@ impl KuidApp {
         true
     }
 
+    /// Scroll the names on the card an open file dialog has ([`pick::Note`]), and say whether the
+    /// event is spent: a wheel over the card, or a key that scrolls while it has more names than it
+    /// shows. No app is told of either. The card is drawn over every window, so it is asked first.
+    fn note_takes(&mut self, event: &winit::event::WindowEvent) -> bool {
+        use winit::event::WindowEvent;
+        if self.picking.is_none() {
+            return false;
+        }
+        let scale = self.desktop_scale() as f64;
+        let desk = self.desktop_size();
+        let layers = match self.own_ground {
+            Some(_) => &[][..],
+            None => &self.composited[..],
+        };
+        let placed = self.picking.as_mut();
+        let Some((note, rect)) = placed.and_then(|p| place_note(p, layers, self.desktop, desk))
+        else {
+            return false;
+        };
+        let took = match event {
+            WindowEvent::PointerMoved {
+                position,
+                primary: true,
+                ..
+            } => {
+                let at = kurbo::Point::new(position.x / scale, position.y / scale);
+                self.desktop_pointer = Some(at);
+                return false;
+            }
+            WindowEvent::MouseWheel { delta, .. } => self.desktop_pointer.is_some_and(|at| {
+                let on = ((at.x - rect.x0) as f32, (at.y - rect.y0) as f32);
+                note.wheel(on, wheel_pixels(delta))
+            }),
+            WindowEvent::KeyboardInput { event: ke, .. } => {
+                ke.state == winit::event::ElementState::Pressed && note.key(&ke.logical_key)
+            }
+            _ => false,
+        };
+        if took {
+            self.request_desktop_redraw();
+        }
+        took
+    }
+
     /// Scroll the focused layer if this key is one of the four that scroll.
     ///
     /// Returns whether anything moved. The caller does **not** consume the key either way —
@@ -18804,6 +18867,7 @@ impl KuidApp {
             // desk that no longer has that window.
             let desk = (w as f64 / scale, h as f64 / scale);
             let mut note_rect = None;
+            let mut note_animating = false;
             let note = self.picking.as_mut();
             if let Some((note, rect)) = note.and_then(|p| place_note(p, layers, self.desktop, desk))
             {
@@ -18811,12 +18875,13 @@ impl KuidApp {
                     rastered.push("note");
                 }
                 note_rect = Some(rect);
+                note_animating = note.doc.as_ref().is_some_and(|d| d.inner().is_animating());
             }
             // Anything still animating — in the shell or in any composited guest —
             // keeps the paced frame loop alive. A minimised guest is not painted, so its
             // animation does not hold the frame loop open.
             let shell_animating = view.doc.inner().is_animating();
-            let mut animating = shell_animating;
+            let mut animating = shell_animating || note_animating;
             for layer in layers {
                 animating |= is_drawn(layer) && layer.doc.inner().is_animating();
             }
@@ -19864,6 +19929,10 @@ impl winit::application::ApplicationHandler for KuidApp {
             }
         }
 
+        if Some(window_id) == self.desktop_window() && self.note_takes(&event) {
+            return;
+        }
+
         // Pointer input over a composited guest (compositor/05) drives that layer's
         // doc (Blitz hit-test/caret/focus on the layer), not the shell. Only the
         // desktop window hosts layers. A click that misses every layer falls through
@@ -19918,16 +19987,7 @@ impl winit::application::ApplicationHandler for KuidApp {
             // would scroll whatever is behind the window the person is pointing at.
             if let WindowEvent::MouseWheel { delta, .. } = &event {
                 if let Some(at) = self.desktop_pointer {
-                    // Lines, the way blitz's own wheel handling reads them: one line is 20
-                    // CSS pixels (`blitz_dom`'s `handle_wheel`), and using the same number
-                    // here means a wheel over a layer and a wheel over the shell move by the
-                    // same amount.
-                    let (dx, dy) = match delta {
-                        winit::event::MouseScrollDelta::LineDelta(x, y) => {
-                            (*x as f64 * 20.0, *y as f64 * 20.0)
-                        }
-                        winit::event::MouseScrollDelta::PixelDelta(pos) => (pos.x, pos.y),
-                    };
+                    let (dx, dy) = wheel_pixels(delta);
                     if self.wheel_to_layer(at.x, at.y, dx, dy) {
                         return;
                     }
@@ -31061,6 +31121,54 @@ mod a_pick_in_the_app {
         picks.raise(3, ComputerPick::SaveInto, Some(three_of(5)));
         picks.desk.close();
         assert_eq!(picks.note(), None, "the names went with the desk");
+    }
+
+    /// **A wheel over the card is the card's, and beside it the app's**, and a key that scrolls
+    /// is the card's while it has more names than it shows.
+    #[test]
+    fn the_wheel_and_the_keys_reach_the_card() {
+        use winit::event::{DeviceId, MouseScrollDelta, PointerSource, TouchPhase, WindowEvent};
+        let mut picks = Picks::new();
+        let names: Vec<String> = (1..=40).map(|n| format!("{n}.pdf")).collect();
+        let saving = CopiesAsked { count: 40, names };
+        picks.raise(1, ComputerPick::SaveInto, Some(saving));
+        let rect = picks.note().unwrap();
+        let app = &mut picks.desk.app;
+        let note = app.picking.as_mut().unwrap().note.as_mut().unwrap();
+        let (theme, contrast) = (app.theme, app.contrast);
+        draw_note(note, rect, &mut app.gpu, 1.0, theme, contrast, 0.0);
+
+        let offset = |app: &KuidApp| {
+            let note = app.picking.as_ref().unwrap().note.as_ref().unwrap();
+            let doc = note.doc.as_ref().unwrap().inner();
+            let list = doc.query_selector(".names").unwrap().unwrap();
+            doc.get_node(list).unwrap().scroll_offset().y
+        };
+        let wheel = |app: &mut KuidApp, x: f64, y: f64| {
+            let moved = WindowEvent::PointerMoved {
+                device_id: None::<DeviceId>,
+                position: (x, y).into(),
+                primary: true,
+                source: PointerSource::Mouse,
+            };
+            assert!(!app.note_takes(&moved), "a move is still the desk's");
+            app.note_takes(&WindowEvent::MouseWheel {
+                device_id: None,
+                delta: MouseScrollDelta::LineDelta(0.0, -3.0),
+                phase: TouchPhase::Moved,
+            })
+        };
+        assert!(!wheel(app, rect.x0 + 2.0, rect.center().y));
+        assert_eq!(offset(app), 0.0);
+        assert!(wheel(app, rect.center().x, rect.center().y));
+        assert_eq!(offset(app), 60.0);
+
+        picks.ends(Some(Vec::new()));
+        assert!(!wheel(
+            &mut picks.desk.app,
+            rect.center().x,
+            rect.center().y
+        ));
     }
 
     /// **A frame is drawn while a dialog is open, with the note in it, and the frame after has

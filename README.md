@@ -79,9 +79,15 @@ dialog is modal to Kotton's window, so the other apps in it wait until it ends; 
 not. One is open at a time, and a second ask is answered as not shown. What the person picks goes to
 the daemon and is in no log, and `kuid` opens none of it.
 
-The dialog's title says how many files and not which. Which ones, and that the copies will be
-ordinary files that are not sealed, is on a card `kuid` draws over the app's window until the
-dialog ends.
+The dialog's title says how many files and not which. Which ones is on a card `kuid` draws over
+the app's window until the dialog ends: how many files, every name the daemon gave, one to a line
+in the order given, and that the copies will be ordinary files that are not sealed. A long name
+wraps. Names that do not fit scroll inside the card, by the wheel over it or by Page Up, Page
+Down, Home and End, and the card says that there are more. No name is in the title or in a log.
+
+A daemon at the commit of kotton that `Cargo.toml` names gives the first three names and the count.
+One from kotton's `main` gives every name once the change that goes with this card is there. Where
+the names given are fewer than the files, the card says how many are not listed.
 
 On Windows and macOS the dialog is the system's. On Linux it is the desktop's portal, reached over
 D-Bus, and where there is none it is `zenity`, which shows a title of its own. Where Linux has
@@ -147,7 +153,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   with a window open and with none, when an answer cannot be written, and when it is sent a
   frame it cannot read. It asks the front door's five questions, holds that each is drawn, and
   answers them from the keyboard. It closes the desk under a question, and asks one after, and
-  holds that both are drawn and answered. It needs `xvfb`, `xdotool`, `x11-utils`,
+  holds that both are drawn and answered. It opens the computer's file dialogs with a script in
+  their place, and scrolls a long list of names. It needs `xvfb`, `xdotool`, `x11-utils`,
   `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
 - `just desk` runs the desk's checks. It is not part of `just lint`; GitHub's `lint` job runs
   both. It checks formatting, clippy for the component and for
@@ -177,7 +184,11 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 ## Not built yet
 
 - Nothing on the unlock card leads to a recovery sheet or to a new identity.
-- A card does not scroll. The window asks to be no smaller than 520 by 660, which holds the
+- A list of names longer than its card may not scroll until the computer's dialog ends. On Windows
+  the dialog turns off the window it is over, which then gets no wheel and no key. How macOS and
+  each Linux portal treat that window has not been tried. Over `zenity` the list scrolls. The
+  card is as tall as the desk allows, so that the list is as whole as it can be.
+- A question's card does not scroll. The window asks to be no smaller than 520 by 660, which holds the
   tallest card, the recovery words. A display or a window manager that gives it less cuts a card
   off.
 - The dock opens Files and no other app: the contract has no call that says what is installed.

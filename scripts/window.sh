@@ -13,7 +13,8 @@
 # desk under a question and asks another after, and holds that both are drawn and answered, and
 # that an app's window over the desk that opened again is drawn.
 # A seventh asks for the computer's file dialogs, with a script in the dialog's place, and holds that
-# the daemon is told what the script picks, and that the window goes on drawing until then.
+# the daemon is told what the script picks, that the window goes on drawing until then, and that
+# a list of names too long for its card scrolls.
 # No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
@@ -298,9 +299,22 @@ ask "{\"PickRaise\":{\"id\":3,$app,\"pick\":\"Files\"}}"
 picks 3 "/picked here/a|/picked here/b" '"shown":true,"paths":["/picked here/a","/picked here/b"],"dropped":0'
 ask "{\"PickRaise\":{\"id\":4,$app,\"pick\":\"Files\"}}"
 picks 4 "" '"shown":true,"paths":[],"dropped":0'
+# A list too long for the card scrolls under the wheel, with the dialog open. The card is drawn
+# again for that and for nothing else here.
+names="$(seq -s, -f '"letter %.0f.pdf"' 40)"
+drawn="$(grep -c 'raster:.* note' "$work/err")"
+ask "{\"PickRaise\":{\"id\":5,$app,\"pick\":\"SaveInto\",\"count\":40,\"names\":[$names]}}"
+draws note "$((drawn + 1))"
+shows="$(xdotool search --name "kuid window check")"
+eval "$(xdotool getwindowgeometry --shell "$shows" | grep -E '^(WIDTH|HEIGHT)=[0-9]+$')"
+xdotool mousemove --window "$shows" "$((WIDTH / 2))" "$((HEIGHT / 2))" click 5
+draws note "$((drawn + 2))"
+picks 5 "" '"shown":true,"paths":[],"dropped":0'
 leaves "with file dialogs opened and ended"
-[ "$(wc -l < "$work/dialogs")" -eq 3 ] || fail "a dialog was opened that was not to be"
-! grep -qF 'a.pdf' "$work/dialogs" || fail "a dialog was given the name of a file"
+[ "$(wc -l < "$work/dialogs")" -eq 4 ] || fail "a dialog was opened that was not to be"
+! grep -qE 'a\.pdf|letter' "$work/dialogs" || fail "a dialog was given the name of a file"
+! grep -qE 'a\.pdf|letter' "$work/err" || fail "the log holds the name of a file"
 ! grep -qF 'picked here' "$work/err" || fail "the log holds what was picked"
 ! grep -q 'zenity' "$work/err" || fail "the log holds a line of the dialogs' library"
-echo "window: three file dialogs were answered with what was picked"
+echo "window: a long list of names scrolled under the wheel"
+echo "window: four file dialogs were answered with what was picked"
