@@ -74,9 +74,10 @@ asks them.
 ## The computer's file dialogs
 
 When the daemon asks, `kuid` opens one of the computer's own dialogs over its window: to pick files
-to bring in, or one folder to save copies into. The window goes on drawing while it is open. One is
-open at a time, and a second ask is answered as not shown. What the person picks goes to the daemon
-and is in no log, and `kuid` opens none of it.
+to bring in, or one folder to save copies into. The window goes on drawing while it is open. The
+dialog is modal to Kotton's window, so the other apps in it wait until it ends; `zenity`, below, is
+not. One is open at a time, and a second ask is answered as not shown. What the person picks goes to
+the daemon and is in no log, and `kuid` opens none of it.
 
 The dialog's title says how many files and not which. Which ones, and that the copies will be
 ordinary files that are not sealed, is on a card `kuid` draws over the app's window until the
@@ -85,7 +86,8 @@ dialog ends.
 On Windows and macOS the dialog is the system's. On Linux it is the desktop's portal, reached over
 D-Bus, and where there is none it is `zenity`, which shows a title of its own. Where Linux has
 neither, an ask for files is answered as not shown, and an ask for a folder as closed with nothing
-picked, since the library `kuid` uses does not tell those two apart.
+picked. On Windows and macOS a dialog that fails to open is answered as closed too, for files and
+for a folder. The library `kuid` uses gives the same answer for both.
 
 ## Build
 

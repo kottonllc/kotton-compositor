@@ -12,7 +12,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
-use kotton_wire::kuid_ipc::{ComputerPick, CopiesAsked};
+use kotton_wire::kuid_ipc::{CompositorEvent, ComputerPick, CopiesAsked};
 
 use crate::{escaped, Contrast, SurfaceBuffer, Theme, TOKENS_CSS};
 
@@ -91,12 +91,11 @@ pub(crate) fn title(pick: ComputerPick, saving: Option<&CopiesAsked>) -> Option<
     }
 }
 
-/// What the daemon is told of a dialog.
-#[derive(Clone, PartialEq, Eq)]
+/// What the daemon is told of a dialog. Only this module can name a path in it.
 pub(crate) struct Picked {
-    pub(crate) shown: bool,
-    pub(crate) paths: Vec<String>,
-    pub(crate) dropped: u32,
+    shown: bool,
+    paths: Vec<String>,
+    dropped: u32,
 }
 
 /// The paths are counted and not printed.
@@ -135,6 +134,16 @@ impl Picked {
             shown: true,
             dropped: (all - paths.len()) as u32,
             paths,
+        }
+    }
+
+    /// The event that tells the daemon, for dialog `id`.
+    pub(crate) fn told(self, id: u64) -> CompositorEvent {
+        CompositorEvent::Picked {
+            id,
+            shown: self.shown,
+            paths: self.paths,
+            dropped: self.dropped,
         }
     }
 }

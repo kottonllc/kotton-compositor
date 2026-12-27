@@ -115,22 +115,32 @@ fn log_filter() -> EnvFilter {
         // logging itself is a real cost during interaction).
         .add_directive("vello_common=off".parse().expect("valid directive"))
         .add_directive("vello_cpu=off".parse().expect("valid directive"))
-        // The file dialogs' crate logs a pick it cannot read, and a pick is in no log.
-        .add_directive("rfd=off".parse().expect("valid directive"))
+}
+
+/// Carry what the libraries log into this process's own, but for the file dialogs': that crate
+/// logs a pick it cannot read, and a pick is in no log. Its lines are dropped before
+/// [`log_filter`] is asked, so nothing in `RUST_LOG` brings them back.
+fn carry_library_logs() -> Result<(), tracing_log::log::SetLoggerError> {
+    tracing_log::LogTracer::builder().ignore_crate("rfd").init()
+}
+
+/// Log to stderr, not stdout: stdout is the surface channel's wire (kuserd passes one socketpair
+/// end as both our standard streams), so a log line on it would be a corrupt frame.
+fn start_logging() {
+    let subscriber = fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(log_filter())
+        .with_target(false)
+        .finish();
+    // Not the builder's own `init`, which carries every library's lines.
+    tracing::subscriber::set_global_default(subscriber).expect("the first to log");
+    carry_library_logs().expect("the first to carry logs");
 }
 
 /// This build shows no window.
 #[cfg(not(feature = "kuid-desktop"))]
 fn main() {
-    // stderr, not stdout: stdout is the surface channel's wire now (kuserd
-    // passes one socketpair end as both our standard streams), so a log line on
-    // stdout would be a corrupt frame.
-    fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(log_filter())
-        .with_target(false)
-        .init();
-    tracing_log::LogTracer::init().ok();
+    start_logging();
     std::process::exit(NO_WINDOW_HERE.into());
 }
 
@@ -168,15 +178,7 @@ fn wants_client_decorations() -> bool {
 /// The status it ends with is [`Leaving`]'s.
 #[cfg(feature = "kuid-desktop")]
 fn main() -> io::Result<std::process::ExitCode> {
-    // stderr, not stdout: stdout is the surface channel's wire now (kuserd
-    // passes one socketpair end as both our standard streams), so a log line on
-    // stdout would be a corrupt frame.
-    fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(log_filter())
-        .with_target(false)
-        .init();
-    tracing_log::LogTracer::init().ok();
+    start_logging();
     // `DEC-0076`, and the first thing this process does after it can speak. Nothing has
     // been created yet — no event loop, no window, no surface, no tokio runtime — so a
     // machine that cannot render the window leaves with one line and an exit code the
@@ -458,12 +460,7 @@ async fn forward_events(
             BackgroundMsg::PromptAnswered { id, answer } => {
                 CompositorEvent::PromptAnswered { id, answer }
             }
-            BackgroundMsg::Picked { id, picked } => CompositorEvent::Picked {
-                id,
-                shown: picked.shown,
-                paths: picked.paths,
-                dropped: picked.dropped,
-            },
+            BackgroundMsg::Picked { id, picked } => picked.told(id),
             BackgroundMsg::Quit => CompositorEvent::QuitRequested,
         };
         if event_tx.send(FromCompositor::Event(event)).is_err() {
@@ -31170,20 +31167,17 @@ mod a_pick_in_the_app {
         }
         let lines = Lines::default();
         let to = lines.clone();
+        // Narrower than any directive of this process's own.
+        let asked = EnvFilter::new("warn,rfd=trace,rfd::backend=trace,another=trace");
         let subscriber = fmt()
             .with_writer(move || to.clone())
-            .with_env_filter(log_filter())
+            .with_env_filter(asked)
             .finish();
+        carry_library_logs().expect("no other test carries them");
         tracing::subscriber::with_default(subscriber, || {
-            use tracing_log::log::{Level, Log as _, Record};
+            use tracing_log::log;
             for target in ["rfd::backend::xdg_desktop_portal::portal", "another"] {
-                tracing_log::LogTracer::new().log(
-                    &Record::builder()
-                        .level(Level::Error)
-                        .target(target)
-                        .args(format_args!("{target} marker"))
-                        .build(),
-                );
+                log::error!(target: target, "{target} marker");
             }
             tracing::warn!(picked = ?pick::Picked::of(Some(vec![PATHS[0].into()])), "ours");
         });

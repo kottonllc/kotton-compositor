@@ -277,6 +277,8 @@ draws() {
 app='"handle":"00000000-0000-4000-8000-000000000002"'
 export KUID_WINDOW_WORK="$work" XDG_RUNTIME_DIR="$work" PATH="$work/bin:$PATH"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$work/none"
+# The dialogs' library would say here that it turns to `zenity`, and it is not to say anything.
+export RUST_LOG="kuid=info,warn,rfd=trace,rfd::backend=trace"
 start
 ask "$open"
 ask "{\"SurfaceOpen\":{$app,\"role\":\"Window\",\"title\":\"an app\",\"edge\":null,\"width\":320,\"height\":240}}"
@@ -300,4 +302,5 @@ leaves "with file dialogs opened and ended"
 [ "$(wc -l < "$work/dialogs")" -eq 3 ] || fail "a dialog was opened that was not to be"
 ! grep -qF 'a.pdf' "$work/dialogs" || fail "a dialog was given the name of a file"
 ! grep -qF 'picked here' "$work/err" || fail "the log holds what was picked"
+! grep -q 'zenity' "$work/err" || fail "the log holds a line of the dialogs' library"
 echo "window: three file dialogs were answered with what was picked"
