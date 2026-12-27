@@ -99,15 +99,43 @@ as "Cancel" is.
 
 The dialog's title says how many files and not which. No name is in the title or in a log.
 
-A daemon at the commit of kotton that `Cargo.toml` names gives the first three names and the count.
-One from kotton's `main` gives every name once the change that goes with this card is there. Where
-the names given are fewer than the files, the card says how many are not listed.
+A daemon at the commit of kotton that `Cargo.toml` names gives every name. Where the names given are
+fewer than the files, the card says how many are not listed.
 
 On Windows and macOS the dialog is the system's. On Linux it is the desktop's portal, reached over
 D-Bus, and where there is none it is `zenity`, which shows a title of its own. Where Linux has
 neither, an ask for files is answered as not shown, and an ask for a folder as closed with nothing
 picked. On Windows and macOS a dialog that fails to open is answered as closed too, for files and
 for a folder. The library `kuid` uses gives the same answer for both.
+
+## A file opened in another program
+
+When the daemon asks, `kuid` asks the person whether a file may be opened in the program this
+computer uses for its kind. It is the card above, with the same dim, half second and keys: it names
+the file and the app that asked, and says that a readable copy will be on this computer, outside
+Kotton, while it is open. "Open" starts the program and "Cancel" or Escape does not. The daemon
+makes the copy and removes it.
+
+| What `kuid` answers | When |
+|---|---|
+| `Started` | the person chose "Open", and the computer took the file |
+| `NoProgram` | the person chose "Open", and the computer has no program for the file or the call failed |
+| `Declined` | "Cancel" or Escape |
+| `NotShown` | the window that asked is not there or is minimised, or went before the person answered; another card or a file dialog is up; or the ask is for the computer's own chooser, which is not built |
+
+Nothing is looked for or started before "Open". When the daemon's channel ends the card goes and
+nothing is answered. Neither the file's name nor its place is in a log, and `kuid` opens none of it.
+
+| Computer | What `kuid` calls |
+|---|---|
+| Linux | `xdg-open` |
+| macOS | `/usr/bin/open` |
+| Windows | `ShellExecuteW`, by the verb `open` |
+
+On Linux and macOS that program has the null device for its three standard streams, a process group
+of its own, and none of Kotton's environment variables. One that ends with a failure within five
+seconds is `NoProgram`, and one still running then has the file. On Windows the call starts the
+program with `kuid`'s environment and hands it no handle of `kuid`'s, as Microsoft documents it.
 
 ## Build
 
@@ -169,6 +197,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   answers them from the keyboard. It closes the desk under a question, and asks one after, and
   holds that both are drawn and answered. It opens the computer's file dialogs with a script in
   their place, and holds that the card comes before the one to save copies, scrolls and cancels.
+  It opens files in another program with a script in place of `xdg-open`, and holds that nothing
+  starts before "Open" and that the script is given none of `kuid`'s descriptors.
   It needs `xvfb`, `xdotool`, `x11-utils`,
   `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
 - `just desk` runs the desk's checks. It is not part of `just lint`; GitHub's `lint` job runs
@@ -177,7 +207,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   component that reaches no more of the contract than it draws with, the list of open windows
   and the ask to open an app.
 - `just desk-pictures <folder>` draws the desk in `kuid` on a virtual display and saves
-  `desk-light.png` and `desk-dark.png`. It needs what `just window` needs, and ImageMagick.
+  `desk-light.png` and `desk-dark.png`, and `outside-card-light.png` and `outside-card-dark.png`,
+  the card that asks before a file is opened in another program. It needs what `just window` needs, and ImageMagick.
 - `just door-pictures <folder>` draws the front door's questions the same way and saves seven
   pictures, two of them over the ground a dark desk leaves when it closes.
 - No test in the gate needs a graphics card. The one that follows a frame from a document to
@@ -209,6 +240,8 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 - A field has no selection, and nothing is copied out of one.
 - Nothing reduces motion. `kuid` follows what the desk's page says, and the desk has no setting
   for it and no call that tells it the person's. The operating system's is not read.
+- The computer's own chooser of programs, where the daemon would ask for it.
+- No file has been opened in another program on Windows or macOS.
 - It has not been run from this repository on a real Windows PC.
 
 Comments in `kuid/` name decisions and records by identifiers that begin DEC-, IDEA-, RFC- or
