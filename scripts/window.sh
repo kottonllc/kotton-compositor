@@ -12,6 +12,8 @@
 # exit 0 once the last one, which says that the window closes, is answered. A sixth closes the
 # desk under a question and asks another after, and holds that both are drawn and answered, and
 # that an app's window over the desk that opened again is drawn.
+# A seventh asks for the computer's file dialogs, with a script in the dialog's place, and holds that
+# the daemon is told what the script picks, and that the window goes on drawing until then.
 # No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
@@ -228,3 +230,77 @@ done
 grep -q 'raster:.* chrome' "$work/err" || fail "a window over the desk that opened again was not drawn"
 ! grep -qa SurfaceClosed "$work/out" || fail "the daemon was told of a surface it did not open"
 leaves "with questions asked and the desk closed and opened again"
+
+# No desktop service answers this run, so the dialog is the program `zenity`, and that is this
+# script: it waits until it is told to end, and picks what it is told to.
+mkdir "$work/bin"
+cat > "$work/bin/zenity" << 'EOF'
+#!/usr/bin/env bash
+set -eu
+cd "${KUID_WINDOW_WORK:?}"
+echo "$@" >> dialogs
+until [ -e ends ]; do sleep 0.1; done
+mv ends ended
+cat ended
+# As the program ends when a person closes it.
+[ -s ended ]
+EOF
+chmod +x "$work/bin/zenity"
+
+# said <id> <answer>: holds that the daemon is told that of dialog <id>.
+said() {
+    local id="$1" answer="$2"
+    for _ in $(seq "$tries"); do
+        ! grep -qa "\"Picked\":{\"id\":$id," "$work/out" || break
+        sleep 0.1
+    done
+    grep -qaF "\"Picked\":{\"id\":$id,$answer}" "$work/out" || fail "dialog $id was not answered with $answer"
+}
+
+# picks <id> <what was picked> <answer>: ends the open dialog, and holds what is said of it.
+picks() {
+    printf '%s' "$2" > "$work/ending"
+    mv "$work/ending" "$work/ends"
+    said "$1" "$3"
+}
+
+# draws <what> <count>: waits for that many frames that drew it again.
+draws() {
+    local what="$1" count="$2"
+    for _ in $(seq "$tries"); do
+        [ "$(grep -c "raster:.* $what" "$work/err" || true)" -lt "$count" ] || return 0
+        sleep 0.1
+    done
+    fail "$what was not drawn $count times"
+}
+
+app='"handle":"00000000-0000-4000-8000-000000000002"'
+export KUID_WINDOW_WORK="$work" XDG_RUNTIME_DIR="$work" PATH="$work/bin:$PATH"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$work/none"
+# The dialogs' library would say here that it turns to `zenity`, and it is not to say anything.
+export RUST_LOG="kuid=info,warn,rfd=trace,rfd::backend=trace"
+start
+ask "$open"
+ask "{\"SurfaceOpen\":{$app,\"role\":\"Window\",\"title\":\"an app\",\"edge\":null,\"width\":320,\"height\":240}}"
+draws guest 1
+ask "{\"PickRaise\":{\"id\":1,$app,\"pick\":\"SaveInto\",\"count\":5,\"names\":[\"a.pdf\",\"b.txt\",\"c.png\"]}}"
+draws note 1
+# The app's window is drawn again with the dialog still open.
+drawn="$(grep -c 'raster:.* guest' "$work/err")"
+page="$(printf '\x01<html><body>again</body></html>' | base64 -w0)"
+ask "{\"SurfaceCommit\":{$app,\"patch\":\"$page\"}}"
+draws guest "$((drawn + 1))"
+ask "{\"PickRaise\":{\"id\":2,$app,\"pick\":\"Files\"}}"
+said 2 '"shown":false,"paths":[],"dropped":0'
+! grep -qa '"Picked":{"id":1,' "$work/out" || fail "a dialog was answered before it ended"
+picks 1 "/picked here/out" '"shown":true,"paths":["/picked here/out"],"dropped":0'
+ask "{\"PickRaise\":{\"id\":3,$app,\"pick\":\"Files\"}}"
+picks 3 "/picked here/a|/picked here/b" '"shown":true,"paths":["/picked here/a","/picked here/b"],"dropped":0'
+ask "{\"PickRaise\":{\"id\":4,$app,\"pick\":\"Files\"}}"
+picks 4 "" '"shown":true,"paths":[],"dropped":0'
+leaves "with file dialogs opened and ended"
+[ "$(wc -l < "$work/dialogs")" -eq 3 ] || fail "a dialog was opened that was not to be"
+! grep -qF 'a.pdf' "$work/dialogs" || fail "a dialog was given the name of a file"
+! grep -qF 'picked here' "$work/err" || fail "the log holds what was picked"
+! grep -q 'zenity' "$work/err" || fail "the log holds a line of the dialogs' library"
+echo "window: three file dialogs were answered with what was picked"
