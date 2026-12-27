@@ -919,6 +919,8 @@ struct KuidApp {
     /// ([`background_closes`]), or none yet when a question came ([`Self::open_own_ground`]).
     /// The daemon knows no such surface, so nothing that happens on it is sent.
     own_ground: Option<SurfaceHandle>,
+    /// The name the daemon opened the desktop's surface with, as [`CompositedLayer::name`].
+    desktop_name: String,
     /// The host's attribution slot: *which app am I in*, drawn by this process inside the
     /// top panel's band (RFC-0087 acceptance note 4).
     ///
@@ -9905,7 +9907,7 @@ impl Frame for PassFrame {
 /// — shadow, bar and document — are drawn inside one [`Frame::begin_tween`]. `ghosts` are the
 /// windows that have left the stack and are still being seen to go, drawn where they stood.
 ///
-/// `note` is what the open file dialog is for ([`pick::Note`]), and where it is.
+/// `note` is the card that says what is saved ([`pick::Note`]), and where its document is.
 ///
 /// `prompt` is the card's pixels, the rect they cover, and whether there is a desk under them to
 /// dim. Over kuid's own ground there is none: the ground is one flat colour, with no grain.
@@ -10103,8 +10105,16 @@ fn compose_frame<F: Frame>(
     }
 
     // Over every window, whichever is in front, and under a question the platform asks.
+    // What is behind it is dimmed as it is behind a question.
     if let Some((buf, rect)) = note {
+        let dim = prompt_backdrop(theme, rect, scale);
+        if let Some(b) = dim {
+            f.begin_backdrop(b);
+        }
         f.surface(buf, (rect.x0 * scale).round(), (rect.y0 * scale).round());
+        if dim.is_some() {
+            f.end_backdrop();
+        }
     }
 
     // **The platform's prompt, over everything a guest drew and the dock with it, under
@@ -13078,6 +13088,19 @@ fn wheel_into_layer(doc: &mut dyn blitz_dom::Document, lx: f32, ly: f32, dx: f64
     }));
 }
 
+/// A wheel step in pixels.
+///
+/// Lines, the way blitz's own wheel handling reads them: one line is 20 CSS pixels
+/// (`blitz_dom`'s `handle_wheel`), and using the same number here means a wheel over a layer and
+/// a wheel over the shell move by the same amount.
+#[cfg(feature = "kuid-desktop")]
+fn wheel_pixels(delta: &winit::event::MouseScrollDelta) -> (f64, f64) {
+    match delta {
+        winit::event::MouseScrollDelta::LineDelta(x, y) => (*x as f64 * 20.0, *y as f64 * 20.0),
+        winit::event::MouseScrollDelta::PixelDelta(pos) => (pos.x, pos.y),
+    }
+}
+
 /// What one pointer move over the desktop did among the composited layers.
 #[cfg(feature = "kuid-desktop")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15216,7 +15239,8 @@ fn prompt_backdrop_with(
 }
 
 /// The note on what an open file dialog is for, if it has one and the surface that asked is still
-/// there, and where it goes ([`pick::Note::rect`]). `desk` is the desktop's logical size.
+/// drawn, and where its document goes: over all that a prompt's covers, so that nothing under it
+/// looks live. The card is in the middle of it. `desk` is the desktop's logical size.
 #[cfg(feature = "kuid-desktop")]
 fn place_note<'p>(
     picking: &'p mut pick::Picking,
@@ -15224,17 +15248,16 @@ fn place_note<'p>(
     desktop: Option<SurfaceHandle>,
     desk: (f64, f64),
 ) -> Option<(&'p mut pick::Note, kurbo::Rect)> {
-    let work = work_area_of(layers, desk.0, desk.1);
-    let over = match layers.iter().find(|l| l.handle == picking.handle) {
-        Some(layer) => layer.content_rect(),
-        None if desktop == Some(picking.handle) => work,
-        None => return None,
+    let there = match layers.iter().find(|l| l.handle == picking.handle) {
+        Some(layer) => !layer.minimised,
+        None => desktop == Some(picking.handle),
     };
-    Some((picking.note.as_mut()?, pick::Note::rect(over, work)))
+    let note = picking.note.as_mut().filter(|_| there)?;
+    Some((note, prompt_rect_of(layers, desk.0, desk.1)))
 }
 
 /// Lay out and draw the note into its own buffer, if what is there is not it. Returns whether it
-/// did.
+/// did. One that was scrolled is drawn again until its scrollbar has faded, as [`draw_guest`] does.
 #[cfg(feature = "kuid-desktop")]
 fn draw_note(
     note: &mut pick::Note,
@@ -15250,6 +15273,7 @@ fn draw_note(
         scale as f32,
         theme,
         contrast,
+        now,
     );
     let Some(doc) = note.doc.as_mut().filter(|_| note.raster.is_stale()) else {
         return false;
@@ -15260,6 +15284,9 @@ fn draw_note(
         let mut inner = doc.inner_mut();
         blitz_paint::paint_scene(scene, &mut inner, scale, w, h, 0, 0);
     });
+    if doc.inner().is_animating() {
+        note.raster.invalidate();
+    }
     true
 }
 
@@ -16604,6 +16631,7 @@ impl KuidApp {
             shell_cursor: std::sync::Arc::default(),
             shell_ime: std::sync::Arc::default(),
             own_ground: None,
+            desktop_name: String::new(),
             attribution: None,
             attribution_name: String::new(),
             attribution_raster: SurfaceBuffer::new(),
@@ -17026,6 +17054,7 @@ impl KuidApp {
         self.forget_press_on(handle);
         self.report_windows();
         self.say_closed(handle);
+        self.end_a_card_with_no_window();
         self.request_desktop_redraw();
     }
 
@@ -17097,6 +17126,7 @@ impl KuidApp {
         if !minimise_layer_in(&mut self.composited, idx, self.motion) {
             return;
         }
+        self.end_a_card_with_no_window();
         self.report_windows();
         self.request_desktop_redraw();
     }
@@ -17975,6 +18005,102 @@ impl KuidApp {
         true
     }
 
+    /// **Every key and every use of the pointer is the card's while it is up** ([`pick::Note`]), on
+    /// the card or beside it, as they are a prompt's ([`Self::prompt_takes`]). `true` means the
+    /// event is spent, and it reaches no app, no frame control and not the shell's document. What
+    /// is not input passes.
+    fn note_takes(&mut self, event: &winit::event::WindowEvent) -> bool {
+        use winit::event::{ButtonSource, ElementState, Ime, MouseButton, WindowEvent};
+        let scale = self.desktop_scale() as f64;
+        let now = self.clock();
+        // A wheel step says no place: it is where the pointer was last.
+        let mut pointer = self.desktop_pointer;
+        let Some((note, rect)) = self.note_placed() else {
+            return false;
+        };
+        let on = |at: kurbo::Point| ((at.x - rect.x0) as f32, (at.y - rect.y0) as f32);
+        let mut act = None;
+        match event {
+            WindowEvent::PointerMoved {
+                position,
+                primary: true,
+                ..
+            } => pointer = Some(kurbo::Point::new(position.x / scale, position.y / scale)),
+            WindowEvent::PointerMoved { .. } => {}
+            WindowEvent::PointerLeft { .. } => pointer = None,
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let Some(at) = pointer {
+                    note.wheel(on(at), wheel_pixels(delta));
+                }
+            }
+            WindowEvent::PointerButton {
+                button: ButtonSource::Mouse(MouseButton::Left),
+                state,
+                position,
+                ..
+            } => {
+                let at = on(kurbo::Point::new(position.x / scale, position.y / scale));
+                match state {
+                    ElementState::Pressed => note.press(at, now),
+                    ElementState::Released => act = note.release_at(at),
+                }
+            }
+            WindowEvent::PointerButton { .. } => {}
+            WindowEvent::KeyboardInput { event: ke, .. } => {
+                if ke.state == ElementState::Pressed {
+                    act = note.key(&ke.logical_key, ke.repeat, now);
+                }
+            }
+            WindowEvent::Ime(ime) if !matches!(ime, Ime::Enabled | Ime::Disabled) => {}
+            _ => return false,
+        }
+        self.desktop_pointer = pointer;
+        match act {
+            Some(pick::Act::Choose) => self.choose_a_folder(),
+            Some(pick::Act::Cancel) => self.end_pick(pick::Picked::of(Some(Vec::new()))),
+            None => {}
+        }
+        if !matches!(
+            event,
+            WindowEvent::PointerMoved { .. } | WindowEvent::PointerLeft { .. }
+        ) {
+            self.request_desktop_redraw();
+        }
+        true
+    }
+
+    /// A frame with the card in it was shown. Under a question it is not in front of a person.
+    fn note_was_shown(&mut self) {
+        let now = self.clock();
+        let asked = self.prompt.is_some();
+        if let Some(note) = self.picking.as_mut().and_then(|p| p.note.as_mut()) {
+            if asked {
+                note.covered();
+            } else {
+                note.seen(now);
+            }
+        }
+    }
+
+    /// The card there is, and where it is drawn.
+    fn note_placed(&mut self) -> Option<(&mut pick::Note, kurbo::Rect)> {
+        let desk = self.desktop_size();
+        let layers = match self.own_ground {
+            Some(_) => &[][..],
+            None => &self.composited[..],
+        };
+        place_note(self.picking.as_mut()?, layers, self.desktop, desk)
+    }
+
+    /// The window that asked may be gone or minimised, and its card with it. The daemon is told what
+    /// it is told of "Cancel". One whose dialog is open is answered when that ends.
+    fn end_a_card_with_no_window(&mut self) {
+        let asks = |p: &pick::Picking| p.note.as_ref().is_some_and(pick::Note::asks);
+        if self.picking.as_ref().is_some_and(asks) && self.note_placed().is_none() {
+            self.end_pick(pick::Picked::of(Some(Vec::new())));
+        }
+    }
+
     /// Scroll the focused layer if this key is one of the four that scroll.
     ///
     /// Returns whether anything moved. The caller does **not** consume the key either way —
@@ -18376,6 +18502,7 @@ impl KuidApp {
         };
         for event in events {
             self.handle_kuid_event(event, event_loop);
+            self.end_a_card_with_no_window();
         }
         self.drain_pending_retries();
     }
@@ -18804,6 +18931,7 @@ impl KuidApp {
             // desk that no longer has that window.
             let desk = (w as f64 / scale, h as f64 / scale);
             let mut note_rect = None;
+            let mut note_animating = false;
             let note = self.picking.as_mut();
             if let Some((note, rect)) = note.and_then(|p| place_note(p, layers, self.desktop, desk))
             {
@@ -18811,12 +18939,13 @@ impl KuidApp {
                     rastered.push("note");
                 }
                 note_rect = Some(rect);
+                note_animating = note.doc.as_ref().is_some_and(|d| d.inner().is_animating());
             }
             // Anything still animating — in the shell or in any composited guest —
             // keeps the paced frame loop alive. A minimised guest is not painted, so its
             // animation does not hold the frame loop open.
             let shell_animating = view.doc.inner().is_animating();
-            let mut animating = shell_animating;
+            let mut animating = shell_animating || note_animating;
             for layer in layers {
                 animating |= is_drawn(layer) && layer.doc.inner().is_animating();
             }
@@ -18925,6 +19054,9 @@ impl KuidApp {
             // this turns false is the last one an idle desk paints.
             let tweening = settle_tweens(&mut self.composited, &mut self.ghosts, now);
             self.set_animating(window_id, animating || tweening);
+            if presented && note_rect.is_some() {
+                self.note_was_shown();
+            }
             return presented;
         }
 
@@ -19104,6 +19236,7 @@ impl KuidApp {
                 let window_id =
                     self.show_background(handle, doc, &name, (width, height), event_loop);
                 self.own_ground = None;
+                self.desktop_name = name;
                 tracing::info!(surface = %handle, "kuid: opened the desktop surface");
 
                 // Replay any patches that arrived before the window existed.
@@ -19396,6 +19529,9 @@ impl KuidApp {
                 }
                 self.shell_ime.hold();
                 self.typing.swallow_held();
+                if let Some(note) = self.picking.as_mut().and_then(|p| p.note.as_mut()) {
+                    note.covered();
+                }
                 if let Some(old) = self.prompt.replace(PromptLayer::new(id, prompt)) {
                     self.release_prompt_ime();
                     self.answer_prompt(old.id, None);
@@ -19422,18 +19558,14 @@ impl KuidApp {
                 pick,
                 saving,
             } => self.open_dialog(id, handle, pick, saving),
-            KuidEvent::PickEnded(picked) => {
-                if let Some(p) = self.picking.take() {
-                    self.answer_pick(p.id, picked);
-                    self.request_desktop_redraw();
-                }
-            }
+            KuidEvent::PickEnded(picked) => self.end_pick(picked),
             KuidEvent::Leave(why) => leave(self, event_loop, why),
         }
     }
 
-    /// Open one of the computer's dialogs over the window, and go on: a task awaits what the
-    /// person picks and queues it here. One is open at a time, and only for a surface there is.
+    /// A file dialog is asked for. To pick files it opens at once. To save copies the card comes
+    /// first, and the dialog opens when the person asks for it there ([`Self::choose_a_folder`]).
+    /// One is open at a time, and only for a surface there is.
     fn open_dialog(
         &mut self,
         id: u64,
@@ -19441,20 +19573,53 @@ impl KuidApp {
         pick: kotton_wire::kuid_ipc::ComputerPick,
         saving: Option<kotton_wire::kuid_ipc::CopiesAsked>,
     ) {
+        use kotton_wire::kuid_ipc::ComputerPick;
         let there =
             self.desktop == Some(handle) || self.shown_layers().iter().any(|l| l.handle == handle);
-        let answer = pick::title(pick, saving.as_ref())
-            .filter(|_| there && self.picking.is_none())
-            .and_then(|title| {
-                let view = self
-                    .desktop_window()
-                    .and_then(|w| self.inner.windows.get(&w));
-                let window = view.map(|v| &*v.window);
-                self.picker.dialogs.open(pick, &title, window)
-            });
-        let Some(answer) = answer else {
-            self.answer_pick(id, pick::Picked::NOT_SHOWN);
+        let title = pick::title(pick, saving.as_ref()).filter(|_| there && self.picking.is_none());
+        let note = match (title, pick, saving) {
+            (Some(title), ComputerPick::SaveInto, Some(saving)) => {
+                let layer = self.composited.iter().find(|l| l.handle == handle);
+                let asker = layer.map_or(&self.desktop_name, |l| &l.name);
+                Some(pick::Note::new(saving, title, asker))
+            }
+            (Some(title), ComputerPick::Files, _) if self.show_dialog(pick, &title) => None,
+            _ => {
+                self.answer_pick(id, pick::Picked::NOT_SHOWN);
+                return;
+            }
+        };
+        if note.is_some() {
+            // What is held down as the card comes is not for it, and nothing goes on being
+            // dragged under it.
+            self.typing.swallow_held();
+            self.end_drag();
+            self.take_the_press_away();
+        }
+        self.picking = Some(pick::Picking { id, handle, note });
+        self.request_desktop_redraw();
+    }
+
+    /// The person asked on the card for the dialog that picks a folder.
+    fn choose_a_folder(&mut self) {
+        let note = self.picking.as_mut().and_then(|p| p.note.as_mut());
+        let Some(title) = note.and_then(pick::Note::chosen) else {
             return;
+        };
+        if !self.show_dialog(kotton_wire::kuid_ipc::ComputerPick::SaveInto, &title) {
+            self.end_pick(pick::Picked::NOT_SHOWN);
+        }
+    }
+
+    /// Open one of the computer's dialogs over the window, and go on: a task awaits what the
+    /// person picks and queues it here. Returns whether there was a window to open it over.
+    fn show_dialog(&mut self, pick: kotton_wire::kuid_ipc::ComputerPick, title: &str) -> bool {
+        let view = self
+            .desktop_window()
+            .and_then(|w| self.inner.windows.get(&w));
+        let window = view.map(|v| &*v.window);
+        let Some(answer) = self.picker.dialogs.open(pick, title, window) else {
+            return false;
         };
         let (queue, proxy) = (self.queue.clone(), self.proxy.clone());
         self.picker.runtime.spawn(async move {
@@ -19467,9 +19632,18 @@ impl KuidApp {
                 (),
             )));
         });
-        let note = saving.map(pick::Note::new);
-        self.picking = Some(pick::Picking { id, handle, note });
-        self.request_desktop_redraw();
+        true
+    }
+
+    /// The dialog ended, or the card did before it. A key still down is not the app's.
+    fn end_pick(&mut self, picked: pick::Picked) {
+        if let Some(p) = self.picking.take() {
+            if p.note.is_some() {
+                self.typing.swallow_held();
+            }
+            self.answer_pick(p.id, picked);
+            self.request_desktop_redraw();
+        }
     }
 
     /// Tell the daemon what was picked in dialog `id`. The line in the log has the counts.
@@ -19864,6 +20038,10 @@ impl winit::application::ApplicationHandler for KuidApp {
             }
         }
 
+        if Some(window_id) == self.desktop_window() && self.note_takes(&event) {
+            return;
+        }
+
         // Pointer input over a composited guest (compositor/05) drives that layer's
         // doc (Blitz hit-test/caret/focus on the layer), not the shell. Only the
         // desktop window hosts layers. A click that misses every layer falls through
@@ -19918,16 +20096,7 @@ impl winit::application::ApplicationHandler for KuidApp {
             // would scroll whatever is behind the window the person is pointing at.
             if let WindowEvent::MouseWheel { delta, .. } = &event {
                 if let Some(at) = self.desktop_pointer {
-                    // Lines, the way blitz's own wheel handling reads them: one line is 20
-                    // CSS pixels (`blitz_dom`'s `handle_wheel`), and using the same number
-                    // here means a wheel over a layer and a wheel over the shell move by the
-                    // same amount.
-                    let (dx, dy) = match delta {
-                        winit::event::MouseScrollDelta::LineDelta(x, y) => {
-                            (*x as f64 * 20.0, *y as f64 * 20.0)
-                        }
-                        winit::event::MouseScrollDelta::PixelDelta(pos) => (pos.x, pos.y),
-                    };
+                    let (dx, dy) = wheel_pixels(delta);
                     if self.wheel_to_layer(at.x, at.y, dx, dy) {
                         return;
                     }
@@ -30840,6 +31009,8 @@ mod a_pick_in_the_app {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use tokio::sync::oneshot;
+    use winit::event::{ButtonSource, ElementState, MouseButton, WindowEvent};
+    use winit::keyboard::KeyCode;
 
     type Opened = Vec<(ComputerPick, String, oneshot::Sender<Option<Vec<PathBuf>>>)>;
 
@@ -30915,6 +31086,63 @@ mod a_pick_in_the_app {
             self.desk.app.handle_kuid_event(raise, &self.desk.events);
         }
 
+        fn left(&mut self, state: ElementState, (x, y): (f64, f64)) {
+            self.desk.event(WindowEvent::PointerButton {
+                device_id: None,
+                state,
+                position: (x, y).into(),
+                primary: true,
+                button: ButtonSource::Mouse(MouseButton::Left),
+            });
+        }
+
+        /// The card's half second passes: the app's clock is moved on, and nothing waits.
+        fn settles(&mut self) {
+            self.desk.app.note_was_shown();
+            self.waits(500);
+        }
+
+        fn waits(&mut self, ms: u64) {
+            let started = &mut self.desk.app.started;
+            *started = started
+                .checked_sub(std::time::Duration::from_millis(ms))
+                .expect("a clock older than this");
+        }
+
+        /// Draw the card, and say where the middle of what `selector` finds on it is.
+        fn on_the_card(&mut self, selector: &str) -> (f64, f64) {
+            let rect = self.note().expect("a card");
+            let app = &mut self.desk.app;
+            let (theme, contrast) = (app.theme, app.contrast);
+            let note = app.picking.as_mut().unwrap().note.as_mut().unwrap();
+            draw_note(note, rect, &mut app.gpu, 1.0, theme, contrast, 0.0);
+            let doc = note.doc.as_ref().unwrap().inner();
+            let node = doc.query_selector(selector).unwrap().unwrap();
+            let node = doc.get_node(node).unwrap();
+            let (at, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+            (
+                rect.x0 + f64::from(at.x + size.width / 2.0),
+                rect.y0 + f64::from(at.y + size.height / 2.0),
+            )
+        }
+
+        /// The person clicks what `selector` finds on the card.
+        fn clicks(&mut self, selector: &str) {
+            let at = self.on_the_card(selector);
+            self.settles();
+            self.left(ElementState::Pressed, at);
+            self.left(ElementState::Released, at);
+        }
+
+        fn strikes(&mut self, code: KeyCode) {
+            self.desk.key(code, ElementState::Pressed, false);
+            self.desk.key(code, ElementState::Released, false);
+        }
+
+        fn opened(&self) -> usize {
+            self.script.0.lock().unwrap().len()
+        }
+
         /// The person ends the dialog that opened last, and the app is woken for it.
         fn ends(&mut self, answer: Option<Vec<PathBuf>>) {
             let (_, _, ends) = self.script.0.lock().unwrap().pop().expect("one is open");
@@ -30972,6 +31200,7 @@ mod a_pick_in_the_app {
         assert_eq!(picks.said(), picked(7, true, &PATHS, 0));
 
         picks.raise(8, ComputerPick::SaveInto, Some(three_of(3)));
+        picks.clicks(".choose");
         assert_eq!(picks.said(), None);
         assert_eq!(picks.script.0.lock().unwrap()[0].0, ComputerPick::SaveInto);
         picks.ends(Some(vec![PATHS[0].into()]));
@@ -30987,10 +31216,17 @@ mod a_pick_in_the_app {
             (ComputerPick::Files, None),
             (ComputerPick::SaveInto, Some(three_of(3))),
         ] {
+            let copies = saving.is_some();
             picks.raise(1, pick, saving.clone());
+            if copies {
+                picks.clicks(".choose");
+            }
             picks.ends(Some(Vec::new()));
             assert_eq!(picks.said(), picked(1, true, &[], 0));
             picks.raise(2, pick, saving);
+            if copies {
+                picks.clicks(".choose");
+            }
             picks.ends(None);
             assert_eq!(picks.said(), picked(2, false, &[], 0));
         }
@@ -31036,7 +31272,11 @@ mod a_pick_in_the_app {
                 "Save a copy of 1 file outside Kotton",
             ),
         ] {
+            let copies = saving.is_some();
             picks.raise(1, pick, saving);
+            if copies {
+                picks.clicks(".choose");
+            }
             assert_eq!(picks.script.0.lock().unwrap()[0].1, title);
             picks.ends(Some(Vec::new()));
         }
@@ -31052,15 +31292,310 @@ mod a_pick_in_the_app {
         picks.ends(Some(Vec::new()));
 
         picks.raise(2, ComputerPick::SaveInto, Some(three_of(5)));
-        let content = picks.desk.app.composited[0].content_rect();
         let rect = picks.note().expect("a note");
-        assert_eq!((rect.y0, rect.center().x), (content.y0, content.center().x));
+        assert_eq!(rect, kurbo::Rect::new(0.0, 0.0, 1280.0, 800.0));
+        let app = &picks.desk.app;
+        let html = app.picking.as_ref().unwrap().note.as_ref().unwrap();
+        assert_eq!(html.asker(), "Files", "the name on the window");
+        picks.clicks(".choose");
+        assert_eq!(
+            picks.note(),
+            Some(rect),
+            "it stays while the dialog is open"
+        );
         picks.ends(Some(Vec::new()));
         assert_eq!(picks.note(), None);
 
         picks.raise(3, ComputerPick::SaveInto, Some(three_of(5)));
+        picks.clicks(".choose");
         picks.desk.close();
         assert_eq!(picks.note(), None, "the names went with the desk");
+    }
+
+    /// **The card comes first, and the dialog opens by its button and by nothing else.** Enter is
+    /// typed at the card and opens nothing, and a second ask meanwhile is answered as not shown.
+    #[test]
+    fn no_dialog_opens_until_the_button_on_the_card() {
+        let mut picks = Picks::new();
+        picks.raise(1, ComputerPick::SaveInto, Some(three_of(3)));
+        picks.on_the_card(".note");
+        picks.strikes(KeyCode::Enter);
+        picks.strikes(KeyCode::Space);
+        picks.strikes(KeyCode::Tab);
+        picks.strikes(KeyCode::Enter);
+        picks.clicks(".names");
+        assert_eq!((picks.opened(), picks.said()), (0, None));
+        for (id, pick, saving) in [
+            (2, ComputerPick::Files, None),
+            (3, ComputerPick::SaveInto, Some(three_of(3))),
+        ] {
+            picks.raise(id, pick, saving);
+            assert_eq!(picks.said(), picked(id, false, &[], 0));
+        }
+        assert_eq!(picks.opened(), 0);
+
+        picks.clicks(".choose");
+        assert_eq!((picks.opened(), picks.said()), (1, None));
+        picks.strikes(KeyCode::Escape);
+        picks.clicks(".note");
+        assert_eq!(
+            (picks.opened(), picks.said()),
+            (1, None),
+            "it is the dialog's now"
+        );
+        picks.ends(Some(vec![PATHS[0].into()]));
+        assert_eq!(picks.said(), picked(1, true, &PATHS[..1], 0));
+
+        // By the keyboard: past Cancel, to the button that opens it.
+        picks.raise(4, ComputerPick::SaveInto, Some(three_of(3)));
+        picks.on_the_card(".note");
+        picks.strikes(KeyCode::Tab);
+        picks.strikes(KeyCode::Tab);
+        picks.strikes(KeyCode::Space);
+        assert_eq!(
+            (picks.opened(), picks.said()),
+            (0, None),
+            "it was not shown yet"
+        );
+        picks.desk.app.note_was_shown();
+        picks.strikes(KeyCode::Space);
+        assert_eq!(
+            (picks.opened(), picks.said()),
+            (0, None),
+            "it was shown just now"
+        );
+        picks.waits(500);
+        picks.strikes(KeyCode::Space);
+        assert_eq!((picks.opened(), picks.said()), (1, None));
+    }
+
+    /// **Cancel is a dialog that was closed**, by its button and by Escape, and no dialog opens.
+    #[test]
+    fn cancel_on_the_card_answers_as_a_closed_dialog() {
+        let mut picks = Picks::new();
+        let ways: [fn(&mut Picks); 2] = [
+            |picks| picks.clicks(".cancel"),
+            |picks| {
+                picks.on_the_card(".note");
+                picks.strikes(KeyCode::Escape);
+            },
+        ];
+        for cancels in ways {
+            picks.raise(1, ComputerPick::SaveInto, Some(three_of(3)));
+            cancels(&mut picks);
+            assert_eq!(picks.said(), picked(1, true, &[], 0));
+            assert_eq!((picks.opened(), picks.note()), (0, None));
+            // Nothing of the click or the key was the app's.
+            assert_eq!(picks.said(), None);
+        }
+        picks.raise(2, ComputerPick::Files, None);
+        assert_eq!(picks.opened(), 1, "the next ask opens");
+    }
+
+    /// **A card whose window closes or is minimised is cancelled**, and the next ask is heard.
+    #[test]
+    fn a_card_whose_window_closes_is_answered() {
+        let closes: [fn(&mut Picks); 4] = [
+            |picks| picks.desk.app.minimise_layer_at(0),
+            |picks| {
+                let handle = picks.window;
+                let close = KuidEvent::Close { handle };
+                picks.desk.app.queue.lock().unwrap().push_back(close);
+                picks.desk.app.drain_queue(&picks.desk.events);
+            },
+            |picks| picks.desk.app.close_layer(picks.window),
+            |picks| {
+                let handle = picks.desk.app.desktop.unwrap();
+                let close = KuidEvent::Close { handle };
+                picks.desk.app.queue.lock().unwrap().push_back(close);
+                picks.desk.app.drain_queue(&picks.desk.events);
+            },
+        ];
+        for close in closes {
+            let mut picks = Picks::new();
+            picks.raise(1, ComputerPick::SaveInto, Some(three_of(3)));
+            picks.on_the_card(".note");
+            close(&mut picks);
+            let told: Vec<_> = std::iter::from_fn(|| picks.desk.said.try_recv().ok())
+                .filter_map(|said| match said {
+                    BackgroundMsg::Picked { id, picked } => Some((id, format!("{picked:?}"))),
+                    _ => None,
+                })
+                .collect();
+            let cancelled = format!("{:?}", pick::Picked::of(Some(Vec::new())));
+            assert_eq!(told, [(1, cancelled)]);
+            assert!(picks.desk.app.picking.is_none());
+        }
+    }
+
+    /// **No app hears anything while the card is up**: not of the pointer, on the card or beside
+    /// it, nor of the keys, an input method or a paste, before the dialog opens or while it is
+    /// open. What was held down as the card came ends with it.
+    #[test]
+    fn the_app_behind_the_card_hears_nothing_of_it() {
+        use winit::event::{Ime, MouseScrollDelta, PointerSource, TouchPhase};
+        use winit::keyboard::ModifiersState;
+        fn heard(picks: &mut Picks) -> usize {
+            std::iter::from_fn(|| picks.desk.said.try_recv().ok())
+                .filter(|said| matches!(said, BackgroundMsg::Input { .. }))
+                .count()
+        }
+        fn everything(picks: &mut Picks) {
+            let content = picks.desk.app.composited[0].content_rect();
+            let card = picks.on_the_card(".heading");
+            let beside = (content.x0 + 40.0, content.center().y);
+            let title_bar = (content.x0 + 80.0, content.y0 - 10.0);
+            for at in [card, beside, title_bar, (5.0, 5.0)] {
+                for button in [MouseButton::Left, MouseButton::Right] {
+                    for state in [ElementState::Pressed, ElementState::Released] {
+                        picks.desk.event(WindowEvent::PointerMoved {
+                            device_id: None,
+                            position: (at.0 + 1.0, at.1).into(),
+                            primary: true,
+                            source: PointerSource::Mouse,
+                        });
+                        picks.desk.event(WindowEvent::PointerButton {
+                            device_id: None,
+                            state,
+                            position: at.into(),
+                            primary: true,
+                            button: ButtonSource::Mouse(button),
+                        });
+                    }
+                }
+                picks.desk.event(WindowEvent::MouseWheel {
+                    device_id: None,
+                    delta: MouseScrollDelta::LineDelta(0.0, -3.0),
+                    phase: TouchPhase::Moved,
+                });
+            }
+            picks.strikes(KeyCode::KeyS);
+            picks.strikes(KeyCode::Enter);
+            let ime = Ime::Preedit("sa".to_owned(), None);
+            picks.desk.event(WindowEvent::Ime(ime));
+            picks
+                .desk
+                .event(WindowEvent::Ime(Ime::Commit("sam".to_owned())));
+            picks.desk.app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+            picks.strikes(KeyCode::KeyV);
+            picks.desk.app.modifiers = ModifiersState::empty();
+        }
+        let mut picks = Picks::new();
+        let content = picks.desk.app.composited[0].content_rect();
+        let middle = (content.center().x, content.y0 + 60.0);
+        // The app has the keyboard, and hears a press where the card will be.
+        picks.left(ElementState::Pressed, middle);
+        picks.left(ElementState::Released, middle);
+        assert!(heard(&mut picks) > 0);
+
+        picks.desk.app.typing.down.insert(KeyCode::Escape.into());
+        picks.raise(1, ComputerPick::SaveInto, Some(three_of(3)));
+        picks.on_the_card(".note");
+        picks.settles();
+        picks.desk.key(KeyCode::Escape, ElementState::Pressed, true);
+        assert!(
+            picks.note().is_some(),
+            "Escape was down before the card was there"
+        );
+        picks
+            .desk
+            .key(KeyCode::Escape, ElementState::Released, false);
+        let window = picks.desk.app.composited[0].rect;
+        everything(&mut picks);
+        assert_eq!(heard(&mut picks), 0);
+        picks.clicks(".choose");
+        assert_eq!(picks.opened(), 1);
+        everything(&mut picks);
+        assert_eq!(heard(&mut picks), 0);
+        assert_eq!(picks.desk.app.composited[0].rect, window, "it did not move");
+        picks.ends(Some(Vec::new()));
+
+        // The key that ended the card comes up when the card is gone.
+        picks.raise(2, ComputerPick::SaveInto, Some(three_of(3)));
+        picks.on_the_card(".note");
+        picks
+            .desk
+            .key(KeyCode::Escape, ElementState::Pressed, false);
+        assert!(picks.note().is_none());
+        picks
+            .desk
+            .key(KeyCode::Escape, ElementState::Released, false);
+        assert_eq!(heard(&mut picks), 0);
+        picks.left(ElementState::Pressed, middle);
+        picks.left(ElementState::Released, middle);
+        assert!(heard(&mut picks) > 0, "the card is gone");
+    }
+
+    /// **A question over the card takes its release**, and the card settles again after it.
+    #[test]
+    fn a_question_over_the_card_lets_go_of_its_button() {
+        let mut picks = Picks::new();
+        picks.raise(1, ComputerPick::SaveInto, Some(three_of(3)));
+        let choose = picks.on_the_card(".choose");
+        picks.settles();
+        picks.left(ElementState::Pressed, choose);
+        let prompt = kotton_wire::PlatformPrompt::NoDesk;
+        let ask = KuidEvent::Prompt { id: 9, prompt };
+        picks.desk.app.handle_kuid_event(ask, &picks.desk.events);
+        picks.settles();
+        let withdraw = KuidEvent::PromptWithdraw { id: 9 };
+        picks
+            .desk
+            .app
+            .handle_kuid_event(withdraw, &picks.desk.events);
+        picks.left(ElementState::Released, choose);
+        picks.left(ElementState::Pressed, choose);
+        picks.left(ElementState::Released, choose);
+        assert_eq!(picks.opened(), 0);
+        picks.clicks(".choose");
+        assert_eq!(picks.opened(), 1);
+    }
+
+    /// **A wheel over the card scrolls it, and beside it nothing.**
+    #[test]
+    fn the_wheel_reaches_the_card() {
+        use winit::event::{DeviceId, MouseScrollDelta, PointerSource, TouchPhase};
+        let mut picks = Picks::new();
+        let names: Vec<String> = (1..=40).map(|n| format!("{n}.pdf")).collect();
+        let saving = CopiesAsked { count: 40, names };
+        picks.raise(1, ComputerPick::SaveInto, Some(saving));
+        let rect = picks.note().unwrap();
+        let app = &mut picks.desk.app;
+        let note = app.picking.as_mut().unwrap().note.as_mut().unwrap();
+        let (theme, contrast) = (app.theme, app.contrast);
+        draw_note(note, rect, &mut app.gpu, 1.0, theme, contrast, 0.0);
+
+        let offset = |app: &KuidApp| {
+            let note = app.picking.as_ref().unwrap().note.as_ref().unwrap();
+            let doc = note.doc.as_ref().unwrap().inner();
+            let list = doc.query_selector(".names").unwrap().unwrap();
+            doc.get_node(list).unwrap().scroll_offset().y
+        };
+        let wheel = |app: &mut KuidApp, x: f64, y: f64| {
+            let moved = WindowEvent::PointerMoved {
+                device_id: None::<DeviceId>,
+                position: (x, y).into(),
+                primary: true,
+                source: PointerSource::Mouse,
+            };
+            assert_eq!(app.note_takes(&moved), app.picking.is_some());
+            app.note_takes(&WindowEvent::MouseWheel {
+                device_id: None,
+                delta: MouseScrollDelta::LineDelta(0.0, -3.0),
+                phase: TouchPhase::Moved,
+            })
+        };
+        assert!(wheel(app, rect.x0 + 2.0, rect.center().y));
+        assert_eq!(offset(app), 0.0);
+        assert!(wheel(app, rect.center().x, rect.center().y));
+        assert_eq!(offset(app), 60.0);
+
+        picks.clicks(".cancel");
+        assert!(!wheel(
+            &mut picks.desk.app,
+            rect.center().x,
+            rect.center().y
+        ));
     }
 
     /// **A frame is drawn while a dialog is open, with the note in it, and the frame after has
@@ -31087,13 +31622,21 @@ mod a_pick_in_the_app {
                 .as_ref()
                 .and_then(|p| Some((&p.note.as_ref()?.raster, rect?)));
             let empty = SurfaceBuffer::new();
+            // The desk, which every frame has: a dim reaches as far as it does.
+            let mut desk = SurfaceBuffer::new();
+            let plain = "<html><body style='margin:0;height:800px;background:#fff'></body></html>";
+            let mut plain = document_at(plain, (W, H), 1.0);
+            plain.inner_mut().resolve(0.0);
+            rasterise_surface(&mut desk, &mut app.gpu, W, H, |scene| {
+                blitz_paint::paint_scene(scene, &mut plain.inner_mut(), 1.0, W, H, 0, 0);
+            });
             use anyrender::ImageRenderer as _;
             let mut out = vec![0u8; (W * H * 4) as usize];
             anyrender_vello_cpu::VelloCpuImageRenderer::new(W, H).render(
                 |scene| {
                     compose_frame(
                         &mut SceneFrame::new(scene, peniko::Color::BLACK),
-                        &empty,
+                        &desk,
                         &app.composited,
                         &[],
                         &empty,
@@ -31127,9 +31670,15 @@ mod a_pick_in_the_app {
         picks.raise(1, ComputerPick::SaveInto, Some(three_of(5)));
         let rect = picks.note().unwrap();
         let during = frame(&mut picks);
-        let note = changed(&before, &during);
-        assert!(note.len() > 10_000, "{} pixels are the note's", note.len());
-        assert!(note.iter().all(|p| rect.contains(kurbo::Point::from(*p))));
+        assert!(changed(&before, &during).len() > 10_000);
+        // Beside the card the app's window is there, and dimmed.
+        let at = |frame: &[u8], (x, y): (f64, f64)| -> [u8; 4] {
+            let at = (y as u32 * W + x as u32) as usize * 4;
+            frame[at..at + 4].try_into().unwrap()
+        };
+        let content = picks.desk.app.composited[0].content_rect();
+        let beside = (content.x0 + 40.0, content.center().y);
+        let card = (rect.center().x, rect.center().y);
 
         let mut patch = vec![0x01];
         patch.extend(b"<html><body style='margin:0;height:400px;background:#0a0'></body></html>");
@@ -31137,17 +31686,16 @@ mod a_pick_in_the_app {
         let commit = KuidEvent::Commit { handle, patch };
         picks.desk.app.handle_kuid_event(commit, &picks.desk.events);
         let committed = frame(&mut picks);
-        let app = changed(&during, &committed);
-        assert!(app.iter().any(|p| !rect.contains(kurbo::Point::from(*p))));
+        let green = [0, 0xaa, 0, 0xff];
+        let dimmed = at(&committed, beside);
+        assert_ne!(dimmed, at(&during, beside), "the app's window goes on");
+        assert!(dimmed != green && dimmed[1] < 0xaa, "{dimmed:?}");
+        assert_eq!(at(&committed, card), at(&during, card));
 
+        picks.clicks(".choose");
         picks.ends(Some(vec![PATHS[0].into()]));
         let after = frame(&mut picks);
-        let gone = changed(&committed, &after);
-        assert!(gone.len() > 10_000);
-        assert!(gone.iter().all(|p| rect.contains(kurbo::Point::from(*p))));
-        // Where the note was is the app's own green.
-        let at = ((rect.y0 as u32 + 30) * W + rect.center().x as u32) as usize * 4;
-        assert_eq!(after[at..at + 4], [0, 0xaa, 0, 0xff]);
+        assert_eq!((at(&after, card), at(&after, beside)), (green, green));
     }
 
     /// **A pick is in no log**: the dialogs' crate has a line that would hold one, and this
@@ -31336,15 +31884,18 @@ mod prompt_in_the_app {
                 .handle_kuid_event(KuidEvent::Prompt { id, prompt }, &self.events);
         }
 
-        fn event(&mut self, event: WindowEvent) {
+        pub(super) fn event(&mut self, event: WindowEvent) {
             self.app
                 .window_event(&self.events, WindowId::from_raw(1), event);
         }
 
-        fn key(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
+        pub(super) fn key(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
             let logical = match code {
                 KeyCode::Enter => Key::Named(NamedKey::Enter),
                 KeyCode::Tab => Key::Named(NamedKey::Tab),
+                KeyCode::Escape => Key::Named(NamedKey::Escape),
+                KeyCode::Space => Key::Character(" ".into()),
+                KeyCode::KeyV => Key::Character("V".into()),
                 _ => Key::Character("x".into()),
             };
             self.event(WindowEvent::KeyboardInput {

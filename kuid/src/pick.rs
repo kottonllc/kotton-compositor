@@ -148,7 +148,7 @@ impl Picked {
     }
 }
 
-/// The dialog that is open.
+/// The dialog that is open, or the card that comes before it.
 pub(crate) struct Picking {
     pub(crate) id: u64,
     /// The surface it was asked for.
@@ -157,55 +157,309 @@ pub(crate) struct Picking {
     pub(crate) note: Option<Note>,
 }
 
-/// **What is being copied out, said in Kotton's own window while the dialog is open**: a card over
-/// the app's window that takes no input. `kuid` draws it, from what the daemon named, and no app
-/// can.
+/// How long the card is in front of a person before its buttons act, in seconds. A press or a key
+/// meant for what was there before is not an answer to it.
+const SETTLES: f64 = 0.5;
+
+/// The most characters of a name that are drawn.
+const DRAWN_CHARS: usize = 512;
+
+/// A name as the card draws it. A character that draws nothing or turns the text around it is
+/// `\u{fffd}`, as the daemon has it ([`CopiesAsked::of`]), so that a name reads as it is written
+/// and stays on its own line. A longer one than is drawn ends in `…` and its extension.
+fn drawn_name(name: &str) -> String {
+    let turns = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    let mut drawn: Vec<char> = name
+        .chars()
+        .map(|c| if turns(c) { '\u{fffd}' } else { c })
+        .collect();
+    if drawn.len() > DRAWN_CHARS {
+        let dot = drawn.iter().rposition(|c| *c == '.');
+        let end = dot.filter(|dot| drawn.len() - dot <= 16);
+        let end = drawn.split_off(end.unwrap_or(drawn.len()));
+        drawn.truncate(DRAWN_CHARS - 1 - end.len());
+        drawn.push('…');
+        drawn.extend(end);
+    }
+    drawn.into_iter().collect()
+}
+
+/// What a person can ask of the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Act {
+    /// Open the computer's dialog.
+    Choose,
+    /// Save nothing.
+    Cancel,
+}
+
+/// **What is being copied out, said in Kotton's own window before the dialog opens and until it
+/// ends**: a card in the middle of the window, over everything in it, with who asked and every name
+/// the daemon gave, in its order. The names
+/// scroll where they do not fit. The dialog opens by a button on the card, so every name can be
+/// reached first, also where the dialog keeps input from the window under it. `kuid` draws the
+/// card, and no app can.
 pub(crate) struct Note {
-    saving: CopiesAsked,
+    /// The name `kuid` has for the app that asked.
+    asker: String,
+    count: u32,
+    named: usize,
+    /// The names as the document has them, written once: there can be a thousand.
+    rows: String,
     pub(crate) doc: Option<Box<dyn blitz_dom::Document>>,
-    built: Option<((u32, u32), Theme, Contrast)>,
+    /// What the document was built in, and the size and scale it is laid out at.
+    built: Option<(Theme, Contrast)>,
+    laid: Option<((u32, u32), f32)>,
+    /// The title of the dialog to open, until the person asks for it.
+    asks: Option<String>,
+    /// The button the keyboard is on.
+    focus: Option<Act>,
+    /// The button the left button of the pointer went down on, while it is down.
+    pressed: Option<Act>,
+    /// When it was first in a frame that was shown with nothing over it.
+    shown: Option<f64>,
     pub(crate) raster: SurfaceBuffer,
 }
 
 impl Note {
-    /// The size of its document, in logical pixels: it holds the longest names whole. What the
-    /// card leaves of it is transparent.
-    const SIZE: (f64, f64) = (460.0, 280.0);
-
-    pub(crate) fn new(saving: CopiesAsked) -> Self {
+    /// A card that asks about `saving` for the app called `asker`, before a dialog called `title`.
+    pub(crate) fn new(saving: CopiesAsked, title: String, asker: &str) -> Self {
+        let mut rows = String::new();
+        for name in &saving.names {
+            rows.push_str("<div class=\"name\" role=\"listitem\">");
+            rows.push_str(&escaped(&drawn_name(name)));
+            rows.push_str("</div>");
+        }
         Self {
-            saving,
+            asker: drawn_name(asker),
+            count: saving.count,
+            named: saving.names.len(),
+            rows,
             doc: None,
             built: None,
+            laid: None,
+            asks: Some(title),
+            focus: None,
+            pressed: None,
+            shown: None,
             raster: SurfaceBuffer::new(),
         }
     }
 
-    /// Where it is on a desk whose free part is `work`, for a window whose contents are at `over`:
-    /// at the top of them, in the middle, and never past the edge of the desk.
-    pub(crate) fn rect(over: kurbo::Rect, work: kurbo::Rect) -> kurbo::Rect {
-        let (w, h) = (Self::SIZE.0.min(work.width()), Self::SIZE.1);
-        let x = (over.center().x - w / 2.0).min(work.x1 - w).max(work.x0);
-        let y = over.y0.min(work.y1 - h).max(work.y0);
-        kurbo::Rect::from_origin_size((x, y), (w, h))
-    }
-
-    /// Lay it out, building it again only when what it was built from is not what it is now.
+    /// Lay it out, if it is not laid out so already. It is built once for a theme: a new size
+    /// lays out the same document, which stays where it was scrolled to.
     pub(crate) fn lay_out(
         &mut self,
         size: (u32, u32),
         scale: f32,
         theme: Theme,
         contrast: Contrast,
+        now: f64,
     ) {
-        let key = (size, theme, contrast);
-        if self.built == Some(key) {
+        let (built, laid) = (Some((theme, contrast)), Some((size, scale)));
+        if self.built == built && self.laid == laid {
             return;
         }
-        let html = self.html(theme, contrast);
-        self.doc = Some(crate::document_at(&html, size, scale));
-        self.built = Some(key);
+        match self.doc.as_mut().filter(|_| self.built == built) {
+            Some(doc) => crate::resize_document(doc.as_mut(), size, scale),
+            None => {
+                let html = self.html(theme, contrast);
+                self.doc = Some(crate::document_at(&html, size, scale));
+            }
+        }
+        (self.built, self.laid) = (built, laid);
+        self.say_what_shows(now);
         self.raster.invalidate();
+    }
+
+    /// What of it shows: the buttons while it asks, a ring on the one the keyboard is on, and the
+    /// line that says there are more names than are in sight, which is there only when there are.
+    /// That line takes room from the list, so a list that needs it goes on needing it.
+    fn say_what_shows(&mut self, now: f64) {
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let mut doc = doc.inner_mut();
+        let mut class = "note".to_owned();
+        if self.asks.is_some() {
+            class.push_str(" asks");
+        }
+        class.push_str(match self.focus {
+            Some(Act::Choose) => " on-choose",
+            Some(Act::Cancel) => " on-cancel",
+            None => "",
+        });
+        let scrolls = format!("{class} scrolls");
+        for class in [&class, &scrolls] {
+            let card = doc.query_selector(".note").ok().flatten();
+            let Some(card) = card else {
+                return;
+            };
+            let name =
+                blitz_dom::QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("class"));
+            doc.mutate().set_attribute(card, name, class);
+            doc.resolve(now);
+            let list = doc.query_selector(".names").ok().flatten();
+            let list = list.and_then(|list| doc.get_node(list));
+            if list.is_none_or(|list| list.final_layout().scroll_height() <= 0.0) {
+                return;
+            }
+        }
+        drop(doc);
+        self.say_how_many_are_below();
+    }
+
+    /// Put in the line under a list that scrolls how many names end below what is in sight.
+    fn say_how_many_are_below(&mut self) {
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let mut doc = doc.inner_mut();
+        let list = doc.query_selector(".names").ok().flatten();
+        let Some(list) = list.and_then(|list| doc.get_node(list)) else {
+            return;
+        };
+        // Positions are whole pixels, and a scroll is not.
+        let seen = list.scroll_offset().y + f64::from(list.final_layout().size.height) + 1.0;
+        let ends = |row: &&blitz_dom::NodeId| {
+            doc.get_node(**row).is_some_and(|row| {
+                let layout = row.final_layout();
+                f64::from(layout.location.y + layout.size.height) > seen
+            })
+        };
+        let said = match list.children.iter().filter(ends).count() {
+            0 => "Scroll to see every name.".to_owned(),
+            below => format!("{below} more below. Scroll to see every name."),
+        };
+        let line = doc.query_selector(".scroll").ok().flatten();
+        let words = line.and_then(|line| doc.get_node(line)?.children.first().copied());
+        if let Some(words) = words {
+            doc.mutate().set_node_text(words, &said);
+        }
+    }
+
+    /// Whether `(x, y)` of its document is in what `selector` finds.
+    fn is_on(&self, selector: &str, (x, y): (f32, f32)) -> bool {
+        let Some(doc) = self.doc.as_ref() else {
+            return false;
+        };
+        let doc = doc.inner();
+        let found = doc.query_selector(selector).ok().flatten();
+        found.and_then(|id| doc.get_node(id)).is_some_and(|node| {
+            let (at, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+            (at.x..at.x + size.width).contains(&x) && (at.y..at.y + size.height).contains(&y)
+        })
+    }
+
+    /// The button a point is on, while the card asks.
+    fn act_at(&self, at: (f32, f32)) -> Option<Act> {
+        self.asks.as_ref()?;
+        let on = |(selector, act)| self.is_on(selector, at).then_some(act);
+        [(".choose", Act::Choose), (".cancel", Act::Cancel)]
+            .into_iter()
+            .find_map(on)
+    }
+
+    /// It was in a frame that was shown at `now`, with nothing over it.
+    pub(crate) fn seen(&mut self, now: f64) {
+        self.shown.get_or_insert(now);
+    }
+
+    /// Something is over it. What was pressed on it is let go of there, and it settles again.
+    pub(crate) fn covered(&mut self) {
+        self.pressed = None;
+        self.shown = None;
+    }
+
+    /// Whether it has been there for long enough to be answered.
+    fn settled(&self, now: f64) -> bool {
+        self.shown.is_some_and(|shown| now - shown >= SETTLES)
+    }
+
+    /// The left button goes down. One that does before the card has settled presses nothing.
+    pub(crate) fn press(&mut self, at: (f32, f32), now: f64) {
+        self.pressed = self.act_at(at).filter(|_| self.settled(now));
+    }
+
+    /// The left button comes up: it asks for a button only when the press was on it too.
+    pub(crate) fn release_at(&mut self, at: (f32, f32)) -> Option<Act> {
+        let pressed = self.pressed.take()?;
+        (self.act_at(at) == Some(pressed)).then_some(pressed)
+    }
+
+    /// The person chose to pick a folder: the title of the dialog to open, once. The card stays,
+    /// with no buttons.
+    pub(crate) fn chosen(&mut self) -> Option<String> {
+        self.focus = None;
+        self.laid = None;
+        self.asks.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asker(&self) -> &str {
+        &self.asker
+    }
+
+    /// Whether it waits for one of its buttons, and no dialog is open yet.
+    pub(crate) fn asks(&self) -> bool {
+        self.asks.is_some()
+    }
+
+    /// Take a wheel step at `at` of its document, which scrolls the names when that is on the card.
+    pub(crate) fn wheel(&mut self, at: (f32, f32), (dx, dy): (f64, f64)) {
+        if !self.is_on(".note", at) {
+            return;
+        }
+        if let Some(doc) = self.doc.as_mut() {
+            crate::wheel_into_layer(doc.as_mut(), at.0, at.1, dx, dy);
+            self.raster.invalidate();
+            self.say_how_many_are_below();
+        }
+    }
+
+    /// A key goes down. Escape cancels. Tab goes to a button and on to the other, and Space
+    /// presses the one it is on once the card has settled. Enter does nothing: one typed for the app as the card came must
+    /// not open the dialog. The keys that scroll a page scroll the names.
+    pub(crate) fn key(
+        &mut self,
+        key: &winit::keyboard::Key,
+        repeat: bool,
+        now: f64,
+    ) -> Option<Act> {
+        use winit::keyboard::{Key, NamedKey};
+        let settled = self.settled(now);
+        // Nothing is asked of a card that has not been drawn.
+        let doc = self.doc.as_mut()?;
+        if self.asks.is_some() {
+            match key {
+                Key::Named(NamedKey::Escape) => return Some(Act::Cancel),
+                Key::Named(NamedKey::Tab) => {
+                    self.focus = Some(match self.focus {
+                        Some(Act::Cancel) => Act::Choose,
+                        Some(Act::Choose) | None => Act::Cancel,
+                    });
+                    self.laid = None;
+                    return None;
+                }
+                Key::Character(typed) if typed == " " => {
+                    return self.focus.filter(|_| settled && !repeat)
+                }
+                _ => {}
+            }
+        }
+        let mut doc = doc.inner_mut();
+        let list = doc.query_selector(".names").ok().flatten()?;
+        let height = doc.get_node(list)?.final_layout().size.height;
+        let (dx, dy) = crate::key_scroll_pixels(key, height.into())?;
+        doc.scroll_node_by_has_changed(list, dx, dy, |_| {});
+        drop(doc);
+        self.raster.invalidate();
+        self.say_how_many_are_below();
+        None
     }
 
     /// Let go of its pixels, which belong to the window they were drawn in. It is drawn again.
@@ -214,38 +468,80 @@ impl Note {
         self.built = None;
     }
 
-    /// The sentence on the card.
-    pub(crate) fn text(&self) -> String {
-        let CopiesAsked { count, names } = &self.saving;
-        let mut named = names.join(", ");
-        let more = (*count as usize).saturating_sub(names.len());
-        if more > 0 && !named.is_empty() {
-            named = format!("{named} and {more} more");
+    /// What the card is headed.
+    fn heading(&self) -> String {
+        match self.count {
+            1 => "Save a copy of 1 file".to_owned(),
+            count => format!("Save copies of {count} files"),
         }
-        let (what, they) = if *count == 1 {
-            ("a copy of 1 file", "It will be an ordinary file")
-        } else {
-            ("copies of files", "They will be ordinary files")
-        };
-        let what = what.replace("of files", &format!("of {count} files"));
-        let colon = if named.is_empty() { "" } else { ": " };
-        format!("Saving {what}{colon}{named}. {they} on this computer, not sealed.")
+    }
+
+    /// What it says where the names given are not as many as the files.
+    fn unlisted(&self) -> Option<String> {
+        let (count, named) = (self.count as usize, self.named);
+        let is = |n: usize| if n == 1 { "is" } else { "are" };
+        match count.checked_sub(named) {
+            Some(0) => None,
+            Some(_) if named == 0 => Some("No names were given.".to_owned()),
+            Some(more) => Some(format!("and {more} more that {} not listed", is(more))),
+            None => Some(format!(
+                "{named} names were given for {count} {}.",
+                if count == 1 { "file" } else { "files" }
+            )),
+        }
     }
 
     fn html(&self, theme: Theme, contrast: Contrast) -> String {
+        let unlisted = self.unlisted().map_or(String::new(), |said| {
+            format!("<div class=\"unlisted\">{said}</div>")
+        });
+        let kept = if self.count == 1 {
+            "It will be an ordinary file"
+        } else {
+            "They will be ordinary files"
+        };
         format!(
             "<html data-theme=\"{theme}\" data-contrast=\"{contrast}\"><head><style>{TOKENS_CSS}\n\
-             html, body {{ margin: 0; padding: 0; background: transparent; }}\n\
-             body {{ padding: var(--space-3) var(--space-5); font-family: var(--font-ui); }}\n\
-             .note {{ box-sizing: border-box; padding: var(--space-3) var(--space-4);\n\
+             html, body {{ margin: 0; padding: 0; height: 100%; background: transparent; }}\n\
+             body {{ box-sizing: border-box; padding: var(--space-3) var(--space-5);\n\
+               display: flex; flex-direction: column; align-items: center;\n\
+               justify-content: center; font-family: var(--font-ui); }}\n\
+             .note {{ box-sizing: border-box; width: 420px; max-width: 100%; min-height: 0; padding: var(--space-3) var(--space-4);\n\
+               display: flex; flex-direction: column; gap: var(--space-2);\n\
                background: var(--door-card); border-radius: var(--radius-md);\n\
                border: var(--border-hairline) solid var(--door-edge); color: var(--door-text);\n\
-               font-size: var(--text-footnote); line-height: var(--leading-footnote);\n\
-               overflow-wrap: anywhere; }}\n\
-             </style></head><body><div class=\"note\" role=\"status\">{text}</div></body></html>",
+               font-size: var(--text-footnote); line-height: var(--leading-footnote); }}\n\
+             .heading, .asker, .unlisted, .scroll, .kept, .acts {{ flex: none; }}\n\
+             .heading, .asker {{ overflow-wrap: anywhere; }}\n\
+             .heading {{ font-size: var(--text-callout); font-weight: var(--weight-medium); }}\n\
+             .names {{ min-height: 0; overflow-y: auto; }}\n\
+             .name {{ padding: var(--space-1) 0; white-space: pre-wrap; overflow-wrap: anywhere;\n\
+               border-top: var(--border-hairline) solid var(--door-quiet); }}\n\
+             .scroll {{ display: none; }}\n\
+             .scrolls .scroll {{ display: block; }}\n\
+             .asker, .kept {{ color: var(--door-text-quiet); }}\n\
+             .acts {{ display: none; gap: var(--space-3); }}\n\
+             .asks .acts {{ display: flex; }}\n\
+             .act {{ flex: 1; display: flex; align-items: center; justify-content: center;\n\
+               min-height: var(--space-10); border-radius: var(--btn-radius);\n\
+               font-size: var(--text-callout); font-weight: var(--weight-medium); }}\n\
+             .choose {{ background: var(--door-primary); color: var(--door-primary-text); }}\n\
+             .cancel {{ background: var(--door-quiet); color: var(--door-quiet-text); }}\n\
+             .on-choose .choose, .on-cancel .cancel {{ box-shadow: var(--door-focus); }}\n\
+             </style></head><body><div class=\"note\" role=\"dialog\" aria-label=\"{heading}\">\
+             <div class=\"heading\">{heading}</div>\
+             <div class=\"asker\">Asked by {asker}</div>\
+             <div class=\"names\" role=\"list\">{rows}</div>{unlisted}\
+             <div class=\"scroll\">Scroll to see every name.</div>\
+             <div class=\"kept\">{kept} on this computer, outside Kotton.</div>\
+             <div class=\"acts\"><div class=\"act cancel\" role=\"button\">Cancel</div>\
+             <div class=\"act choose\" role=\"button\">Choose a folder…</div></div>\
+             </div></body></html>",
             theme = theme.attr(),
             contrast = contrast.attr(),
-            text = escaped(&self.text()),
+            heading = self.heading(),
+            asker = escaped(&self.asker),
+            rows = self.rows,
         )
     }
 }
@@ -256,57 +552,353 @@ mod tests {
 
     fn note(count: u32, names: &[&str]) -> Note {
         let names = names.iter().map(|n| (*n).to_owned()).collect();
-        Note::new(CopiesAsked { count, names })
+        Note::new(CopiesAsked { count, names }, "a title".to_owned(), "Files")
+    }
+
+    /// `n` names, each its own.
+    fn names(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("Letter {i}.pdf")).collect()
+    }
+
+    fn all_of(n: usize) -> Note {
+        let (count, names) = (n as u32, names(n));
+        Note::new(CopiesAsked { count, names }, "a title".to_owned(), "Files")
+    }
+
+    const DESK: (f32, f32) = (1280.0, 700.0);
+
+    /// Laid out over a desk this size.
+    fn laid(mut note: Note) -> Note {
+        let size = (DESK.0 as u32, DESK.1 as u32);
+        note.lay_out(size, 1.0, Theme::Light, Contrast::Standard, 0.0);
+        note
+    }
+
+    fn with<T>(note: &Note, selector: &str, read: impl Fn(&blitz_dom::Node) -> T) -> Vec<T> {
+        let doc = note.doc.as_ref().unwrap().inner();
+        let found = doc.query_selector_all(selector).unwrap();
+        found
+            .iter()
+            .map(|id| read(doc.get_node(*id).unwrap()))
+            .collect()
+    }
+
+    /// The top and the bottom of what `selector` finds, where it is laid out before any scroll.
+    fn spans(note: &Note, selector: &str) -> Vec<(f32, f32)> {
+        with(note, selector, |node| {
+            let top = node.absolute_position(0.0, 0.0).y;
+            (top, top + node.final_layout().size.height)
+        })
+    }
+
+    fn scrolled(note: &Note) -> f64 {
+        with(note, ".names", |list| list.scroll_offset().y)[0]
+    }
+
+    fn scrolls(note: &Note) -> bool {
+        with(note, ".scroll", |line| {
+            line.final_layout().size.height > 0.0
+        })[0]
+    }
+
+    /// **Every name is on the card, in the order given**, under how many there are.
+    #[test]
+    fn every_name_is_listed_in_order() {
+        for (n, heading) in [
+            (1, "Save a copy of 1 file"),
+            (3, "Save copies of 3 files"),
+            (40, "Save copies of 40 files"),
+            (1024, "Save copies of 1024 files"),
+        ] {
+            let note = laid(all_of(n));
+            assert_eq!(with(&note, ".heading", |h| h.text_content()), [heading]);
+            assert_eq!(with(&note, ".name", |name| name.text_content()), names(n));
+            assert!(spans(&note, ".name")
+                .windows(2)
+                .all(|two| two[0].1 <= two[1].0 + 1.0));
+            assert_eq!(with(&note, ".unlisted", |_| ()), []);
+            assert_eq!(scrolls(&note), n >= 40, "{n} names");
+        }
+        // Not in the order of the alphabet, and one that is there twice is there twice.
+        let note = laid(note(3, &["b.txt", "a.pdf", "b.txt"]));
+        let listed = with(&note, ".name", |name| name.text_content());
+        assert_eq!(listed, ["b.txt", "a.pdf", "b.txt"]);
+    }
+
+    /// **A card that was not given every name says so**, and how many it was not given.
+    #[test]
+    fn names_that_were_not_given_are_counted() {
+        let three = ["a.pdf", "b.txt", "c.png"];
+        for (count, names, said) in [
+            (12, &three[..], "and 9 more that are not listed"),
+            (4, &three[..], "and 1 more that is not listed"),
+            (5, &[][..], "No names were given."),
+            (2, &three[..], "3 names were given for 2 files."),
+        ] {
+            let note = laid(note(count, names));
+            assert_eq!(with(&note, ".unlisted", |line| line.text_content()), [said]);
+            assert_eq!(with(&note, ".name", |name| name.text_content()), names);
+        }
     }
 
     #[test]
-    fn the_note_says_what_is_copied_out_and_that_it_is_not_sealed() {
+    fn the_note_says_that_copies_are_outside_and_shows_a_name_as_text() {
+        let kept = |note: &Note| with(note, ".kept", |line| line.text_content()).remove(0);
+        let one = laid(note(1, &["<b>a</b> &amp;  b"]));
         assert_eq!(
-            note(3, &["a.pdf", "b.txt", "c.png"]).text(),
-            "Saving copies of 3 files: a.pdf, b.txt, c.png. They will be ordinary files on this \
-             computer, not sealed."
+            kept(&one),
+            "It will be an ordinary file on this computer, outside Kotton."
         );
         assert_eq!(
-            note(5, &["a.pdf", "b.txt", "c.png"]).text(),
-            "Saving copies of 5 files: a.pdf, b.txt, c.png and 2 more. They will be ordinary \
-             files on this computer, not sealed."
+            with(&one, ".name", |n| n.text_content()),
+            ["<b>a</b> &amp;  b"]
         );
+        let three = laid(all_of(3));
         assert_eq!(
-            note(1, &["a.pdf"]).text(),
-            "Saving a copy of 1 file: a.pdf. It will be an ordinary file on this computer, not \
-             sealed."
+            kept(&three),
+            "They will be ordinary files on this computer, outside Kotton."
         );
-        let page = note(1, &["<b>a</b>"]).html(Theme::Light, Contrast::Standard);
-        assert!(page.contains("&lt;b&gt;a&lt;/b&gt;") && !page.contains("<b>"));
     }
 
-    /// The longest names there are, in the widest letters, are inside the note's document.
+    /// **The dialog's title has the count and no name**, however many names there are.
+    #[test]
+    fn no_name_is_in_the_title() {
+        for n in [1, 3, 40, 1024] {
+            let (count, names) = (n as u32, names(n));
+            let asked = CopiesAsked { count, names };
+            let title = title(ComputerPick::SaveInto, Some(&asked)).unwrap();
+            assert!(title.contains(&n.to_string()), "{title}");
+            assert!(
+                !title.contains("Letter") && !title.contains(".pdf"),
+                "{title}"
+            );
+        }
+    }
+
+    /// **The last of a list that does not fit can be reached**, by the wheel and by the keyboard,
+    /// and the rest of the card stays in sight.
+    #[test]
+    fn a_long_list_scrolls_to_its_last_name() {
+        use winit::keyboard::{Key, NamedKey};
+        for n in [40, 1024] {
+            let mut note = laid(all_of(n));
+            let list = spans(&note, ".names")[0];
+            let far = f64::from(spans(&note, ".name")[n - 1].1 - list.1);
+            assert!(far > 0.0, "{n} names fit");
+            assert!(spans(&note, ".kept")[0].1 < DESK.1);
+
+            let on = (DESK.0 / 2.0, (list.0 + list.1) / 2.0);
+            note.wheel((20.0, on.1), (0.0, -60.0));
+            assert_eq!(scrolled(&note), 0.0, "beside the card");
+            note.wheel(on, (0.0, -60.0));
+            assert_eq!(scrolled(&note), 60.0);
+            note.wheel(on, (0.0, -1e6));
+            assert!(
+                (scrolled(&note) - far).abs() < 1.5,
+                "{} of {far}",
+                scrolled(&note)
+            );
+
+            assert_eq!(note.key(&Key::Named(NamedKey::Home), false, 9.0), None);
+            assert_eq!(scrolled(&note), 0.0);
+            assert_eq!(note.key(&Key::Named(NamedKey::End), false, 9.0), None);
+            assert!((scrolled(&note) - far).abs() < 1.5);
+        }
+    }
+
+    /// **The line under a list that does not fit says how many names are below**, as it scrolls,
+    /// and is not there when the list fits.
+    #[test]
+    fn the_scroll_line_counts_what_is_below() {
+        let line = |note: &Note| with(note, ".scroll", |line| line.text_content()).remove(0);
+        let mut note = laid(all_of(40));
+        let list = spans(&note, ".names")[0];
+        let rows = spans(&note, ".name");
+        let below = rows.iter().filter(|row| row.1 > list.1 + 1.0).count();
+        assert!((10..35).contains(&below), "{below}");
+        let more = |n: usize| format!("{n} more below. Scroll to see every name.");
+        assert_eq!(line(&note), more(below));
+        let on = (DESK.0 / 2.0, (list.0 + list.1) / 2.0);
+        let row = f64::from(rows[1].0 - rows[0].0);
+        note.wheel(on, (0.0, -row * 5.0));
+        assert_eq!(line(&note), more(below - 5));
+        note.wheel(on, (0.0, -1e6));
+        assert_eq!(line(&note), "Scroll to see every name.");
+        note.lay_out((1280, 1600), 1.0, Theme::Light, Contrast::Standard, 0.0);
+        assert!(!scrolls(&note), "there is room for all of them now");
+        assert!(!scrolls(&laid(all_of(3))));
+    }
+
+    /// **The card is in the middle**, and inside the smallest window, and says who asked.
+    #[test]
+    fn the_card_is_in_the_middle_and_names_the_app() {
+        for (n, (w, h)) in [(1, (1280, 700)), (40, (1280, 700)), (40, (520, 660))] {
+            let mut note = all_of(n);
+            note.lay_out((w, h), 1.0, Theme::Light, Contrast::Standard, 0.0);
+            let (at, size) = with(&note, ".note", |card| {
+                (card.absolute_position(0.0, 0.0), card.final_layout().size)
+            })[0];
+            let (right, foot) = (w as f32 - at.x - size.width, h as f32 - at.y - size.height);
+            assert!(at.x > 0.0 && at.y > 0.0);
+            assert!((at.x - right).abs() <= 1.0 && (at.y - foot).abs() <= 1.0);
+            let asker = with(&note, ".asker", |line| line.text_content());
+            assert_eq!(asker, ["Asked by Files"]);
+        }
+    }
+
+    /// **A name is drawn as it is written, on lines of its own**: what would hide or turn text, or
+    /// break the line, is a mark a person can see. One too long to draw keeps its extension.
+    #[test]
+    fn a_name_cannot_hide_or_turn_or_go_on_for_ever() {
+        let odd = "a\u{202e}fdp.exe\nb\u{200b}\u{2066}\t\u{2028}\u{feff}.txt";
+        let shown = "a\u{fffd}fdp.exe\u{fffd}b\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}.txt";
+        let mut note = note(1, &[odd]);
+        assert!(!note.rows.contains(['\u{202e}', '\n', '\u{2066}']));
+        note = laid(note);
+        assert_eq!(with(&note, ".name", |name| name.text_content()), [shown]);
+
+        let whole = format!("{}.pdf", "é".repeat(DRAWN_CHARS - 4));
+        assert_eq!(drawn_name(&whole), whole);
+        let cut = drawn_name(&format!("{}.pdf", "é".repeat(5000)));
+        assert_eq!(cut, format!("{}….pdf", "é".repeat(DRAWN_CHARS - 5)));
+        let bare = drawn_name(&format!("a.{}", "é".repeat(5000)));
+        assert_eq!(bare.chars().count(), DRAWN_CHARS);
+        assert!(bare.ends_with("é…"));
+        let real = CopiesAsked::of(&[format!("/{odd}")]).names.remove(0);
+        assert_eq!(drawn_name(odd), real, "the daemon's marks are these");
+    }
+
+    /// **The buttons are there until the folder is asked for**, and each acts by a press and a
+    /// release on it. The keyboard gets to them by Tab, and Enter opens nothing.
+    #[test]
+    fn the_card_asks_until_a_folder_is_asked_for() {
+        use winit::keyboard::{Key, NamedKey};
+        let middle = |note: &Note, selector: &str| {
+            with(note, selector, |node| {
+                let (at, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+                (at.x + size.width / 2.0, at.y + size.height / 2.0)
+            })[0]
+        };
+        for n in [1, 40] {
+            let mut note = laid(all_of(n));
+            note.seen(0.0);
+            let words = with(&note, ".act", |act| act.text_content());
+            assert_eq!(words, ["Cancel", "Choose a folder…"]);
+            let (choose, cancel) = (middle(&note, ".choose"), middle(&note, ".cancel"));
+            let heading = middle(&note, ".heading");
+            for (down, up, act) in [
+                (choose, choose, Some(Act::Choose)),
+                (cancel, cancel, Some(Act::Cancel)),
+                (choose, cancel, None),
+                (heading, choose, None),
+                (choose, (2.0, 2.0), None),
+            ] {
+                note.press(down, 9.0);
+                assert_eq!(note.release_at(up), act);
+            }
+            assert_eq!(note.release_at(choose), None, "a release with no press");
+
+            let space = Key::Character(" ".into());
+            let (tab, enter) = (Key::Named(NamedKey::Tab), Key::Named(NamedKey::Enter));
+            assert_eq!(
+                note.key(&space, false, 9.0),
+                None,
+                "the keyboard is on no button"
+            );
+            for act in [Act::Cancel, Act::Choose, Act::Cancel, Act::Choose] {
+                assert_eq!(note.key(&tab, false, 9.0), None);
+                assert_eq!(note.key(&enter, false, 9.0), None);
+                assert_eq!(note.key(&space, true, 9.0), None, "it is held down");
+                assert_eq!(note.key(&space, false, 9.0), Some(act));
+            }
+            let escape = Key::Named(NamedKey::Escape);
+            assert_eq!(note.key(&escape, false, 9.0), Some(Act::Cancel));
+
+            assert_eq!(note.chosen().as_deref(), Some("a title"));
+            assert!(!note.asks() && note.chosen().is_none());
+            let note = laid(note);
+            assert_eq!(
+                with(&note, ".acts", |acts| acts.final_layout().size.height),
+                [0.0]
+            );
+            let mut note = note;
+            note.press(choose, 9.0);
+            assert_eq!(note.release_at(choose), None);
+            assert_eq!(note.key(&escape, false, 9.0), None, "the dialog is open");
+        }
+    }
+
+    /// **The buttons act once the card has been shown for half a second**, counted from the frame
+    /// it was first in. A press before that is nothing, whenever it is let go, and so is Space.
+    #[test]
+    fn a_button_acts_once_the_card_has_settled() {
+        use winit::keyboard::{Key, NamedKey};
+        let mut note = laid(all_of(3));
+        let choose = with(&note, ".choose", |node| {
+            let (at, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+            (at.x + size.width / 2.0, at.y + size.height / 2.0)
+        })[0];
+        let space = Key::Character(" ".into());
+        note.key(&Key::Named(NamedKey::Tab), false, 0.0);
+        let both = |note: &mut Note, now: f64| {
+            note.press(choose, now);
+            (note.release_at(choose), note.key(&space, false, now))
+        };
+        assert_eq!(
+            both(&mut note, 60.0),
+            (None, None),
+            "it was in no frame yet"
+        );
+        note.seen(100.0);
+        note.seen(100.4);
+        assert_eq!(both(&mut note, 100.49), (None, None));
+        let acts = (Some(Act::Choose), Some(Act::Cancel));
+        assert_eq!(both(&mut note, 100.5), acts);
+        // Pressed too soon and let go in time.
+        note.press(choose, 100.4);
+        assert_eq!(note.release_at(choose), None);
+        // A question over it takes the release, and it is in front of nobody meanwhile.
+        note.press(choose, 101.0);
+        note.covered();
+        assert_eq!(note.release_at(choose), None);
+        assert_eq!(both(&mut note, 200.0), (None, None));
+        note.seen(200.0);
+        assert_eq!(both(&mut note, 200.4), (None, None));
+        assert_eq!(both(&mut note, 200.5), acts);
+        // Escape saves nothing, and need not wait.
+        note.covered();
+        let escape = Key::Named(NamedKey::Escape);
+        assert_eq!(note.key(&escape, false, 200.0), Some(Act::Cancel));
+    }
+
+    /// **The document is built once**: a window that changes size lays out the one there is, and
+    /// the names stay where they were scrolled to.
+    #[test]
+    fn a_new_size_keeps_the_document() {
+        let mut note = laid(all_of(1024));
+        note.wheel((640.0, 300.0), (0.0, -600.0));
+        note.lay_out((520, 500), 1.0, Theme::Light, Contrast::Standard, 0.0);
+        assert_eq!(scrolled(&note), 600.0);
+        assert!(spans(&note, ".kept")[0].1 < 500.0);
+        note.lay_out((520, 500), 1.0, Theme::Dark, Contrast::Standard, 0.0);
+        assert_eq!(scrolled(&note), 0.0, "a theme is a new document");
+    }
+
+    /// The longest names there are, in the widest letters, wrap inside the card, and as many as
+    /// the desk has room for need no scroll.
     #[test]
     fn the_longest_names_fit() {
         let long = "W".repeat(CopiesAsked::NAME_CHARS);
-        let mut note = note(u32::MAX, &[&long, &long, &long]);
-        let (w, h) = (Note::SIZE.0 as u32, Note::SIZE.1 as u32);
-        note.lay_out((w, h), 1.0, Theme::Light, Contrast::Standard);
-        let mut doc = note.doc.take().unwrap();
-        doc.inner_mut().resolve(0.0);
-        let doc = doc.inner();
-        let card = doc.get_node(doc.query_selector(".note").unwrap().unwrap());
-        let card = card.unwrap();
-        let (at, size) = (card.absolute_position(0.0, 0.0), card.final_layout().size);
-        assert!(at.y + size.height < h as f32, "{at:?} {size:?}");
-        assert!(at.x > 0.0 && at.x + size.width < w as f32);
-        assert!(card.final_layout().scrollable_overflow_rect.right <= size.width);
-    }
-
-    #[test]
-    fn the_note_stays_on_the_desk() {
-        let work = kurbo::Rect::new(0.0, 30.0, 1000.0, 700.0);
-        for over in [
-            kurbo::Rect::new(-500.0, 40.0, 60.0, 400.0),
-            kurbo::Rect::new(900.0, 650.0, 1500.0, 1000.0),
-        ] {
-            let rect = Note::rect(over, work);
-            assert_eq!(work.union(rect), work, "{rect:?}");
+        for n in [1, 3, 7] {
+            let note = laid(note(u32::MAX, &vec![&*long; n]));
+            assert!(!scrolls(&note), "{n} names");
+            assert!(spans(&note, ".note")[0].1 < DESK.1);
+            for wide in with(&note, ".note, .name", |node| {
+                let layout = node.final_layout();
+                layout.scrollable_overflow_rect.right - layout.size.width
+            }) {
+                assert!(wide <= 0.0, "{wide} past the edge");
+            }
         }
     }
 
