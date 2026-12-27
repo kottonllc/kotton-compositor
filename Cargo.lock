@@ -563,6 +563,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bstr"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
+dependencies = [
+ "memchr",
+ "regex-automata",
+ "serde_core",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2040,7 +2051,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "kotton-common"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9#83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9"
+source = "git+https://github.com/kottonllc/kotton?rev=f061cc562f4f69be02d799b6879698493d384d6e#f061cc562f4f69be02d799b6879698493d384d6e"
 dependencies = [
  "anyhow",
 ]
@@ -2048,7 +2059,7 @@ dependencies = [
 [[package]]
 name = "kotton-ed25519"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9#83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9"
+source = "git+https://github.com/kottonllc/kotton?rev=f061cc562f4f69be02d799b6879698493d384d6e#f061cc562f4f69be02d799b6879698493d384d6e"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
@@ -2057,7 +2068,7 @@ dependencies = [
 [[package]]
 name = "kotton-ipc"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9#83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9"
+source = "git+https://github.com/kottonllc/kotton?rev=f061cc562f4f69be02d799b6879698493d384d6e#f061cc562f4f69be02d799b6879698493d384d6e"
 dependencies = [
  "async-trait",
  "kotton-common",
@@ -2074,7 +2085,7 @@ dependencies = [
 [[package]]
 name = "kotton-pair"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9#83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9"
+source = "git+https://github.com/kottonllc/kotton?rev=f061cc562f4f69be02d799b6879698493d384d6e#f061cc562f4f69be02d799b6879698493d384d6e"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -2094,7 +2105,7 @@ dependencies = [
 [[package]]
 name = "kotton-schemas"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9#83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9"
+source = "git+https://github.com/kottonllc/kotton?rev=f061cc562f4f69be02d799b6879698493d384d6e#f061cc562f4f69be02d799b6879698493d384d6e"
 dependencies = [
  "blake3",
  "bs58",
@@ -2110,7 +2121,7 @@ dependencies = [
 [[package]]
 name = "kotton-sys"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9#83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9"
+source = "git+https://github.com/kottonllc/kotton?rev=f061cc562f4f69be02d799b6879698493d384d6e#f061cc562f4f69be02d799b6879698493d384d6e"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2128,7 +2139,7 @@ dependencies = [
 [[package]]
 name = "kotton-wire"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9#83a1695961ea4dc458da749fd8b3e1ffcb3a6ab9"
+source = "git+https://github.com/kottonllc/kotton?rev=f061cc562f4f69be02d799b6879698493d384d6e#f061cc562f4f69be02d799b6879698493d384d6e"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2163,6 +2174,8 @@ dependencies = [
  "kotton-wire",
  "kurbo",
  "naga",
+ "nix",
+ "opener",
  "peniko",
  "png 0.17.16",
  "pollster",
@@ -2417,6 +2430,15 @@ dependencies = [
  "bitflags 2.13.1",
  "cfg-if",
  "libc",
+]
+
+[[package]]
+name = "normpath"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b11ce00d2594068e8a27c9146fdc5cf9f3ac38eb42c7cd34d05fea618873ac9f"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2730,6 +2752,17 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
+name = "opener"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2b03ff07a220d0d0ec9a1f0f238951b7967a5a2e96aefcd21a117b1083415e9"
+dependencies = [
+ "bstr",
+ "normpath",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "orbclient"

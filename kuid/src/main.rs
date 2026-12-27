@@ -61,7 +61,11 @@ mod field;
 #[cfg(any(feature = "kuid-desktop", test))]
 mod fonts;
 #[cfg(feature = "kuid-desktop")]
+mod handed;
+#[cfg(feature = "kuid-desktop")]
 mod mutation;
+#[cfg(feature = "kuid-desktop")]
+mod outside;
 #[cfg(feature = "kuid-desktop")]
 mod pick;
 
@@ -178,6 +182,8 @@ fn wants_client_decorations() -> bool {
 /// The status it ends with is [`Leaving`]'s.
 #[cfg(feature = "kuid-desktop")]
 fn main() -> io::Result<std::process::ExitCode> {
+    // Before there is another thread: the environment is the whole process's.
+    handed::keep_from_programs();
     start_logging();
     // `DEC-0076`, and the first thing this process does after it can speak. Nothing has
     // been created yet — no event loop, no window, no surface, no tokio runtime — so a
@@ -214,6 +220,7 @@ fn main() -> io::Result<std::process::ExitCode> {
         why.clone(),
         pick::Picker {
             dialogs: Box::new(pick::Computer),
+            programs: Box::new(outside::Computer),
             runtime: rt.handle(),
         },
     );
@@ -379,6 +386,11 @@ enum BackgroundMsg {
     },
     /// What the person picked in the computer's dialog `id`.
     Picked { id: u64, picked: pick::Picked },
+    /// What became of the ask `id` to open a file in another program.
+    OutsideAnswered {
+        id: u64,
+        answer: kotton_wire::kuid_ipc::OutsideAnswer,
+    },
     /// The person closed the window. The last thing this process says.
     Quit,
 }
@@ -461,6 +473,9 @@ async fn forward_events(
                 CompositorEvent::PromptAnswered { id, answer }
             }
             BackgroundMsg::Picked { id, picked } => picked.told(id),
+            BackgroundMsg::OutsideAnswered { id, answer } => {
+                CompositorEvent::OutsideAnswered { id, answer }
+            }
             BackgroundMsg::Quit => CompositorEvent::QuitRequested,
         };
         if event_tx.send(FromCompositor::Event(event)).is_err() {
@@ -537,6 +552,15 @@ enum KuidEvent {
         handle: SurfaceHandle,
         pick: kotton_wire::kuid_ipc::ComputerPick,
         saving: Option<kotton_wire::kuid_ipc::CopiesAsked>,
+    },
+    /// The daemon asks whether the file `name`, at `path`, may be opened in another program. The
+    /// card is over the window `handle`. Neither text is printed.
+    Outside {
+        id: u64,
+        handle: SurfaceHandle,
+        name: kotton_wire::ipc::SecretText,
+        path: kotton_wire::ipc::SecretText,
+        how: kotton_wire::kuid_ipc::OutsideHow,
     },
     /// The dialog that was open has ended. Not the daemon's: the task that awaited it says so.
     PickEnded(pick::Picked),
@@ -647,6 +671,19 @@ async fn serve_surface_channel(
                 handle,
                 pick,
                 saving,
+            },
+            KuidRequest::OutsideRaise {
+                id,
+                handle,
+                name,
+                path,
+                how,
+            } => KuidEvent::Outside {
+                id,
+                handle,
+                name,
+                path,
+                how,
             },
         };
         {
@@ -943,7 +980,8 @@ struct KuidApp {
     /// leads to it, the landlord's drop, reaches it only as the daemon's own question about a
     /// vault the person runs and a pool that vault keeps (`dropped_once_typed_back`).
     prompt: Option<PromptLayer>,
-    /// The computer's file dialogs, and the one that is open, if one is.
+    /// The computer's file dialogs and programs, and the dialog that is open or the card that is
+    /// up, if one is.
     picker: pick::Picker,
     picking: Option<pick::Picking>,
     /// **The screen's base, rasterised** — the `Background` surface's retained buffer.
@@ -9907,7 +9945,7 @@ impl Frame for PassFrame {
 /// — shadow, bar and document — are drawn inside one [`Frame::begin_tween`]. `ghosts` are the
 /// windows that have left the stack and are still being seen to go, drawn where they stood.
 ///
-/// `note` is the card that says what is saved ([`pick::Note`]), and where its document is.
+/// `note` is the card that says what is saved or opened ([`pick::Note`]), and where its document is.
 ///
 /// `prompt` is the card's pixels, the rect they cover, and whether there is a desk under them to
 /// dim. Over kuid's own ground there is none: the ground is one flat colour, with no grain.
@@ -15238,7 +15276,7 @@ fn prompt_backdrop_with(
     })
 }
 
-/// The note on what an open file dialog is for, if it has one and the surface that asked is still
+/// The card that is up, or that is there while a file dialog is open, if there is one and the surface that asked is still
 /// drawn, and where its document goes: over all that a prompt's covers, so that nothing under it
 /// looks live. The card is in the middle of it. `desk` is the desktop's logical size.
 #[cfg(feature = "kuid-desktop")]
@@ -18056,8 +18094,10 @@ impl KuidApp {
         }
         self.desktop_pointer = pointer;
         match act {
-            Some(pick::Act::Choose) => self.choose_a_folder(),
-            Some(pick::Act::Cancel) => self.end_pick(pick::Picked::of(Some(Vec::new()))),
+            Some(pick::Act::Choose) => self.do_what_the_card_asks(),
+            Some(pick::Act::Cancel) => {
+                self.end_card(kotton_wire::kuid_ipc::OutsideAnswer::Declined);
+            }
             None => {}
         }
         if !matches!(
@@ -18092,12 +18132,13 @@ impl KuidApp {
         place_note(self.picking.as_mut()?, layers, self.desktop, desk)
     }
 
-    /// The window that asked may be gone or minimised, and its card with it. The daemon is told what
-    /// it is told of "Cancel". One whose dialog is open is answered when that ends.
+    /// The window that asked may be gone or minimised, and its card with it. Of copies the daemon is
+    /// told what it is told of "Cancel", and of a file to open that the card was not shown. One whose
+    /// dialog is open is answered when that ends.
     fn end_a_card_with_no_window(&mut self) {
         let asks = |p: &pick::Picking| p.note.as_ref().is_some_and(pick::Note::asks);
         if self.picking.as_ref().is_some_and(asks) && self.note_placed().is_none() {
-            self.end_pick(pick::Picked::of(Some(Vec::new())));
+            self.end_card(kotton_wire::kuid_ipc::OutsideAnswer::NotShown);
         }
     }
 
@@ -18927,7 +18968,7 @@ impl KuidApp {
                 }
                 self.prompt_ime = Some(wanted);
             }
-            // **What the open file dialog is for**, over the window that asked for it, and on no
+            // **The card, or what the open file dialog is for**, over the window that asked for it, and on no
             // desk that no longer has that window.
             let desk = (w as f64 / scale, h as f64 / scale);
             let mut note_rect = None;
@@ -19559,12 +19600,20 @@ impl KuidApp {
                 saving,
             } => self.open_dialog(id, handle, pick, saving),
             KuidEvent::PickEnded(picked) => self.end_pick(picked),
+            KuidEvent::Outside {
+                id,
+                handle,
+                name,
+                path,
+                how,
+            } => self.ask_to_open_outside(id, handle, &name, path, how),
             KuidEvent::Leave(why) => leave(self, event_loop, why),
         }
     }
 
     /// A file dialog is asked for. To pick files it opens at once. To save copies the card comes
-    /// first, and the dialog opens when the person asks for it there ([`Self::choose_a_folder`]).
+    /// first, and the dialog opens when the person asks for it there
+    /// ([`Self::do_what_the_card_asks`]).
     /// One is open at a time, and only for a surface there is.
     fn open_dialog(
         &mut self,
@@ -19574,14 +19623,11 @@ impl KuidApp {
         saving: Option<kotton_wire::kuid_ipc::CopiesAsked>,
     ) {
         use kotton_wire::kuid_ipc::ComputerPick;
-        let there =
-            self.desktop == Some(handle) || self.shown_layers().iter().any(|l| l.handle == handle);
-        let title = pick::title(pick, saving.as_ref()).filter(|_| there && self.picking.is_none());
+        let title = pick::title(pick, saving.as_ref())
+            .filter(|_| self.has_surface(handle) && self.picking.is_none());
         let note = match (title, pick, saving) {
             (Some(title), ComputerPick::SaveInto, Some(saving)) => {
-                let layer = self.composited.iter().find(|l| l.handle == handle);
-                let asker = layer.map_or(&self.desktop_name, |l| &l.name);
-                Some(pick::Note::new(saving, title, asker))
+                Some(pick::Note::new(saving, title, self.name_of(handle)))
             }
             (Some(title), ComputerPick::Files, _) if self.show_dialog(pick, &title) => None,
             _ => {
@@ -19589,26 +19635,89 @@ impl KuidApp {
                 return;
             }
         };
-        if note.is_some() {
+        self.put_up(pick::Picking { id, handle, note });
+    }
+
+    /// The daemon asks whether the file `name` may be opened in another program. The card asks the
+    /// person, and the program is started when they choose Open there
+    /// ([`Self::do_what_the_card_asks`]). Nothing is drawn, and the answer is that nothing was
+    /// shown, where another card or dialog is up, where the window is gone or minimised, and for
+    /// the computer's own chooser, which is not built.
+    fn ask_to_open_outside(
+        &mut self,
+        id: u64,
+        handle: SurfaceHandle,
+        name: &kotton_wire::ipc::SecretText,
+        path: kotton_wire::ipc::SecretText,
+        how: kotton_wire::kuid_ipc::OutsideHow,
+    ) {
+        use kotton_wire::kuid_ipc::{OutsideAnswer, OutsideHow};
+        let minimised = |l: &CompositedLayer| l.handle == handle && l.minimised;
+        if how != OutsideHow::Default
+            || self.picking.is_some()
+            || !self.has_surface(handle)
+            || self.shown_layers().iter().any(minimised)
+        {
+            self.answer_outside(id, OutsideAnswer::NotShown);
+            return;
+        }
+        let note = Some(pick::Note::outside(name, path, self.name_of(handle)));
+        self.put_up(pick::Picking { id, handle, note });
+    }
+
+    /// Whether the desk has the surface `handle`, or is it.
+    fn has_surface(&self, handle: SurfaceHandle) -> bool {
+        self.desktop == Some(handle) || self.shown_layers().iter().any(|l| l.handle == handle)
+    }
+
+    /// The name the daemon opened the surface `handle` with, or the desktop's surface if it is no
+    /// window.
+    fn name_of(&self, handle: SurfaceHandle) -> &str {
+        let layer = self.composited.iter().find(|l| l.handle == handle);
+        layer.map_or(&self.desktop_name, |l| &l.name)
+    }
+
+    /// Put up a card, or note that a dialog is open.
+    fn put_up(&mut self, picking: pick::Picking) {
+        if picking.note.is_some() {
             // What is held down as the card comes is not for it, and nothing goes on being
             // dragged under it.
             self.typing.swallow_held();
             self.end_drag();
             self.take_the_press_away();
         }
-        self.picking = Some(pick::Picking { id, handle, note });
+        self.picking = Some(picking);
         self.request_desktop_redraw();
     }
 
-    /// The person asked on the card for the dialog that picks a folder.
-    fn choose_a_folder(&mut self) {
+    /// The person said yes on the card: open the dialog that picks a folder, or start the
+    /// computer's program for the file.
+    fn do_what_the_card_asks(&mut self) {
         let note = self.picking.as_mut().and_then(|p| p.note.as_mut());
-        let Some(title) = note.and_then(pick::Note::chosen) else {
-            return;
-        };
-        if !self.show_dialog(kotton_wire::kuid_ipc::ComputerPick::SaveInto, &title) {
-            self.end_pick(pick::Picked::NOT_SHOWN);
+        match note.and_then(pick::Note::chosen) {
+            Some(pick::Next::Dialog(title)) => {
+                if !self.show_dialog(kotton_wire::kuid_ipc::ComputerPick::SaveInto, &title) {
+                    self.end_pick(pick::Picked::NOT_SHOWN);
+                }
+            }
+            Some(pick::Next::Program(path)) => {
+                if let Some(id) = self.take_the_card_down() {
+                    self.open_outside(id, path);
+                }
+            }
+            None => {}
         }
+    }
+
+    /// Start the computer's program for the file at `path`, and go on: a task awaits whether the
+    /// computer took it, and tells the daemon.
+    fn open_outside(&self, id: u64, path: kotton_wire::ipc::SecretText) {
+        let taken = self.picker.programs.start(path);
+        let background_tx = self.background_tx.clone();
+        self.picker.runtime.spawn(async move {
+            let answer = outside::answer(taken.await);
+            tell_outside(&background_tx, id, answer);
+        });
     }
 
     /// Open one of the computer's dialogs over the window, and go on: a task awaits what the
@@ -19635,15 +19744,37 @@ impl KuidApp {
         true
     }
 
-    /// The dialog ended, or the card did before it. A key still down is not the app's.
+    /// The dialog ended, or the card did before it.
     fn end_pick(&mut self, picked: pick::Picked) {
-        if let Some(p) = self.picking.take() {
-            if p.note.is_some() {
-                self.typing.swallow_held();
-            }
-            self.answer_pick(p.id, picked);
-            self.request_desktop_redraw();
+        if let Some(id) = self.take_the_card_down() {
+            self.answer_pick(id, picked);
         }
+    }
+
+    /// The card ends before the person said yes on it. `answer` is what is said of a file to open in
+    /// another program; of copies it is always that nothing was picked.
+    fn end_card(&mut self, answer: kotton_wire::kuid_ipc::OutsideAnswer) {
+        let note = self.picking.as_ref().and_then(|p| p.note.as_ref());
+        if !note.is_some_and(pick::Note::is_outside) {
+            self.end_pick(pick::Picked::of(Some(Vec::new())));
+        } else if let Some(id) = self.take_the_card_down() {
+            self.answer_outside(id, answer);
+        }
+    }
+
+    /// The card is gone, or the dialog is: the id of what it was asked for. A key still down is not
+    /// the app's.
+    fn take_the_card_down(&mut self) -> Option<u64> {
+        let p = self.picking.take()?;
+        if p.note.is_some() {
+            self.typing.swallow_held();
+        }
+        self.request_desktop_redraw();
+        Some(p.id)
+    }
+
+    fn answer_outside(&self, id: u64, answer: kotton_wire::kuid_ipc::OutsideAnswer) {
+        tell_outside(&self.background_tx, id, answer);
     }
 
     /// Tell the daemon what was picked in dialog `id`. The line in the log has the counts.
@@ -19653,6 +19784,22 @@ impl KuidApp {
             .background_tx
             .send(BackgroundMsg::Picked { id, picked });
     }
+}
+
+/// Tell the daemon what became of the ask `id` to open a file in another program. The line in the
+/// log has the answer, and neither the file's name nor its place.
+#[cfg(feature = "kuid-desktop")]
+fn tell_outside(
+    background_tx: &BackgroundSender,
+    id: u64,
+    answer: kotton_wire::kuid_ipc::OutsideAnswer,
+) {
+    tracing::info!(
+        id,
+        ?answer,
+        "kuid: an ask to open a file outside was answered"
+    );
+    let _ = background_tx.send(BackgroundMsg::OutsideAnswered { id, answer });
 }
 
 /// Convert a winit `Key` into a string suitable for [`InputEventPayload::Key`].
@@ -19942,6 +20089,8 @@ impl TornDownBeforeLeaving for KuidApp {
         if let Some(p) = self.prompt.take() {
             self.answer_prompt(p.id, None);
         }
+        // A card that is up goes with no answer: the channel may be what ended, and the ids on it
+        // are a daemon's that starts them again.
         self.picking = None;
         // Let go of the window's renderer rather than release it: the window is dropped below
         // and its renderer with it, so a new one would be compiled only to be thrown away.
@@ -31005,7 +31154,8 @@ mod layer_media_queries {
 mod a_pick_in_the_app {
     use super::prompt_in_the_app::Desk;
     use super::*;
-    use kotton_wire::kuid_ipc::{ComputerPick, CopiesAsked};
+    use kotton_wire::ipc::SecretText;
+    use kotton_wire::kuid_ipc::{ComputerPick, CopiesAsked, OutsideHow};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use tokio::sync::oneshot;
@@ -31030,9 +31180,25 @@ mod a_pick_in_the_app {
         }
     }
 
+    type Started = Vec<(String, oneshot::Sender<bool>)>;
+
+    /// Programs that are never started: the path each ask had, and where the test says whether the
+    /// computer took it.
+    #[derive(Clone, Default)]
+    struct Programs(Arc<Mutex<Started>>);
+    impl outside::Programs for Programs {
+        fn start(&self, path: SecretText) -> outside::Taken {
+            let (says, said) = oneshot::channel();
+            let started = (path.expose().to_owned(), says);
+            self.0.lock().unwrap().push(started);
+            Box::pin(async move { said.await.unwrap() })
+        }
+    }
+
     struct Picks {
         desk: Desk,
         script: Script,
+        programs: Programs,
         /// Runs a task only while it is asked to, so what has been awaited is known.
         runtime: tokio::runtime::Runtime,
         window: SurfaceHandle,
@@ -31052,8 +31218,10 @@ mod a_pick_in_the_app {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .expect("a runtime");
+            let programs = Programs::default();
             let mut desk = Desk::with(pick::Picker {
                 dialogs: Box::new(script.clone()),
+                programs: Box::new(programs.clone()),
                 runtime: runtime.handle().clone(),
             });
             let window = SurfaceHandle::mint();
@@ -31070,6 +31238,7 @@ mod a_pick_in_the_app {
             Self {
                 desk,
                 script,
+                programs,
                 runtime,
                 window,
             }
@@ -31147,12 +31316,41 @@ mod a_pick_in_the_app {
         fn ends(&mut self, answer: Option<Vec<PathBuf>>) {
             let (_, _, ends) = self.script.0.lock().unwrap().pop().expect("one is open");
             ends.send(answer).expect("it is awaited");
+            self.awaits();
+            self.desk.app.drain_queue(&self.desk.events);
+        }
+
+        /// What is awaited on the runtime goes as far as it can.
+        fn awaits(&self) {
             self.runtime.block_on(async {
                 for _ in 0..8 {
                     tokio::task::yield_now().await;
                 }
             });
-            self.desk.app.drain_queue(&self.desk.events);
+        }
+
+        /// The daemon asks whether a file may be opened in another program.
+        fn asks_outside(&mut self, id: u64) {
+            let raise = KuidEvent::Outside {
+                id,
+                handle: self.window,
+                name: SecretText::new(NAME),
+                path: SecretText::new(PATH),
+                how: OutsideHow::Default,
+            };
+            self.desk.app.handle_kuid_event(raise, &self.desk.events);
+        }
+
+        fn started(&self) -> usize {
+            self.programs.0.lock().unwrap().len()
+        }
+
+        /// The computer says whether it took the file that was handed to it last.
+        fn takes(&mut self, taken: bool) {
+            let (path, says) = self.programs.0.lock().unwrap().pop().expect("one started");
+            assert_eq!(path, PATH);
+            says.send(taken).expect("it is awaited");
+            self.awaits();
         }
 
         /// What the daemon is told next, as the event it is told in.
@@ -31182,6 +31380,14 @@ mod a_pick_in_the_app {
         Some(serde_json::json!({"Event": {"Picked": {
             "id": id, "shown": shown, "paths": paths, "dropped": dropped,
         }}}))
+    }
+
+    /// A file to open in another program.
+    const NAME: &str = "letter.docx";
+    const PATH: &str = "/outside/5f/letter.docx";
+
+    fn answered(id: u64, answer: &str) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"Event": {"OutsideAnswered": {"id": id, "answer": answer}}}))
     }
 
     #[cfg(unix)]
@@ -31698,6 +31904,181 @@ mod a_pick_in_the_app {
         assert_eq!((at(&after, card), at(&after, beside)), (green, green));
     }
 
+    /// **Nothing is started and nothing is said until the person chooses Open**, and then the
+    /// daemon is told whether the computer took the file. That there is no program is said at no
+    /// other time.
+    #[test]
+    fn a_program_is_started_by_open_and_by_nothing_else() {
+        let mut picks = Picks::new();
+        for (id, taken, answer) in [(7, true, "Started"), (8, false, "NoProgram")] {
+            picks.asks_outside(id);
+            picks.on_the_card(".note");
+            picks.strikes(KeyCode::Enter);
+            picks.strikes(KeyCode::Space);
+            let open = picks.on_the_card(".choose");
+            picks.left(ElementState::Pressed, open);
+            picks.left(ElementState::Released, open);
+            picks.awaits();
+            assert_eq!((picks.started(), picks.said()), (0, None));
+
+            picks.clicks(".choose");
+            assert_eq!(picks.note(), None, "the card is gone");
+            picks.awaits();
+            assert_eq!((picks.started(), picks.said()), (1, None));
+            picks.takes(taken);
+            assert_eq!(picks.said(), answered(id, answer));
+            assert_eq!(picks.said(), None);
+        }
+        assert_eq!(picks.opened(), 0, "no file dialog opened");
+        // By the keyboard: past Cancel.
+        picks.asks_outside(9);
+        picks.on_the_card(".note");
+        picks.settles();
+        picks.strikes(KeyCode::Tab);
+        picks.strikes(KeyCode::Tab);
+        picks.strikes(KeyCode::Space);
+        assert_eq!(picks.started(), 1);
+    }
+
+    /// **Cancel and Escape decline**, and start nothing.
+    #[test]
+    fn cancel_and_escape_decline_a_program() {
+        let mut picks = Picks::new();
+        picks.asks_outside(1);
+        picks.clicks(".cancel");
+        assert_eq!(picks.said(), answered(1, "Declined"));
+        picks.asks_outside(2);
+        picks.on_the_card(".note");
+        picks.strikes(KeyCode::Escape);
+        assert_eq!(picks.said(), answered(2, "Declined"));
+        assert_eq!((picks.started(), picks.said()), (0, None));
+        assert_eq!(picks.note(), None);
+    }
+
+    /// **A card goes with its window, closed or minimised, and is answered as not shown.** Once
+    /// Open was chosen the answer is the computer's, whatever became of the window.
+    #[test]
+    fn a_card_before_a_program_goes_with_its_window() {
+        let closes: [fn(&mut Picks); 3] = [
+            |picks| picks.desk.app.minimise_layer_at(0),
+            |picks| {
+                let handle = picks.window;
+                let close = KuidEvent::Close { handle };
+                picks.desk.app.queue.lock().unwrap().push_back(close);
+                picks.desk.app.drain_queue(&picks.desk.events);
+            },
+            |picks| picks.desk.app.close_layer(picks.window),
+        ];
+        let told = |picks: &mut Picks| -> Vec<_> {
+            std::iter::from_fn(|| picks.said())
+                .filter(|said| said.to_string().contains("OutsideAnswered"))
+                .collect()
+        };
+        for close in closes {
+            let mut picks = Picks::new();
+            picks.asks_outside(1);
+            picks.on_the_card(".note");
+            close(&mut picks);
+            assert_eq!(told(&mut picks), [answered(1, "NotShown").unwrap()]);
+            assert!(picks.desk.app.picking.is_none());
+            // There is no window to ask over now.
+            picks.asks_outside(2);
+            assert!(picks.desk.app.picking.is_none());
+            assert_eq!(told(&mut picks), [answered(2, "NotShown").unwrap()]);
+            assert_eq!(picks.started(), 0);
+
+            let mut picks = Picks::new();
+            picks.asks_outside(3);
+            picks.clicks(".choose");
+            close(&mut picks);
+            assert!(told(&mut picks).is_empty());
+            picks.takes(true);
+            assert_eq!(told(&mut picks), [answered(3, "Started").unwrap()]);
+        }
+    }
+
+    /// **No card is drawn for a window that is not there, beside another card or an open dialog, or
+    /// for the computer's chooser**, and each is answered as not shown.
+    #[test]
+    fn an_ask_that_draws_no_card_says_so() {
+        let mut picks = Picks::new();
+        picks.asks_outside(1);
+        picks.asks_outside(2);
+        assert_eq!(picks.said(), answered(2, "NotShown"));
+        picks.raise(3, ComputerPick::Files, None);
+        assert_eq!(picks.said(), picked(3, false, &[], 0));
+        picks.clicks(".cancel");
+        assert_eq!(picks.said(), answered(1, "Declined"));
+
+        picks.raise(4, ComputerPick::Files, None);
+        picks.asks_outside(5);
+        assert_eq!(picks.said(), answered(5, "NotShown"));
+        picks.ends(Some(Vec::new()));
+        assert_eq!(picks.said(), picked(4, true, &[], 0));
+
+        let choose = KuidEvent::Outside {
+            id: 6,
+            handle: picks.window,
+            name: SecretText::new(NAME),
+            path: SecretText::new(PATH),
+            how: OutsideHow::Choose,
+        };
+        picks.desk.app.handle_kuid_event(choose, &picks.desk.events);
+        assert_eq!(picks.said(), answered(6, "NotShown"));
+        picks.window = SurfaceHandle::mint();
+        picks.asks_outside(7);
+        assert_eq!(picks.said(), answered(7, "NotShown"));
+        assert!(picks.desk.app.picking.is_none());
+        assert_eq!(picks.started(), 0);
+    }
+
+    /// **When the daemon's channel ends the card goes, and nothing is said of it**: `kuid` leaves,
+    /// and the next daemon counts its ids from the start.
+    #[test]
+    fn a_card_goes_unanswered_when_the_channel_ends() {
+        let mut picks = Picks::new();
+        picks.asks_outside(1);
+        picks.on_the_card(".note");
+        let leave = KuidEvent::Leave(Leaving::ChannelEnded);
+        picks.desk.app.queue.lock().unwrap().push_back(leave);
+        picks.desk.app.drain_queue(&picks.desk.events);
+        assert!(picks.desk.app.picking.is_none());
+        assert_eq!(picks.desk.app.why.get(), Some(&Leaving::ChannelEnded));
+        assert_eq!((picks.started(), picks.said()), (0, None));
+    }
+
+    /// **The app behind the card hears nothing of it**, and neither does it of the key that ended
+    /// it.
+    #[test]
+    fn the_app_behind_the_card_before_a_program_hears_nothing() {
+        let mut picks = Picks::new();
+        let content = picks.desk.app.composited[0].content_rect();
+        let beside = (content.x0 + 40.0, content.center().y);
+        picks.asks_outside(1);
+        picks.on_the_card(".note");
+        picks.left(ElementState::Pressed, beside);
+        picks.left(ElementState::Released, beside);
+        picks.strikes(KeyCode::KeyS);
+        picks.strikes(KeyCode::Escape);
+        assert_eq!(picks.said(), answered(1, "Declined"));
+        assert_eq!(picks.said(), None);
+    }
+
+    /// **Neither the name nor the place of the file is in what is printed of the ask.**
+    #[test]
+    fn an_ask_to_open_a_file_prints_neither_its_name_nor_its_place() {
+        let ask = KuidEvent::Outside {
+            id: 1,
+            handle: SurfaceHandle::mint(),
+            name: SecretText::new(NAME),
+            path: SecretText::new(PATH),
+            how: OutsideHow::Default,
+        };
+        let printed = format!("{ask:?}");
+        assert!(printed.contains("Outside"), "{printed}");
+        assert!(!printed.contains("letter") && !printed.contains("5f/"));
+    }
+
     /// **A pick is in no log**: the dialogs' crate has a line that would hold one, and this
     /// process's own line has the counts.
     #[test]
@@ -31833,6 +32214,7 @@ mod prompt_in_the_app {
             let runtime = tokio::runtime::Runtime::new().expect("a runtime");
             Self::with(pick::Picker {
                 dialogs: Box::new(NoDialogs),
+                programs: Box::new(outside::Computer),
                 runtime: runtime.handle().clone(),
             })
         }

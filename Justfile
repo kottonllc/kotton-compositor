@@ -28,7 +28,8 @@ desk:
     cargo build --manifest-path desk/Cargo.toml --target wasm32-wasip2 --release --locked
     scripts/component.sh desk/target/wasm32-wasip2/release/desk.wasm
 
-# Two pictures of the desk in kuid, light and dark, saved in a folder.
+# The desk in kuid, and the card that asks before a file is opened in another program, each in
+# light and dark, saved in a folder.
 desk-pictures folder="target/desk":
     cargo build --locked -p kuid --features kuid-desktop
     scripts/desk.sh target/debug/kuid {{folder}}

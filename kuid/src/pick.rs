@@ -6,12 +6,15 @@
 //! nothing, and `scripts/hygiene.sh` holds that it names no call that would.
 //!
 //! The title is read by the computer's own dialog, which on Linux is another program, so it says
-//! how many files and not which. Which ones is on [`Note`], in Kotton's own window.
+//! how many files and not which. Which ones is on [`Note`], in Kotton's own window. The card that
+//! asks before a file is opened in another program is a [`Note`] too; starting the program is
+//! `outside.rs`'s.
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
+use kotton_wire::ipc::SecretText;
 use kotton_wire::kuid_ipc::{CompositorEvent, ComputerPick, CopiesAsked};
 
 use crate::{escaped, Contrast, SurfaceBuffer, Theme, TOKENS_CSS};
@@ -35,9 +38,10 @@ pub(crate) trait Dialogs {
     ) -> Option<Answer>;
 }
 
-/// The dialogs, and the runtime their answers are awaited on.
+/// The dialogs and the computer's programs, and the runtime their answers are awaited on.
 pub(crate) struct Picker {
     pub(crate) dialogs: Box<dyn Dialogs>,
+    pub(crate) programs: Box<dyn crate::outside::Programs>,
     pub(crate) runtime: tokio::runtime::Handle,
 }
 
@@ -148,12 +152,13 @@ impl Picked {
     }
 }
 
-/// The dialog that is open, or the card that comes before it.
+/// The dialog that is open, or the card that is up.
 pub(crate) struct Picking {
     pub(crate) id: u64,
     /// The surface it was asked for.
     pub(crate) handle: kotton_wire::SurfaceHandle,
-    /// Where copies are being saved: what of.
+    /// The card, where there is one: what copies are being saved of, or what is to be opened in
+    /// another program.
     pub(crate) note: Option<Note>,
 }
 
@@ -165,9 +170,9 @@ const SETTLES: f64 = 0.5;
 const DRAWN_CHARS: usize = 512;
 
 /// A name as the card draws it. A character that draws nothing or turns the text around it is
-/// `\u{fffd}`, as the daemon has it ([`CopiesAsked::of`]), so that a name reads as it is written
-/// and stays on its own line. A longer one than is drawn ends in `…` and its extension.
-fn drawn_name(name: &str) -> String {
+/// `\u{fffd}`, so that a name reads as it is written and stays on its own line. The daemon marks
+/// these and more before a name is sent ([`kotton_wire::kuid_ipc::shown_name`]). One of more than `most` characters ends in `…` and its extension.
+fn drawn_name(name: &str, most: usize) -> String {
     let turns = |c: char| {
         c.is_control()
             || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
@@ -177,11 +182,11 @@ fn drawn_name(name: &str) -> String {
         .chars()
         .map(|c| if turns(c) { '\u{fffd}' } else { c })
         .collect();
-    if drawn.len() > DRAWN_CHARS {
+    if drawn.len() > most {
         let dot = drawn.iter().rposition(|c| *c == '.');
         let end = dot.filter(|dot| drawn.len() - dot <= 16);
         let end = drawn.split_off(end.unwrap_or(drawn.len()));
-        drawn.truncate(DRAWN_CHARS - 1 - end.len());
+        drawn.truncate(most - 1 - end.len());
         drawn.push('…');
         drawn.extend(end);
     }
@@ -191,13 +196,37 @@ fn drawn_name(name: &str) -> String {
 /// What a person can ask of the card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
-    /// Open the computer's dialog.
+    /// Do what the card asks about ([`Next`]).
     Choose,
-    /// Save nothing.
+    /// Do nothing.
     Cancel,
 }
 
-/// **What is being copied out, said in Kotton's own window before the dialog opens and until it
+/// What a card asks about, and so what is done once the person says yes. A title and a path are
+/// not printed.
+pub(crate) enum Next {
+    /// Open the computer's dialog that picks a folder, called this.
+    Dialog(String),
+    /// Start the computer's program for the file at this path.
+    Program(SecretText),
+}
+
+/// What a card is about, as it says it.
+enum About {
+    Copies {
+        count: u32,
+        named: usize,
+        /// The names as the document has them, written once: there can be a thousand.
+        rows: String,
+    },
+    /// The name of the file to open in another program, as it is drawn.
+    Outside(String),
+}
+
+/// **What leaves Kotton, asked in its own window**: the files copies are saved of, or the file to
+/// open in another program.
+///
+/// **What is being copied out is said in Kotton's own window before the dialog opens and until it
 /// ends**: a card in the middle of the window, over everything in it, with who asked and every name
 /// the daemon gave, in its order. The names
 /// scroll where they do not fit. The dialog opens by a button on the card, so every name can be
@@ -206,16 +235,13 @@ pub(crate) enum Act {
 pub(crate) struct Note {
     /// The name `kuid` has for the app that asked.
     asker: String,
-    count: u32,
-    named: usize,
-    /// The names as the document has them, written once: there can be a thousand.
-    rows: String,
+    about: About,
     pub(crate) doc: Option<Box<dyn blitz_dom::Document>>,
     /// What the document was built in, and the size and scale it is laid out at.
     built: Option<(Theme, Contrast)>,
     laid: Option<((u32, u32), f32)>,
-    /// The title of the dialog to open, until the person asks for it.
-    asks: Option<String>,
+    /// What it asks about, until the person says yes.
+    asks: Option<Next>,
     /// The button the keyboard is on.
     focus: Option<Act>,
     /// The button the left button of the pointer went down on, while it is down.
@@ -231,18 +257,35 @@ impl Note {
         let mut rows = String::new();
         for name in &saving.names {
             rows.push_str("<div class=\"name\" role=\"listitem\">");
-            rows.push_str(&escaped(&drawn_name(name)));
+            rows.push_str(&escaped(&drawn_name(name, DRAWN_CHARS)));
             rows.push_str("</div>");
         }
-        Self {
-            asker: drawn_name(asker),
+        let about = About::Copies {
             count: saving.count,
             named: saving.names.len(),
             rows,
+        };
+        Self::about(about, Next::Dialog(title), asker)
+    }
+
+    /// A card that asks whether the file `name`, at `path`, may be opened in another program, for
+    /// the app called `asker`.
+    pub(crate) fn outside(name: &SecretText, path: SecretText, asker: &str) -> Self {
+        // The heading does not scroll, so the name is no longer than the daemon gives one, and the
+        // buttons stay in the smallest window.
+        let name = drawn_name(name.expose(), CopiesAsked::NAME_CHARS);
+        let about = About::Outside(name);
+        Self::about(about, Next::Program(path), asker)
+    }
+
+    fn about(about: About, asks: Next, asker: &str) -> Self {
+        Self {
+            asker: drawn_name(asker, DRAWN_CHARS),
+            about,
             doc: None,
             built: None,
             laid: None,
-            asks: Some(title),
+            asks: Some(asks),
             focus: None,
             pressed: None,
             shown: None,
@@ -391,9 +434,8 @@ impl Note {
         (self.act_at(at) == Some(pressed)).then_some(pressed)
     }
 
-    /// The person chose to pick a folder: the title of the dialog to open, once. The card stays,
-    /// with no buttons.
-    pub(crate) fn chosen(&mut self) -> Option<String> {
+    /// The person said yes: what is to be done, once. The card has no buttons from then on.
+    pub(crate) fn chosen(&mut self) -> Option<Next> {
         self.focus = None;
         self.laid = None;
         self.asks.take()
@@ -407,6 +449,11 @@ impl Note {
     /// Whether it waits for one of its buttons, and no dialog is open yet.
     pub(crate) fn asks(&self) -> bool {
         self.asks.is_some()
+    }
+
+    /// Whether it is about a file to open in another program.
+    pub(crate) fn is_outside(&self) -> bool {
+        matches!(self.about, About::Outside(_))
     }
 
     /// Take a wheel step at `at` of its document, which scrolls the names when that is on the card.
@@ -470,15 +517,16 @@ impl Note {
 
     /// What the card is headed.
     fn heading(&self) -> String {
-        match self.count {
-            1 => "Save a copy of 1 file".to_owned(),
-            count => format!("Save copies of {count} files"),
+        match &self.about {
+            About::Copies { count: 1, .. } => "Save a copy of 1 file".to_owned(),
+            About::Copies { count, .. } => format!("Save copies of {count} files"),
+            About::Outside(name) => format!("Open “{name}” in another program?"),
         }
     }
 
     /// What it says where the names given are not as many as the files.
-    fn unlisted(&self) -> Option<String> {
-        let (count, named) = (self.count as usize, self.named);
+    fn unlisted(count: u32, named: usize) -> Option<String> {
+        let count = count as usize;
         let is = |n: usize| if n == 1 { "is" } else { "are" };
         match count.checked_sub(named) {
             Some(0) => None,
@@ -492,13 +540,29 @@ impl Note {
     }
 
     fn html(&self, theme: Theme, contrast: Contrast) -> String {
-        let unlisted = self.unlisted().map_or(String::new(), |said| {
-            format!("<div class=\"unlisted\">{said}</div>")
-        });
-        let kept = if self.count == 1 {
-            "It will be an ordinary file"
-        } else {
-            "They will be ordinary files"
+        let (body, choose) = match &self.about {
+            About::Copies { count, named, rows } => {
+                let unlisted = Self::unlisted(*count, *named).map_or(String::new(), |said| {
+                    format!("<div class=\"unlisted\">{said}</div>")
+                });
+                let kept = if *count == 1 {
+                    "It will be an ordinary file"
+                } else {
+                    "They will be ordinary files"
+                };
+                let body = format!(
+                    "<div class=\"names\" role=\"list\">{rows}</div>{unlisted}\
+                     <div class=\"scroll\">Scroll to see every name.</div>\
+                     <div class=\"kept\">{kept} on this computer, outside Kotton.</div>"
+                );
+                (body, "Choose a folder…")
+            }
+            About::Outside(_) => {
+                let body = "<div class=\"kept\">A readable copy will be on this computer, outside \
+                            Kotton, while it is open. Kotton removes it when you are done, when \
+                            you lock or when Kotton quits, or as soon after as it can.</div>";
+                (body.to_owned(), "Open")
+            }
         };
         format!(
             "<html data-theme=\"{theme}\" data-contrast=\"{contrast}\"><head><style>{TOKENS_CSS}\n\
@@ -513,7 +577,8 @@ impl Note {
                font-size: var(--text-footnote); line-height: var(--leading-footnote); }}\n\
              .heading, .asker, .unlisted, .scroll, .kept, .acts {{ flex: none; }}\n\
              .heading, .asker {{ overflow-wrap: anywhere; }}\n\
-             .heading {{ font-size: var(--text-callout); font-weight: var(--weight-medium); }}\n\
+             .heading {{ font-size: var(--text-callout); font-weight: var(--weight-medium);\n\
+               white-space: pre-wrap; }}\n\
              .names {{ min-height: 0; overflow-y: auto; }}\n\
              .name {{ padding: var(--space-1) 0; white-space: pre-wrap; overflow-wrap: anywhere;\n\
                border-top: var(--border-hairline) solid var(--door-quiet); }}\n\
@@ -531,17 +596,14 @@ impl Note {
              </style></head><body><div class=\"note\" role=\"dialog\" aria-label=\"{heading}\">\
              <div class=\"heading\">{heading}</div>\
              <div class=\"asker\">Asked by {asker}</div>\
-             <div class=\"names\" role=\"list\">{rows}</div>{unlisted}\
-             <div class=\"scroll\">Scroll to see every name.</div>\
-             <div class=\"kept\">{kept} on this computer, outside Kotton.</div>\
+             {body}\
              <div class=\"acts\"><div class=\"act cancel\" role=\"button\">Cancel</div>\
-             <div class=\"act choose\" role=\"button\">Choose a folder…</div></div>\
+             <div class=\"act choose\" role=\"button\">{choose}</div></div>\
              </div></body></html>",
             theme = theme.attr(),
             contrast = contrast.attr(),
-            heading = self.heading(),
+            heading = escaped(&self.heading()),
             asker = escaped(&self.asker),
-            rows = self.rows,
         )
     }
 }
@@ -753,19 +815,25 @@ mod tests {
         let odd = "a\u{202e}fdp.exe\nb\u{200b}\u{2066}\t\u{2028}\u{feff}.txt";
         let shown = "a\u{fffd}fdp.exe\u{fffd}b\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}.txt";
         let mut note = note(1, &[odd]);
-        assert!(!note.rows.contains(['\u{202e}', '\n', '\u{2066}']));
+        assert!(
+            matches!(&note.about, About::Copies { rows, .. } if !rows.contains(['\u{202e}', '\n', '\u{2066}']))
+        );
         note = laid(note);
         assert_eq!(with(&note, ".name", |name| name.text_content()), [shown]);
 
         let whole = format!("{}.pdf", "é".repeat(DRAWN_CHARS - 4));
-        assert_eq!(drawn_name(&whole), whole);
-        let cut = drawn_name(&format!("{}.pdf", "é".repeat(5000)));
+        assert_eq!(drawn_name(&whole, DRAWN_CHARS), whole);
+        let cut = drawn_name(&format!("{}.pdf", "é".repeat(5000)), DRAWN_CHARS);
         assert_eq!(cut, format!("{}….pdf", "é".repeat(DRAWN_CHARS - 5)));
-        let bare = drawn_name(&format!("a.{}", "é".repeat(5000)));
+        let bare = drawn_name(&format!("a.{}", "é".repeat(5000)), DRAWN_CHARS);
         assert_eq!(bare.chars().count(), DRAWN_CHARS);
         assert!(bare.ends_with("é…"));
         let real = CopiesAsked::of(&[format!("/{odd}")]).names.remove(0);
-        assert_eq!(drawn_name(odd), real, "the daemon's marks are these");
+        assert_eq!(
+            drawn_name(odd, DRAWN_CHARS),
+            real,
+            "the daemon's marks are these"
+        );
     }
 
     /// **The buttons are there until the folder is asked for**, and each acts by a press and a
@@ -814,7 +882,7 @@ mod tests {
             let escape = Key::Named(NamedKey::Escape);
             assert_eq!(note.key(&escape, false, 9.0), Some(Act::Cancel));
 
-            assert_eq!(note.chosen().as_deref(), Some("a title"));
+            assert!(matches!(note.chosen(), Some(Next::Dialog(title)) if title == "a title"));
             assert!(!note.asks() && note.chosen().is_none());
             let note = laid(note);
             assert_eq!(
@@ -884,14 +952,14 @@ mod tests {
         assert_eq!(scrolled(&note), 0.0, "a theme is a new document");
     }
 
-    /// The longest names there are, in the widest letters, wrap inside the card, and as many as
-    /// the desk has room for need no scroll.
+    /// The longest names there are, in the widest letters, wrap inside the card. One needs no
+    /// scroll, and more than the desk has room for scroll and leave the rest of the card in sight.
     #[test]
     fn the_longest_names_fit() {
         let long = "W".repeat(CopiesAsked::NAME_CHARS);
         for n in [1, 3, 7] {
             let note = laid(note(u32::MAX, &vec![&*long; n]));
-            assert!(!scrolls(&note), "{n} names");
+            assert_eq!(scrolls(&note), n > 1, "{n} names");
             assert!(spans(&note, ".note")[0].1 < DESK.1);
             for wide in with(&note, ".note, .name", |node| {
                 let layout = node.final_layout();
@@ -900,6 +968,54 @@ mod tests {
                 assert!(wide <= 0.0, "{wide} past the edge");
             }
         }
+    }
+
+    fn outside(name: &str) -> Note {
+        let path = SecretText::new("/outside/5f/the file");
+        Note::outside(&SecretText::new(name), path, "Files")
+    }
+
+    /// **The card before another program names the file and the app that asked, and says that a
+    /// readable copy is on the computer.** Its button hands back the path, once.
+    #[test]
+    fn the_card_before_another_program_says_what_it_opens() {
+        let mut note = laid(outside("a <b>.pdf"));
+        let said = |selector| with(&note, selector, |node| node.text_content());
+        assert_eq!(said(".heading"), ["Open “a <b>.pdf” in another program?"]);
+        assert_eq!(said(".asker"), ["Asked by Files"]);
+        assert_eq!(
+            said(".kept"),
+            [
+                "A readable copy will be on this computer, outside Kotton, while it is open. \
+              Kotton removes it when you are done, when you lock or when Kotton quits, or as soon after \
+              as it can."
+            ]
+        );
+        assert_eq!(said(".act"), ["Cancel", "Open"]);
+        assert!(said(".names").is_empty());
+        assert!(note.is_outside() && !laid(all_of(1)).is_outside());
+        let html = note.html(Theme::Light, Contrast::Standard);
+        assert!(!html.contains("/outside"), "the path is not on the card");
+
+        let path =
+            |next| matches!(next, Next::Program(path) if path.expose() == "/outside/5f/the file");
+        assert!(note.chosen().is_some_and(path));
+        assert!(!note.asks() && note.chosen().is_none());
+    }
+
+    /// **The name on it is drawn as the names of copies are**, and the longest that is drawn
+    /// leaves the buttons in the smallest window.
+    #[test]
+    fn the_name_of_a_file_to_open_cannot_hide_or_push_the_buttons_away() {
+        let note = laid(outside("a\u{202e}fdp.exe\nb"));
+        assert_eq!(
+            with(&note, ".heading", |line| line.text_content()),
+            ["Open “a\u{fffd}fdp.exe\u{fffd}b” in another program?"]
+        );
+        let mut note = outside(&"W".repeat(5000));
+        note.lay_out((520, 660), 1.0, Theme::Light, Contrast::Standard, 0.0);
+        assert!(spans(&note, ".note")[0].0 >= 0.0);
+        assert!(spans(&note, ".acts")[0].1 <= 660.0);
     }
 
     /// Only Unicode is told, and only so many; the rest are counted.

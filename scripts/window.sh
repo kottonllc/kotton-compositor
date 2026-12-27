@@ -15,6 +15,9 @@
 # A seventh asks for the computer's file dialogs, with a script in the dialog's place, and holds that
 # the daemon is told what the script picks, that the window goes on drawing until then, that
 # no dialog to save copies opens before the button on its card, and that a long list there scrolls.
+# It asks too for a file to be opened in another program, with a script in place of `xdg-open`,
+# and holds that nothing starts before Open, that what starts is given none of kuid's descriptors
+# and none of Kotton's variables, and that the daemon is told how it went.
 # No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
@@ -42,11 +45,13 @@ fail() {
 # machine that is busy with something else. A wait ends as soon as what it is for is there.
 tries=600
 
-# Starts kuid with this script holding the daemon's end of its input, on descriptor 3.
+# Starts kuid with this script holding the daemon's end of its input, on descriptor 3. kuid is
+# handed an end of two pipes besides, which no program it starts may have.
 start() {
     rm -f "$work/in"
     mkfifo "$work/in"
-    WAYLAND_DISPLAY='' KUID_RASTER_LOG=1 "$kuid" < "$work/in" > "$work/out" 2> "$work/err" &
+    WAYLAND_DISPLAY='' KUID_RASTER_LOG=1 "$kuid" < "$work/in" > "$work/out" 2> "$work/err" \
+        142< <(:) 143> >(cat > /dev/null) &
     pid=$!
     exec 3> "$work/in"
 }
@@ -240,13 +245,26 @@ cat > "$work/bin/zenity" << 'EOF'
 set -eu
 cd "${KUID_WINDOW_WORK:?}"
 echo "$@" >> dialogs
+env | grep '^KOTTON_' >> kottons || true
 until [ -e ends ]; do sleep 0.1; done
 mv ends ended
 cat ended
 # As the program ends when a person closes it.
 [ -s ended ]
 EOF
-chmod +x "$work/bin/zenity"
+# What `xdg-open` is given is written down: how many arguments, the first, each open descriptor
+# and the variables of Kotton's. It fails as the real one does where no program opens the file.
+cat > "$work/bin/xdg-open" << 'EOF'
+#!/usr/bin/env bash
+cd "${WINDOW_WORK:?}"
+# Another program lists the descriptors, so that this script opens none of its own to do it.
+echo "$#:$1" > given.part
+ls -l "/proc/$$/fd" >> given.part
+env | grep -E '^(KOTTON|KUID)_' >> given.part || true
+mv given.part "given ${1##*/}"
+[ "${1##*/}" != unknown.kind ] || exit 3
+EOF
+chmod +x "$work/bin/zenity" "$work/bin/xdg-open"
 
 # said <id> <answer>: holds that the daemon is told that of dialog <id>.
 said() {
@@ -290,7 +308,7 @@ opened() {
 }
 
 app='"handle":"00000000-0000-4000-8000-000000000002"'
-export KUID_WINDOW_WORK="$work" XDG_RUNTIME_DIR="$work" PATH="$work/bin:$PATH"
+export KUID_WINDOW_WORK="$work" WINDOW_WORK="$work" KOTTON_WINDOW_CHECK=1 XDG_RUNTIME_DIR="$work" PATH="$work/bin:$PATH"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$work/none"
 # The dialogs' library would say here that it turns to `zenity`, and it is not to say anything.
 export RUST_LOG="kuid=info,warn,rfd=trace,rfd::backend=trace"
@@ -337,11 +355,61 @@ xdotool mousemove --window "$shows" "$((WIDTH / 2))" "$((HEIGHT / 2))" click 5
 draws note "$((drawn + 2))"
 keys Escape
 said 5 '"shown":true,"paths":[],"dropped":0'
+
+# outside <id> <name>: asks for that file to be opened in another program, and waits for the card.
+outside() {
+    drawn="$(grep -c 'raster:.* note' "$work/err")"
+    ask "{\"OutsideRaise\":{\"id\":$1,$app,\"name\":\"$2\",\"path\":\"/none here/$2\",\"how\":\"Default\"}}"
+    draws note "$((drawn + 1))"
+}
+
+# told <id> <answer>: holds that the daemon is told that of the ask to open a file outside.
+told() {
+    for _ in $(seq "$tries"); do
+        ! grep -qa "\"OutsideAnswered\":{\"id\":$1," "$work/out" || break
+        sleep 0.1
+    done
+    grep -qaF "\"OutsideAnswered\":{\"id\":$1,\"answer\":\"$2\"}" "$work/out" \
+        || fail "the ask $1 to open a file outside was not answered with $2"
+}
+
+# opens_outside <id> <name> <answer>: chooses Open on the card, and holds what is said of it.
+opens_outside() {
+    outside "$1" "$2"
+    keys Return
+    keys Tab Tab
+    sleep 0.6
+    [ ! -e "$work/given $2" ] || fail "a program was started before Open was chosen"
+    ! grep -qa "\"OutsideAnswered\":{\"id\":$1," "$work/out" || fail "an ask was answered before Open was chosen"
+    for _ in $(seq "$tries"); do
+        [ ! -e "$work/given $2" ] || break
+        keys space
+        sleep 0.1
+    done
+    told "$1" "$3"
+}
+
+outside 1 "secret letter.odt"
+keys Escape
+told 1 Declined
+opens_outside 2 "secret letter.odt" Started
+opens_outside 3 unknown.kind NoProgram
+given="$work/given secret letter.odt"
+grep -qxF '1:/none here/secret letter.odt' "$given" || fail "the program was not given the path alone"
+for fd in 0 1 2; do
+    grep -q " $fd -> /dev/null$" "$given" || fail "the program was given a stream of kuid's"
+done
+# bash holds the script it reads, and nothing else is open in it.
+! grep -e ' -> ' "$given" | grep -vE ' -> (/dev/null|.*/bin/xdg-open)$' >&2 || fail "the program was given a descriptor of kuid's"
+! grep -qE '^(KOTTON|KUID)_' "$given" || fail "the program was given a variable of Kotton's"
 leaves "with file dialogs opened and ended"
 [ "$(wc -l < "$work/dialogs")" -eq 3 ] || fail "a dialog was opened that was not to be"
+[ ! -s "$work/kottons" ] || fail "a dialog was given a variable of Kotton's"
 ! grep -qE 'a\.pdf|letter' "$work/dialogs" || fail "a dialog was given the name of a file"
 ! grep -qE 'a\.pdf|letter' "$work/err" || fail "the log holds the name of a file"
+! grep -qE 'none here|secret|unknown\.kind' "$work/err" || fail "the log holds a file that was opened outside"
 ! grep -qF 'picked here' "$work/err" || fail "the log holds what was picked"
 ! grep -q 'zenity' "$work/err" || fail "the log holds a line of the dialogs' library"
 echo "window: a card named what is copied, scrolled, opened a dialog and cancelled one"
 echo "window: three file dialogs were answered with what was picked"
+echo "window: two files were handed to another program after Open, with none of kuid's descriptors"

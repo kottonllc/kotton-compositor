@@ -6,7 +6,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [features]
-kuid-desktop = ["dep:blitz-shell", "dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:anyrender_vello_cpu", "dep:anyrender", "dep:blitz-paint", "dep:kurbo", "dep:peniko", "dep:winit", "dep:serde", "dep:serde_json", "dep:arboard", "dep:unicode-segmentation", "dep:zeroize", "dep:rfd", "vello-multithreading"]
+kuid-desktop = ["dep:blitz-shell", "dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:anyrender_vello_cpu", "dep:anyrender", "dep:blitz-paint", "dep:kurbo", "dep:peniko", "dep:winit", "dep:serde", "dep:serde_json", "dep:arboard", "dep:unicode-segmentation", "dep:zeroize", "dep:rfd", "dep:opener", "dep:nix", "vello-multithreading"]
 
 # The renderer, as a toggle — the seam IDEA-blitz-03-gpu-windows called "remaining".
 #
@@ -139,6 +139,16 @@ blitz-dom = { version = "=0.3.0-beta.2", default-features = false, features = ["
 
 [lints]
 workspace = true
+
+# Marks a descriptor to close in a program `kuid` starts (`src/handed.rs`), behind a safe call.
+# `kotton-ipc` brings in this version already.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.27.1", optional = true, default-features = false, features = ["fs"] }
+
+# Starts the computer's program for a file (`src/outside.rs`): `ShellExecuteW`, behind a safe call.
+# Linux and macOS have a program for that, which needs no crate.
+[target.'cfg(windows)'.dependencies]
+opener = { version = "0.8.5", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
