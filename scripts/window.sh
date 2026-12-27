@@ -304,7 +304,13 @@ draws note 1
 keys Return
 sleep 0.5
 [ ! -e "$work/dialogs" ] || fail "a dialog opened before the button on the card was pressed"
-keys Tab Tab space
+# Its buttons act once it has been shown for half a second, so Space may be struck too soon.
+keys Tab Tab
+for _ in $(seq "$tries"); do
+    [ ! -e "$work/dialogs" ] || break
+    keys space
+    sleep 0.1
+done
 opened 1
 # The app's window is drawn again with the dialog still open.
 drawn="$(grep -c 'raster:.* guest' "$work/err")"

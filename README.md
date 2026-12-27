@@ -79,17 +79,23 @@ dialog is modal to Kotton's window, so the other apps in it wait until it ends; 
 not. One is open at a time, and a second ask is answered as not shown. What the person picks goes to
 the daemon and is in no log, and `kuid` opens none of it.
 
-The dialog to pick files opens at once. Before the one to save copies, `kuid` draws a card over the
-app's window. It says how many files, every name the daemon gave, one to a line in the order given,
-and that they will be ordinary files on this computer, outside Kotton. A long name wraps. Names
-that do not fit scroll inside the card, by the wheel over it or by Page Up, Page Down, Home and
-End, and the card says that there are more. "Choose a folder…" opens the dialog, and the card stays
-without its buttons until the dialog ends. "Cancel" and Escape answer as a dialog that was closed.
-Tab goes from button to button and Space presses one. Enter does nothing.
+The dialog to pick files opens at once. Before the one to save copies, `kuid` draws a card in the
+middle of its window and dims the rest, as it does for a question. The card says how many files and
+which app asked, by the name `kuid` has for it from the daemon. It lists every name the daemon
+gave, one to a line in the order given, and says that they will be ordinary files on this computer,
+outside Kotton. A long name wraps. A character that would hide text, turn it or break the line is
+drawn as `�`, and a name of more than 512 characters ends in `…` and its extension.
 
-A press on the card is the card's, and so is every key while it is up: no app hears either. While
-it is up a second ask is answered as not shown. The card itself is answered so when the window it is
-over closes.
+Names that do not fit scroll inside the card, by the wheel over it or by Page Up, Page Down, Home
+and End. A line under them says how many are below. "Choose a folder…" opens the dialog, and the
+card stays without its buttons until the dialog ends. "Cancel" and Escape answer as a dialog that
+was closed. Tab goes from button to button and Space presses one. Enter does nothing. The buttons
+act once the card has been shown for half a second with nothing over it.
+
+While the card is up no app hears a key, the pointer, an input method or a paste, wherever in the
+window the pointer is, and the desk is an app here too. A second ask is answered as not shown. When
+the window that asked closes or is minimised before the dialog opens, the card goes and is answered
+as "Cancel" is.
 
 The dialog's title says how many files and not which. No name is in the title or in a log.
 
