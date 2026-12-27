@@ -17,7 +17,7 @@ kottonllc/kotton is the page it is held to.
 
 The daemon starts `kuid` when `kuid`, the desk and a display are there and nothing is recorded
 that says otherwise, and holds the other end of its standard input and output. Those two
-pipes are the whole conversation: `kuid` opens no socket to the daemon, and no path or token is handed to
+pipes are the whole conversation with it: `kuid` opens no socket to the daemon, and no path or token is handed to
 it. It opens a window when the daemon asks for the desktop surface or asks a person something,
 and logs to standard error. A frame in either direction is at most `MAX_KUID_FRAME_LEN` bytes.
 
@@ -70,6 +70,22 @@ go of them when they are answered.
 
 `kuid` can draw two more, dropping a pool and removing an operator, and nothing in the daemon
 asks them.
+
+## The computer's file dialogs
+
+When the daemon asks, `kuid` opens one of the computer's own dialogs over its window: to pick files
+to bring in, or one folder to save copies into. The window goes on drawing while it is open. One is
+open at a time, and a second ask is answered as not shown. What the person picks goes to the daemon
+and is in no log, and `kuid` opens none of it.
+
+The dialog's title says how many files and not which. Which ones, and that the copies will be
+ordinary files that are not sealed, is on a card `kuid` draws over the app's window until the
+dialog ends.
+
+On Windows and macOS the dialog is the system's. On Linux it is the desktop's portal, reached over
+D-Bus, and where there is none it is `zenity`, which shows a title of its own. Where Linux has
+neither, an ask for files is answered as not shown, and an ask for a folder as closed with nothing
+picked, since the library `kuid` uses does not tell those two apart.
 
 ## Build
 

@@ -1025,6 +1025,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.1",
+ "block2 0.6.2",
+ "libc",
  "objc2 0.6.4",
 ]
 
@@ -1183,7 +1185,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2038,7 +2040,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "kotton-common"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=7800219a0bf3ea1775d8b9743875174e2f825516#7800219a0bf3ea1775d8b9743875174e2f825516"
+source = "git+https://github.com/kottonllc/kotton?rev=f2dabebf0fd6e35aaa21607c8fe6eff414cb6655#f2dabebf0fd6e35aaa21607c8fe6eff414cb6655"
 dependencies = [
  "anyhow",
 ]
@@ -2046,7 +2048,7 @@ dependencies = [
 [[package]]
 name = "kotton-ed25519"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=7800219a0bf3ea1775d8b9743875174e2f825516#7800219a0bf3ea1775d8b9743875174e2f825516"
+source = "git+https://github.com/kottonllc/kotton?rev=f2dabebf0fd6e35aaa21607c8fe6eff414cb6655#f2dabebf0fd6e35aaa21607c8fe6eff414cb6655"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
@@ -2055,7 +2057,7 @@ dependencies = [
 [[package]]
 name = "kotton-ipc"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=7800219a0bf3ea1775d8b9743875174e2f825516#7800219a0bf3ea1775d8b9743875174e2f825516"
+source = "git+https://github.com/kottonllc/kotton?rev=f2dabebf0fd6e35aaa21607c8fe6eff414cb6655#f2dabebf0fd6e35aaa21607c8fe6eff414cb6655"
 dependencies = [
  "async-trait",
  "kotton-common",
@@ -2072,7 +2074,7 @@ dependencies = [
 [[package]]
 name = "kotton-pair"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=7800219a0bf3ea1775d8b9743875174e2f825516#7800219a0bf3ea1775d8b9743875174e2f825516"
+source = "git+https://github.com/kottonllc/kotton?rev=f2dabebf0fd6e35aaa21607c8fe6eff414cb6655#f2dabebf0fd6e35aaa21607c8fe6eff414cb6655"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -2092,7 +2094,7 @@ dependencies = [
 [[package]]
 name = "kotton-schemas"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=7800219a0bf3ea1775d8b9743875174e2f825516#7800219a0bf3ea1775d8b9743875174e2f825516"
+source = "git+https://github.com/kottonllc/kotton?rev=f2dabebf0fd6e35aaa21607c8fe6eff414cb6655#f2dabebf0fd6e35aaa21607c8fe6eff414cb6655"
 dependencies = [
  "blake3",
  "bs58",
@@ -2108,7 +2110,7 @@ dependencies = [
 [[package]]
 name = "kotton-sys"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=7800219a0bf3ea1775d8b9743875174e2f825516#7800219a0bf3ea1775d8b9743875174e2f825516"
+source = "git+https://github.com/kottonllc/kotton?rev=f2dabebf0fd6e35aaa21607c8fe6eff414cb6655#f2dabebf0fd6e35aaa21607c8fe6eff414cb6655"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2126,7 +2128,7 @@ dependencies = [
 [[package]]
 name = "kotton-wire"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=7800219a0bf3ea1775d8b9743875174e2f825516#7800219a0bf3ea1775d8b9743875174e2f825516"
+source = "git+https://github.com/kottonllc/kotton?rev=f2dabebf0fd6e35aaa21607c8fe6eff414cb6655#f2dabebf0fd6e35aaa21607c8fe6eff414cb6655"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2164,6 +2166,7 @@ dependencies = [
  "peniko",
  "png 0.17.16",
  "pollster",
+ "rfd",
  "serde",
  "serde_json",
  "tokio",
@@ -2422,7 +2425,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2535,6 +2538,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.1",
+ "block2 0.6.2",
  "objc2 0.6.4",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -3246,6 +3250,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "rfd"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "log",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "percent-encoding",
+ "pollster",
+ "raw-window-handle",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "web-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3318,7 +3349,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4958,7 +4989,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

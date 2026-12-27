@@ -62,6 +62,8 @@ mod field;
 mod fonts;
 #[cfg(feature = "kuid-desktop")]
 mod mutation;
+#[cfg(feature = "kuid-desktop")]
+mod pick;
 
 // ---------------------------------------------------------------------------
 // kuid has nothing to say on the user channel — 2026-08-27
@@ -103,6 +105,20 @@ mod mutation;
 /// stops the daemon (`kotton_wire::kuid_ipc`, "How the compositor ends").
 const NO_WINDOW_HERE: u8 = kotton_wire::kuid_ipc::KUID_NO_WINDOW as u8;
 
+/// What this process logs.
+fn log_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("kuid=info,warn"))
+        // vello_common/vello_cpu warn per dropped NaN path *every frame* (effects
+        // the CPU backend flattens away). Silence unconditionally — added on top
+        // so a harness-set RUST_LOG can't reinstate the per-frame spam (the
+        // logging itself is a real cost during interaction).
+        .add_directive("vello_common=off".parse().expect("valid directive"))
+        .add_directive("vello_cpu=off".parse().expect("valid directive"))
+        // The file dialogs' crate logs a pick it cannot read, and a pick is in no log.
+        .add_directive("rfd=off".parse().expect("valid directive"))
+}
+
 /// This build shows no window.
 #[cfg(not(feature = "kuid-desktop"))]
 fn main() {
@@ -111,16 +127,7 @@ fn main() {
     // stdout would be a corrupt frame.
     fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("kuid=info,warn"))
-                // vello_common/vello_cpu warn per dropped NaN path *every frame* (effects
-                // the CPU backend flattens away). Silence unconditionally — added on top
-                // so a harness-set RUST_LOG can't reinstate the per-frame spam (the
-                // logging itself is a real cost during interaction).
-                .add_directive("vello_common=off".parse().expect("valid directive"))
-                .add_directive("vello_cpu=off".parse().expect("valid directive")),
-        )
+        .with_env_filter(log_filter())
         .with_target(false)
         .init();
     tracing_log::LogTracer::init().ok();
@@ -166,16 +173,7 @@ fn main() -> io::Result<std::process::ExitCode> {
     // stdout would be a corrupt frame.
     fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("kuid=info,warn"))
-                // vello_common/vello_cpu warn per dropped NaN path *every frame* (effects
-                // the CPU backend flattens away). Silence unconditionally — added on top
-                // so a harness-set RUST_LOG can't reinstate the per-frame spam (the
-                // logging itself is a real cost during interaction).
-                .add_directive("vello_common=off".parse().expect("valid directive"))
-                .add_directive("vello_cpu=off".parse().expect("valid directive")),
-        )
+        .with_env_filter(log_filter())
         .with_target(false)
         .init();
     tracing_log::LogTracer::init().ok();
@@ -212,6 +210,10 @@ fn main() -> io::Result<std::process::ExitCode> {
         background_tx,
         event_queue,
         why.clone(),
+        pick::Picker {
+            dialogs: Box::new(pick::Computer),
+            runtime: rt.handle(),
+        },
     );
     left(rt, &writer_done, outcome, why.get().copied()).map(std::process::ExitCode::from)
 }
@@ -300,6 +302,11 @@ impl HeldRuntime {
         rt.block_on(future)
     }
 
+    fn handle(&self) -> tokio::runtime::Handle {
+        let rt = self.0.as_ref().expect("held until `leave` takes it");
+        rt.handle().clone()
+    }
+
     fn leave(mut self) {
         if let Some(rt) = self.0.take() {
             leave_the_runtime(rt);
@@ -368,6 +375,8 @@ enum BackgroundMsg {
         id: u64,
         answer: Option<PromptAnswer>,
     },
+    /// What the person picked in the computer's dialog `id`.
+    Picked { id: u64, picked: pick::Picked },
     /// The person closed the window. The last thing this process says.
     Quit,
 }
@@ -449,6 +458,12 @@ async fn forward_events(
             BackgroundMsg::PromptAnswered { id, answer } => {
                 CompositorEvent::PromptAnswered { id, answer }
             }
+            BackgroundMsg::Picked { id, picked } => CompositorEvent::Picked {
+                id,
+                shown: picked.shown,
+                paths: picked.paths,
+                dropped: picked.dropped,
+            },
             BackgroundMsg::Quit => CompositorEvent::QuitRequested,
         };
         if event_tx.send(FromCompositor::Event(event)).is_err() {
@@ -519,6 +534,15 @@ enum KuidEvent {
     PromptWithdraw {
         id: u64,
     },
+    /// The daemon asks for one of the computer's file dialogs, over the window `handle`.
+    Pick {
+        id: u64,
+        handle: SurfaceHandle,
+        pick: kotton_wire::kuid_ipc::ComputerPick,
+        saving: Option<kotton_wire::kuid_ipc::CopiesAsked>,
+    },
+    /// The dialog that was open has ended. Not the daemon's: the task that awaited it says so.
+    PickEnded(pick::Picked),
     /// The surface channel is of no more use, so nothing more can be asked of this process:
     /// [`leave`], for this reason.
     Leave(Leaving),
@@ -616,6 +640,17 @@ async fn serve_surface_channel(
             KuidRequest::SurfaceRestore { handle } => KuidEvent::Restore { handle },
             KuidRequest::PromptRaise { id, prompt } => KuidEvent::Prompt { id, prompt },
             KuidRequest::PromptWithdraw { id } => KuidEvent::PromptWithdraw { id },
+            KuidRequest::PickRaise {
+                id,
+                handle,
+                pick,
+                saving,
+            } => KuidEvent::Pick {
+                id,
+                handle,
+                pick,
+                saving,
+            },
         };
         {
             let mut q = queue.lock().unwrap();
@@ -698,8 +733,9 @@ fn run_rendering_loop(
     background_tx: BackgroundSender,
     event_queue: std::sync::mpsc::Receiver<blitz_shell::BlitzShellEvent>,
     why: Why,
+    picker: pick::Picker,
 ) -> io::Result<()> {
-    let app = KuidApp::new(proxy, queue, background_tx, event_queue, why);
+    let app = KuidApp::new(proxy, queue, background_tx, event_queue, why, picker);
     // 0.31: run_app takes the handler by value (must be 'static).
     event_loop
         .run_app(app)
@@ -908,6 +944,9 @@ struct KuidApp {
     /// leads to it, the landlord's drop, reaches it only as the daemon's own question about a
     /// vault the person runs and a pool that vault keeps (`dropped_once_typed_back`).
     prompt: Option<PromptLayer>,
+    /// The computer's file dialogs, and the one that is open, if one is.
+    picker: pick::Picker,
+    picking: Option<pick::Picking>,
     /// **The screen's base, rasterised** — the `Background` surface's retained buffer.
     ///
     /// The desktop window's own document is the `Background` (see `KuidEvent::Open`), so
@@ -4830,6 +4869,7 @@ mod window_edge {
                     &attribution,
                     None,
                     None,
+                    None,
                     Theme::Dark,
                     Contrast::Standard,
                     1.0,
@@ -5885,6 +5925,7 @@ mod desk_grain {
                         &attribution,
                         None,
                         None,
+                        None,
                         theme,
                         super::Contrast::Standard,
                         1.0,
@@ -6091,6 +6132,7 @@ mod window_tween {
             layers,
             ghosts,
             &attribution,
+            None,
             None,
             None,
             Theme::Dark,
@@ -7570,6 +7612,7 @@ mod window_tween {
                     &layers,
                     &[],
                     &attribution,
+                    None,
                     None,
                     None,
                     Theme::Dark,
@@ -9865,6 +9908,8 @@ impl Frame for PassFrame {
 /// — shadow, bar and document — are drawn inside one [`Frame::begin_tween`]. `ghosts` are the
 /// windows that have left the stack and are still being seen to go, drawn where they stood.
 ///
+/// `note` is what the open file dialog is for ([`pick::Note`]), and where it is.
+///
 /// `prompt` is the card's pixels, the rect they cover, and whether there is a desk under them to
 /// dim. Over kuid's own ground there is none: the ground is one flat colour, with no grain.
 #[cfg(feature = "kuid-desktop")]
@@ -9876,6 +9921,7 @@ fn compose_frame<F: Frame>(
     ghosts: &[Ghost],
     attribution: &SurfaceBuffer,
     attribution_slot: Option<kurbo::Rect>,
+    note: Option<(&SurfaceBuffer, kurbo::Rect)>,
     prompt: Option<(&SurfaceBuffer, kurbo::Rect, bool)>,
     theme: Theme,
     contrast: Contrast,
@@ -10057,6 +10103,11 @@ fn compose_frame<F: Frame>(
     // layer, which is where the front window stood.
     for (_, ghost) in placed.iter().filter(|(slot, _)| *slot >= layers.len()) {
         draw_ghost(f, ghost, theme, contrast, scale, now, pill);
+    }
+
+    // Over every window, whichever is in front, and under a question the platform asks.
+    if let Some((buf, rect)) = note {
+        f.surface(buf, (rect.x0 * scale).round(), (rect.y0 * scale).round());
     }
 
     // **The platform's prompt, over everything a guest drew and the dock with it, under
@@ -15167,6 +15218,54 @@ fn prompt_backdrop_with(
     })
 }
 
+/// The note on what an open file dialog is for, if it has one and the surface that asked is still
+/// there, and where it goes ([`pick::Note::rect`]). `desk` is the desktop's logical size.
+#[cfg(feature = "kuid-desktop")]
+fn place_note<'p>(
+    picking: &'p mut pick::Picking,
+    layers: &[CompositedLayer],
+    desktop: Option<SurfaceHandle>,
+    desk: (f64, f64),
+) -> Option<(&'p mut pick::Note, kurbo::Rect)> {
+    let work = work_area_of(layers, desk.0, desk.1);
+    let over = match layers.iter().find(|l| l.handle == picking.handle) {
+        Some(layer) => layer.content_rect(),
+        None if desktop == Some(picking.handle) => work,
+        None => return None,
+    };
+    Some((picking.note.as_mut()?, pick::Note::rect(over, work)))
+}
+
+/// Lay out and draw the note into its own buffer, if what is there is not it. Returns whether it
+/// did.
+#[cfg(feature = "kuid-desktop")]
+fn draw_note(
+    note: &mut pick::Note,
+    rect: kurbo::Rect,
+    gpu: &mut SurfaceGpu,
+    scale: f64,
+    theme: Theme,
+    contrast: Contrast,
+    now: f64,
+) -> bool {
+    note.lay_out(
+        viewport_of(rect, scale as f32),
+        scale as f32,
+        theme,
+        contrast,
+    );
+    let Some(doc) = note.doc.as_mut().filter(|_| note.raster.is_stale()) else {
+        return false;
+    };
+    doc.inner_mut().resolve(now);
+    let (w, h) = doc.inner().viewport().window_size;
+    rasterise_surface(&mut note.raster, gpu, w, h, |scene| {
+        let mut inner = doc.inner_mut();
+        blitz_paint::paint_scene(scene, &mut inner, scale, w, h, 0, 0);
+    });
+    true
+}
+
 /// The size of the window this process opens for itself, in logical pixels: the size a desk is
 /// taken to have where none is known ([`KuidApp::desktop_size`]).
 #[cfg(feature = "kuid-desktop")]
@@ -16470,6 +16569,7 @@ impl KuidApp {
         background_tx: BackgroundSender,
         event_queue: std::sync::mpsc::Receiver<blitz_shell::BlitzShellEvent>,
         why: Why,
+        picker: pick::Picker,
     ) -> Self {
         Self {
             inner: blitz_shell::BlitzApplication::new(proxy.clone(), event_queue),
@@ -16511,6 +16611,8 @@ impl KuidApp {
             attribution_name: String::new(),
             attribution_raster: SurfaceBuffer::new(),
             prompt: None,
+            picker,
+            picking: None,
             base_raster: SurfaceBuffer::new(),
             gpu: SurfaceGpu::new(),
             started: std::time::Instant::now(),
@@ -16573,6 +16675,9 @@ impl KuidApp {
             if let Some(p) = self.prompt.as_mut() {
                 p.raster.release();
                 p.built = None;
+            }
+            if let Some(note) = self.picking.as_mut().and_then(|p| p.note.as_mut()) {
+                note.release();
             }
             #[cfg(feature = "kuid-gpu")]
             for view in self.inner.windows.values_mut() {
@@ -18516,6 +18621,7 @@ impl KuidApp {
         // self.composited (otherwise both borrow self).
         if Some(window_id) == self.desktop_window()
             && (self.prompt.is_some()
+                || self.picking.is_some()
                 || self.own_ground.is_none()
                     && !(self.composited.is_empty() && self.ghosts.is_empty()))
         {
@@ -18697,6 +18803,18 @@ impl KuidApp {
                 }
                 self.prompt_ime = Some(wanted);
             }
+            // **What the open file dialog is for**, over the window that asked for it, and on no
+            // desk that no longer has that window.
+            let desk = (w as f64 / scale, h as f64 / scale);
+            let mut note_rect = None;
+            let note = self.picking.as_mut();
+            if let Some((note, rect)) = note.and_then(|p| place_note(p, layers, self.desktop, desk))
+            {
+                if draw_note(note, rect, gpu, scale, theme, contrast, now) {
+                    rastered.push("note");
+                }
+                note_rect = Some(rect);
+            }
             // Anything still animating — in the shell or in any composited guest —
             // keeps the paced frame loop alive. A minimised guest is not painted, so its
             // animation does not hold the frame loop open.
@@ -18739,6 +18857,10 @@ impl KuidApp {
                 .prompt
                 .as_ref()
                 .map(|p| (&p.raster, prompt_rect, !own_ground));
+            let note_paint = self
+                .picking
+                .as_ref()
+                .and_then(|p| Some((&p.note.as_ref()?.raster, note_rect?)));
 
             // **The frame, on the build that ships: a wgpu render pass kuid owns**
             // (`TASK-the-frame-is-a-compositor-pass-of-kottons-own`). The stacking loop is
@@ -18756,6 +18878,7 @@ impl KuidApp {
                     ghosts,
                     attribution_buf,
                     attribution_slot,
+                    note_paint,
                     prompt_paint,
                     theme,
                     contrast,
@@ -18775,6 +18898,7 @@ impl KuidApp {
                         ghosts,
                         attribution_buf,
                         attribution_slot,
+                        note_paint,
                         prompt_paint,
                         theme,
                         contrast,
@@ -19295,8 +19419,68 @@ impl KuidApp {
                     self.request_desktop_redraw();
                 }
             }
+            KuidEvent::Pick {
+                id,
+                handle,
+                pick,
+                saving,
+            } => self.open_dialog(id, handle, pick, saving),
+            KuidEvent::PickEnded(picked) => {
+                if let Some(p) = self.picking.take() {
+                    self.answer_pick(p.id, picked);
+                    self.request_desktop_redraw();
+                }
+            }
             KuidEvent::Leave(why) => leave(self, event_loop, why),
         }
+    }
+
+    /// Open one of the computer's dialogs over the window, and go on: a task awaits what the
+    /// person picks and queues it here. One is open at a time, and only for a surface there is.
+    fn open_dialog(
+        &mut self,
+        id: u64,
+        handle: SurfaceHandle,
+        pick: kotton_wire::kuid_ipc::ComputerPick,
+        saving: Option<kotton_wire::kuid_ipc::CopiesAsked>,
+    ) {
+        let there =
+            self.desktop == Some(handle) || self.shown_layers().iter().any(|l| l.handle == handle);
+        let answer = pick::title(pick, saving.as_ref())
+            .filter(|_| there && self.picking.is_none())
+            .and_then(|title| {
+                let view = self
+                    .desktop_window()
+                    .and_then(|w| self.inner.windows.get(&w));
+                let window = view.map(|v| &*v.window);
+                self.picker.dialogs.open(pick, &title, window)
+            });
+        let Some(answer) = answer else {
+            self.answer_pick(id, pick::Picked::NOT_SHOWN);
+            return;
+        };
+        let (queue, proxy) = (self.queue.clone(), self.proxy.clone());
+        self.picker.runtime.spawn(async move {
+            let picked = pick::Picked::of(answer.await);
+            queue
+                .lock()
+                .unwrap()
+                .push_back(KuidEvent::PickEnded(picked));
+            proxy.send_event(blitz_shell::BlitzShellEvent::Embedder(std::sync::Arc::new(
+                (),
+            )));
+        });
+        let note = saving.map(pick::Note::new);
+        self.picking = Some(pick::Picking { id, handle, note });
+        self.request_desktop_redraw();
+    }
+
+    /// Tell the daemon what was picked in dialog `id`. The line in the log has the counts.
+    fn answer_pick(&self, id: u64, picked: pick::Picked) {
+        tracing::info!(id, ?picked, "kuid: a file dialog was answered");
+        let _ = self
+            .background_tx
+            .send(BackgroundMsg::Picked { id, picked });
     }
 }
 
@@ -19587,6 +19771,7 @@ impl TornDownBeforeLeaving for KuidApp {
         if let Some(p) = self.prompt.take() {
             self.answer_prompt(p.id, None);
         }
+        self.picking = None;
         // Let go of the window's renderer rather than release it: the window is dropped below
         // and its renderer with it, so a new one would be compiled only to be thrown away.
         self.gpu = SurfaceGpu::new();
@@ -27320,6 +27505,7 @@ mod chrome_tests {
                         &empty,
                         None,
                         None,
+                        None,
                         Theme::Dark,
                         Contrast::Standard,
                         1.0,
@@ -27435,6 +27621,7 @@ mod chrome_tests {
                     &layers,
                     &[],
                     &attribution,
+                    None,
                     None,
                     None,
                     Theme::Dark,
@@ -27615,6 +27802,7 @@ mod chrome_tests {
                     &layers,
                     &[],
                     &attribution,
+                    None,
                     None,
                     None,
                     Theme::Dark,
@@ -30644,6 +30832,371 @@ mod layer_media_queries {
     }
 }
 
+/// **The computer's file dialogs in the app itself**, with a script where the computer's dialog
+/// would be: requests go in at [`KuidApp::handle_kuid_event`], and what the daemon would be told
+/// comes out.
+#[cfg(all(test, feature = "kuid-desktop"))]
+mod a_pick_in_the_app {
+    use super::prompt_in_the_app::Desk;
+    use super::*;
+    use kotton_wire::kuid_ipc::{ComputerPick, CopiesAsked};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot;
+
+    type Opened = Vec<(ComputerPick, String, oneshot::Sender<Option<Vec<PathBuf>>>)>;
+
+    /// Dialogs that open at once and end when the test says.
+    #[derive(Clone, Default)]
+    struct Script(Arc<Mutex<Opened>>);
+    impl pick::Dialogs for Script {
+        fn open(
+            &self,
+            pick: ComputerPick,
+            title: &str,
+            _: Option<&dyn winit::window::Window>,
+        ) -> Option<pick::Answer> {
+            let (ends, ended) = oneshot::channel();
+            self.0.lock().unwrap().push((pick, title.to_owned(), ends));
+            Some(Box::pin(async move { ended.await.unwrap() }))
+        }
+    }
+
+    struct Picks {
+        desk: Desk,
+        script: Script,
+        /// Runs a task only while it is asked to, so what has been awaited is known.
+        runtime: tokio::runtime::Runtime,
+        window: SurfaceHandle,
+    }
+
+    fn three_of(count: u32) -> CopiesAsked {
+        CopiesAsked {
+            count,
+            names: ["a.pdf", "b.txt", "c.png"].map(str::to_owned).into(),
+        }
+    }
+
+    impl Picks {
+        /// A desk with one app's window on it.
+        fn new() -> Self {
+            let script = Script::default();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a runtime");
+            let mut desk = Desk::with(pick::Picker {
+                dialogs: Box::new(script.clone()),
+                runtime: runtime.handle().clone(),
+            });
+            let window = SurfaceHandle::mint();
+            let open = KuidEvent::Open {
+                handle: window,
+                role: SurfaceRole::Window,
+                edge: None,
+                name: "Files".into(),
+                width: 600,
+                height: 400,
+            };
+            desk.app.handle_kuid_event(open, &desk.events);
+            while desk.said.try_recv().is_ok() {}
+            Self {
+                desk,
+                script,
+                runtime,
+                window,
+            }
+        }
+
+        fn raise(&mut self, id: u64, pick: ComputerPick, saving: Option<CopiesAsked>) {
+            let handle = self.window;
+            let raise = KuidEvent::Pick {
+                id,
+                handle,
+                pick,
+                saving,
+            };
+            self.desk.app.handle_kuid_event(raise, &self.desk.events);
+        }
+
+        /// The person ends the dialog that opened last, and the app is woken for it.
+        fn ends(&mut self, answer: Option<Vec<PathBuf>>) {
+            let (_, _, ends) = self.script.0.lock().unwrap().pop().expect("one is open");
+            ends.send(answer).expect("it is awaited");
+            self.runtime.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
+            self.desk.app.drain_queue(&self.desk.events);
+        }
+
+        /// What the daemon is told next, as the event it is told in.
+        fn said(&mut self) -> Option<serde_json::Value> {
+            let said = self.desk.said.try_recv().ok()?;
+            let (to, from) = tokio::sync::mpsc::unbounded_channel();
+            let (out, mut frames) = tokio::sync::mpsc::unbounded_channel();
+            to.send(said).ok().unwrap();
+            drop(to);
+            self.runtime.block_on(forward_events(from, out));
+            Some(serde_json::to_value(frames.try_recv().unwrap()).unwrap())
+        }
+
+        /// The note, where the frame draws it.
+        fn note(&mut self) -> Option<kurbo::Rect> {
+            let app = &mut self.desk.app;
+            let layers = match app.own_ground {
+                Some(_) => &[][..],
+                None => &app.composited[..],
+            };
+            let p = app.picking.as_mut()?;
+            place_note(p, layers, app.desktop, (1280.0, 800.0)).map(|(_, rect)| rect)
+        }
+    }
+
+    fn picked(id: u64, shown: bool, paths: &[&str], dropped: u32) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"Event": {"Picked": {
+            "id": id, "shown": shown, "paths": paths, "dropped": dropped,
+        }}}))
+    }
+
+    #[cfg(unix)]
+    const PATHS: [&str; 2] = ["/home/ana/a.pdf", "/home/ana/b.txt"];
+    #[cfg(windows)]
+    const PATHS: [&str; 2] = ["C:\\Users\\ana\\a.pdf", "C:\\Users\\ana\\b.txt"];
+
+    /// **Each pick is answered with what was chosen in it**, once it is chosen and not before.
+    #[test]
+    fn each_pick_is_answered_with_what_was_chosen() {
+        let mut picks = Picks::new();
+        picks.raise(7, ComputerPick::Files, None);
+        assert_eq!(picks.said(), None);
+        assert_eq!(picks.script.0.lock().unwrap()[0].0, ComputerPick::Files);
+        picks.ends(Some(PATHS.map(PathBuf::from).into()));
+        assert_eq!(picks.said(), picked(7, true, &PATHS, 0));
+
+        picks.raise(8, ComputerPick::SaveInto, Some(three_of(3)));
+        assert_eq!(picks.said(), None);
+        assert_eq!(picks.script.0.lock().unwrap()[0].0, ComputerPick::SaveInto);
+        picks.ends(Some(vec![PATHS[0].into()]));
+        assert_eq!(picks.said(), picked(8, true, &PATHS[..1], 0));
+        assert_eq!(picks.said(), None);
+    }
+
+    /// **A dialog that is closed is an empty pick, and one that could not be shown says so.**
+    #[test]
+    fn a_closed_dialog_is_empty_and_one_not_shown_says_so() {
+        let mut picks = Picks::new();
+        for (pick, saving) in [
+            (ComputerPick::Files, None),
+            (ComputerPick::SaveInto, Some(three_of(3))),
+        ] {
+            picks.raise(1, pick, saving.clone());
+            picks.ends(Some(Vec::new()));
+            assert_eq!(picks.said(), picked(1, true, &[], 0));
+            picks.raise(2, pick, saving);
+            picks.ends(None);
+            assert_eq!(picks.said(), picked(2, false, &[], 0));
+        }
+    }
+
+    /// **One dialog at a time**: a second raise is answered at once and opens nothing, and the
+    /// first goes on. Nothing opens for a surface that is gone, nor to save copies of what the
+    /// daemon does not name.
+    #[test]
+    fn a_second_raise_and_one_for_no_surface_open_nothing() {
+        let mut picks = Picks::new();
+        picks.raise(1, ComputerPick::Files, None);
+        picks.raise(2, ComputerPick::SaveInto, Some(three_of(3)));
+        assert_eq!(picks.said(), picked(2, false, &[], 0));
+        assert_eq!(picks.script.0.lock().unwrap().len(), 1);
+        assert_eq!(picks.note(), None, "the note is the open dialog's");
+        picks.ends(Some(vec![PATHS[0].into()]));
+        assert_eq!(picks.said(), picked(1, true, &PATHS[..1], 0));
+
+        picks.raise(3, ComputerPick::SaveInto, None);
+        assert_eq!(picks.said(), picked(3, false, &[], 0));
+        picks.window = SurfaceHandle::mint();
+        picks.raise(4, ComputerPick::Files, None);
+        assert_eq!(picks.said(), picked(4, false, &[], 0));
+        assert!(picks.script.0.lock().unwrap().is_empty());
+    }
+
+    /// **The dialog's title names no file**, whatever is being saved: on Linux it is read by
+    /// another program.
+    #[test]
+    fn the_title_says_how_many_and_not_which() {
+        let mut picks = Picks::new();
+        for (pick, saving, title) in [
+            (ComputerPick::Files, None, "Import into Kotton"),
+            (
+                ComputerPick::SaveInto,
+                Some(three_of(5)),
+                "Save copies of 5 files outside Kotton",
+            ),
+            (
+                ComputerPick::SaveInto,
+                Some(three_of(1)),
+                "Save a copy of 1 file outside Kotton",
+            ),
+        ] {
+            picks.raise(1, pick, saving);
+            assert_eq!(picks.script.0.lock().unwrap()[0].1, title);
+            picks.ends(Some(Vec::new()));
+        }
+    }
+
+    /// **What is being saved is said over the window that asked, for as long as the dialog is
+    /// open**, and it goes with the window: a desk that closes takes it away.
+    #[test]
+    fn the_note_is_there_while_the_dialog_is_open_and_its_window_is() {
+        let mut picks = Picks::new();
+        picks.raise(1, ComputerPick::Files, None);
+        assert_eq!(picks.note(), None, "nothing is saved");
+        picks.ends(Some(Vec::new()));
+
+        picks.raise(2, ComputerPick::SaveInto, Some(three_of(5)));
+        let content = picks.desk.app.composited[0].content_rect();
+        let rect = picks.note().expect("a note");
+        assert_eq!((rect.y0, rect.center().x), (content.y0, content.center().x));
+        picks.ends(Some(Vec::new()));
+        assert_eq!(picks.note(), None);
+
+        picks.raise(3, ComputerPick::SaveInto, Some(three_of(5)));
+        picks.desk.close();
+        assert_eq!(picks.note(), None, "the names went with the desk");
+    }
+
+    /// **A frame is drawn while a dialog is open, with the note in it, and the frame after has
+    /// none.** The app's window commits meanwhile, and that is in the frame too.
+    #[cfg(not(feature = "kuid-gpu"))]
+    #[test]
+    fn a_frame_drawn_while_a_dialog_is_open_has_the_note_in_it() {
+        const W: u32 = 1280;
+        const H: u32 = 800;
+        /// The desk as the paint loop draws it: what is stale is drawn, and then the frame.
+        fn frame(picks: &mut Picks) -> Vec<u8> {
+            let rect = picks.note();
+            let app = &mut picks.desk.app;
+            let (theme, contrast) = (app.theme, app.contrast);
+            for layer in app.composited.iter_mut() {
+                draw_guest(layer, &mut app.gpu, 1.0, 0.0, None);
+            }
+            if let (Some(p), Some(rect)) = (app.picking.as_mut(), rect) {
+                let note = p.note.as_mut().unwrap();
+                draw_note(note, rect, &mut app.gpu, 1.0, theme, contrast, 0.0);
+            }
+            let paint = app
+                .picking
+                .as_ref()
+                .and_then(|p| Some((&p.note.as_ref()?.raster, rect?)));
+            let empty = SurfaceBuffer::new();
+            use anyrender::ImageRenderer as _;
+            let mut out = vec![0u8; (W * H * 4) as usize];
+            anyrender_vello_cpu::VelloCpuImageRenderer::new(W, H).render(
+                |scene| {
+                    compose_frame(
+                        &mut SceneFrame::new(scene, peniko::Color::BLACK),
+                        &empty,
+                        &app.composited,
+                        &[],
+                        &empty,
+                        None,
+                        paint,
+                        None,
+                        theme,
+                        contrast,
+                        1.0,
+                        0.0,
+                    );
+                },
+                &mut out,
+            );
+
+            out
+        }
+        let changed = |a: &[u8], b: &[u8]| -> Vec<(f64, f64)> {
+            let differs = a.chunks(4).zip(b.chunks(4)).enumerate();
+            differs
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| ((i as u32 % W).into(), (i as u32 / W).into()))
+                .collect()
+        };
+
+        let mut picks = Picks::new();
+        let app = &mut picks.desk.app;
+        start_tweens(&mut app.composited, &mut app.ghosts, 0.0);
+        settle_tweens(&mut app.composited, &mut app.ghosts, 1e9);
+        let before = frame(&mut picks);
+        picks.raise(1, ComputerPick::SaveInto, Some(three_of(5)));
+        let rect = picks.note().unwrap();
+        let during = frame(&mut picks);
+        let note = changed(&before, &during);
+        assert!(note.len() > 10_000, "{} pixels are the note's", note.len());
+        assert!(note.iter().all(|p| rect.contains(kurbo::Point::from(*p))));
+
+        let mut patch = vec![0x01];
+        patch.extend(b"<html><body style='margin:0;height:400px;background:#0a0'></body></html>");
+        let handle = picks.window;
+        let commit = KuidEvent::Commit { handle, patch };
+        picks.desk.app.handle_kuid_event(commit, &picks.desk.events);
+        let committed = frame(&mut picks);
+        let app = changed(&during, &committed);
+        assert!(app.iter().any(|p| !rect.contains(kurbo::Point::from(*p))));
+
+        picks.ends(Some(vec![PATHS[0].into()]));
+        let after = frame(&mut picks);
+        let gone = changed(&committed, &after);
+        assert!(gone.len() > 10_000);
+        assert!(gone.iter().all(|p| rect.contains(kurbo::Point::from(*p))));
+        // Where the note was is the app's own green.
+        let at = ((rect.y0 as u32 + 30) * W + rect.center().x as u32) as usize * 4;
+        assert_eq!(after[at..at + 4], [0, 0xaa, 0, 0xff]);
+    }
+
+    /// **A pick is in no log**: the dialogs' crate has a line that would hold one, and this
+    /// process's own line has the counts.
+    #[test]
+    fn a_pick_is_in_no_line_of_the_log() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let to = lines.clone();
+        let subscriber = fmt()
+            .with_writer(move || to.clone())
+            .with_env_filter(log_filter())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            use tracing_log::log::{Level, Log as _, Record};
+            for target in ["rfd::backend::xdg_desktop_portal::portal", "another"] {
+                tracing_log::LogTracer::new().log(
+                    &Record::builder()
+                        .level(Level::Error)
+                        .target(target)
+                        .args(format_args!("{target} marker"))
+                        .build(),
+                );
+            }
+            tracing::warn!(picked = ?pick::Picked::of(Some(vec![PATHS[0].into()])), "ours");
+        });
+        let lines = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert!(lines.contains("another marker"), "{lines}");
+        assert!(!lines.contains("rfd"), "{lines}");
+        assert!(
+            lines.contains("paths: 1") && !lines.contains("a.pdf"),
+            "{lines}"
+        );
+    }
+}
+
 /// **A prompt in the app itself**: events go in at [`KuidApp::window_event`] and
 /// [`KuidApp::handle_kuid_event`], and what the daemon would be told comes out. There is no
 /// window behind it, so what is asked of one goes nowhere.
@@ -30667,7 +31220,7 @@ mod prompt_in_the_app {
 
     /// An event loop that can only be asked to end.
     #[derive(Debug, Default)]
-    struct Loop {
+    pub(super) struct Loop {
         exited: std::cell::Cell<bool>,
     }
     impl ActiveEventLoop for Loop {
@@ -30714,15 +31267,35 @@ mod prompt_in_the_app {
         }
     }
 
-    struct Desk {
-        app: KuidApp,
-        events: Loop,
-        said: tokio::sync::mpsc::UnboundedReceiver<BackgroundMsg>,
+    pub(super) struct Desk {
+        pub(super) app: KuidApp,
+        pub(super) events: Loop,
+        pub(super) said: tokio::sync::mpsc::UnboundedReceiver<BackgroundMsg>,
     }
 
     impl Desk {
         /// The app with a desktop open, bound to a window that is not there.
         fn new() -> Self {
+            struct NoDialogs;
+            impl pick::Dialogs for NoDialogs {
+                fn open(
+                    &self,
+                    _: kotton_wire::kuid_ipc::ComputerPick,
+                    _: &str,
+                    _: Option<&dyn winit::window::Window>,
+                ) -> Option<pick::Answer> {
+                    None
+                }
+            }
+            // Nothing is awaited on it, so it need not outlive this.
+            let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+            Self::with(pick::Picker {
+                dialogs: Box::new(NoDialogs),
+                runtime: runtime.handle().clone(),
+            })
+        }
+
+        pub(super) fn with(picker: pick::Picker) -> Self {
             let (proxy, shell_events) =
                 blitz_shell::BlitzShellProxy::new(EventLoopProxy::new(std::sync::Arc::new(NoWake)));
             let (background_tx, said) = tokio::sync::mpsc::unbounded_channel();
@@ -30732,6 +31305,7 @@ mod prompt_in_the_app {
                 background_tx,
                 shell_events,
                 Why::default(),
+                picker,
             );
             let mut desk = Self {
                 app,
@@ -30751,7 +31325,7 @@ mod prompt_in_the_app {
             handle
         }
 
-        fn close(&mut self) {
+        pub(super) fn close(&mut self) {
             let handle = self.app.desktop.expect("a desktop is open");
             self.app
                 .handle_kuid_event(KuidEvent::Close { handle }, &self.events);
@@ -31599,6 +32173,7 @@ mod prompt_layer {
             &[],
             &attribution,
             None,
+            None,
             Some((&card, veil, true)),
             Theme::Dark,
             Contrast::Standard,
@@ -31646,6 +32221,7 @@ mod prompt_layer {
                 &[],
                 &[],
                 &attribution,
+                None,
                 None,
                 Some((&card, veil, false)),
                 theme,
@@ -32271,6 +32847,7 @@ mod prompt_raster {
                     layers,
                     &[],
                     &attribution,
+                    None,
                     None,
                     prompt,
                     theme,
