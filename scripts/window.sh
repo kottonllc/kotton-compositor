@@ -13,8 +13,8 @@
 # desk under a question and asks another after, and holds that both are drawn and answered, and
 # that an app's window over the desk that opened again is drawn.
 # A seventh asks for the computer's file dialogs, with a script in the dialog's place, and holds that
-# the daemon is told what the script picks, that the window goes on drawing until then, and that
-# a list of names too long for its card scrolls.
+# the daemon is told what the script picks, that the window goes on drawing until then, that
+# no dialog to save copies opens before the button on its card, and that a long list there scrolls.
 # No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
@@ -275,6 +275,20 @@ draws() {
     fail "$what was not drawn $count times"
 }
 
+# keys <key>...: strikes them in the window.
+keys() {
+    xdotool search --name "kuid window check" windowfocus --sync key --delay 20 "$@"
+}
+
+# opened <count>: waits until that many dialogs were opened.
+opened() {
+    for _ in $(seq "$tries"); do
+        [ "$(cat "$work/dialogs" 2>/dev/null | wc -l)" -lt "$1" ] || return 0
+        sleep 0.1
+    done
+    fail "$1 dialogs were not opened"
+}
+
 app='"handle":"00000000-0000-4000-8000-000000000002"'
 export KUID_WINDOW_WORK="$work" XDG_RUNTIME_DIR="$work" PATH="$work/bin:$PATH"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$work/none"
@@ -286,6 +300,12 @@ ask "{\"SurfaceOpen\":{$app,\"role\":\"Window\",\"title\":\"an app\",\"edge\":nu
 draws guest 1
 ask "{\"PickRaise\":{\"id\":1,$app,\"pick\":\"SaveInto\",\"count\":5,\"names\":[\"a.pdf\",\"b.txt\",\"c.png\"]}}"
 draws note 1
+# The card comes first. Enter opens nothing; its second button does.
+keys Return
+sleep 0.5
+[ ! -e "$work/dialogs" ] || fail "a dialog opened before the button on the card was pressed"
+keys Tab Tab space
+opened 1
 # The app's window is drawn again with the dialog still open.
 drawn="$(grep -c 'raster:.* guest' "$work/err")"
 page="$(printf '\x01<html><body>again</body></html>' | base64 -w0)"
@@ -299,8 +319,8 @@ ask "{\"PickRaise\":{\"id\":3,$app,\"pick\":\"Files\"}}"
 picks 3 "/picked here/a|/picked here/b" '"shown":true,"paths":["/picked here/a","/picked here/b"],"dropped":0'
 ask "{\"PickRaise\":{\"id\":4,$app,\"pick\":\"Files\"}}"
 picks 4 "" '"shown":true,"paths":[],"dropped":0'
-# A list too long for the card scrolls under the wheel, with the dialog open. The card is drawn
-# again for that and for nothing else here.
+# A list too long for the card scrolls under the wheel. The card is drawn again for that and for
+# nothing else here. Escape cancels, and no dialog has opened.
 names="$(seq -s, -f '"letter %.0f.pdf"' 40)"
 drawn="$(grep -c 'raster:.* note' "$work/err")"
 ask "{\"PickRaise\":{\"id\":5,$app,\"pick\":\"SaveInto\",\"count\":40,\"names\":[$names]}}"
@@ -309,12 +329,13 @@ shows="$(xdotool search --name "kuid window check")"
 eval "$(xdotool getwindowgeometry --shell "$shows" | grep -E '^(WIDTH|HEIGHT)=[0-9]+$')"
 xdotool mousemove --window "$shows" "$((WIDTH / 2))" "$((HEIGHT / 2))" click 5
 draws note "$((drawn + 2))"
-picks 5 "" '"shown":true,"paths":[],"dropped":0'
+keys Escape
+said 5 '"shown":true,"paths":[],"dropped":0'
 leaves "with file dialogs opened and ended"
-[ "$(wc -l < "$work/dialogs")" -eq 4 ] || fail "a dialog was opened that was not to be"
+[ "$(wc -l < "$work/dialogs")" -eq 3 ] || fail "a dialog was opened that was not to be"
 ! grep -qE 'a\.pdf|letter' "$work/dialogs" || fail "a dialog was given the name of a file"
 ! grep -qE 'a\.pdf|letter' "$work/err" || fail "the log holds the name of a file"
 ! grep -qF 'picked here' "$work/err" || fail "the log holds what was picked"
 ! grep -q 'zenity' "$work/err" || fail "the log holds a line of the dialogs' library"
-echo "window: a long list of names scrolled under the wheel"
-echo "window: four file dialogs were answered with what was picked"
+echo "window: a card named what is copied, scrolled, opened a dialog and cancelled one"
+echo "window: three file dialogs were answered with what was picked"
