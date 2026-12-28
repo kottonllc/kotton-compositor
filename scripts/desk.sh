@@ -59,7 +59,7 @@ card() {
         @media (prefers-color-scheme:dark){body{background:#16201d;color:#e8e6df}}</style></head>
         <body>Letter to Zoe.docx</body></html>'
     ask "{\"SurfaceCommit\":{$app,\"patch\":\"$({ printf '\x01'; printf '%s' "$page"; } | base64 -w0)\"}}"
-    ask "{\"OutsideRaise\":{\"id\":1,$app,\"name\":\"Letter to Zoe.docx\",\"path\":\"/none/Letter to Zoe.docx\",\"how\":\"Default\"}}"
+    ask "{\"OutsideRaise\":{\"id\":1,$app,\"name\":\"Letter to Zoe.docx\",\"how\":\"Default\"}}"
     # It is in the window a frame after it is drawn, and then the desk's corner is dimmed.
     for _ in $(seq 60); do
         kill -0 "$pid" 2>/dev/null || fail "kuid left before the $theme card was drawn"

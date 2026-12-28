@@ -16,8 +16,9 @@
 # the daemon is told what the script picks, that the window goes on drawing until then, that
 # no dialog to save copies opens before the button on its card, and that a long list there scrolls.
 # It asks too for a file to be opened in another program, with a script in place of `xdg-open`,
-# and holds that nothing starts before Open, that what starts is given none of kuid's descriptors
-# and none of Kotton's variables, and that the daemon is told how it went.
+# and holds that nothing starts at Open nor before it, that one asked for then starts once, that
+# what starts is given none of kuid's descriptors and none of Kotton's variables, and that the
+# daemon is told how it went.
 # No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
@@ -243,9 +244,9 @@ mkdir "$work/bin"
 cat > "$work/bin/zenity" << 'EOF'
 #!/usr/bin/env bash
 set -eu
-cd "${KUID_WINDOW_WORK:?}"
+cd "${WINDOW_WORK:?}"
 echo "$@" >> dialogs
-env | grep '^KOTTON_' >> kottons || true
+env | grep -E '^(KOTTON|KUID_WINDOW)_' >> kottons || true
 until [ -e ends ]; do sleep 0.1; done
 mv ends ended
 cat ended
@@ -308,7 +309,7 @@ opened() {
 }
 
 app='"handle":"00000000-0000-4000-8000-000000000002"'
-export KUID_WINDOW_WORK="$work" WINDOW_WORK="$work" KOTTON_WINDOW_CHECK=1 XDG_RUNTIME_DIR="$work" PATH="$work/bin:$PATH"
+export WINDOW_WORK="$work" KOTTON_WINDOW_CHECK=1 XDG_RUNTIME_DIR="$work" PATH="$work/bin:$PATH"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$work/none"
 # The dialogs' library would say here that it turns to `zenity`, and it is not to say anything.
 export RUST_LOG="kuid=info,warn,rfd=trace,rfd::backend=trace"
@@ -359,21 +360,32 @@ said 5 '"shown":true,"paths":[],"dropped":0'
 # outside <id> <name>: asks for that file to be opened in another program, and waits for the card.
 outside() {
     drawn="$(grep -c 'raster:.* note' "$work/err")"
-    ask "{\"OutsideRaise\":{\"id\":$1,$app,\"name\":\"$2\",\"path\":\"/none here/$2\",\"how\":\"Default\"}}"
+    ask "{\"OutsideRaise\":{\"id\":$1,$app,\"name\":\"$2\",\"how\":\"Default\"}}"
     draws note "$((drawn + 1))"
 }
 
 # told <id> <answer>: holds that the daemon is told that of the ask to open a file outside.
 told() {
     for _ in $(seq "$tries"); do
-        ! grep -qa "\"OutsideAnswered\":{\"id\":$1," "$work/out" || break
+        ! grep -qaF "\"OutsideAnswered\":{\"id\":$1,\"answer\":\"$2\"}" "$work/out" || break
         sleep 0.1
     done
     grep -qaF "\"OutsideAnswered\":{\"id\":$1,\"answer\":\"$2\"}" "$work/out" \
         || fail "the ask $1 to open a file outside was not answered with $2"
 }
 
-# opens_outside <id> <name> <answer>: chooses Open on the card, and holds what is said of it.
+# starts <id> <name>: asks for the program for that file, as the daemon does once it has written it.
+starts() {
+    ask "{\"OutsideStart\":{\"id\":$1,\"path\":\"/none here/$2\"}}"
+}
+
+# answers_to <id>: how many answers there are to the asks of that id.
+answers_to() {
+    grep -aoF "\"OutsideAnswered\":{\"id\":$1," "$work/out" | wc -l
+}
+
+# opens_outside <id> <name> <answer>: chooses Open on the card, asks for the program, and holds what
+# is said of each. A second ask for the program starts nothing.
 opens_outside() {
     outside "$1" "$2"
     keys Return
@@ -382,16 +394,37 @@ opens_outside() {
     [ ! -e "$work/given $2" ] || fail "a program was started before Open was chosen"
     ! grep -qa "\"OutsideAnswered\":{\"id\":$1," "$work/out" || fail "an ask was answered before Open was chosen"
     for _ in $(seq "$tries"); do
-        [ ! -e "$work/given $2" ] || break
+        [ "$(answers_to "$1")" -eq 0 ] || break
         keys space
         sleep 0.1
     done
+    told "$1" Open
+    sleep 0.5
+    [ ! -e "$work/given $2" ] || fail "a program was started before it was asked for"
+    starts "$1" "$2"
     told "$1" "$3"
+    [ -e "$work/given $2" ] || fail "no program was started for $1"
+    mv "$work/given $2" "$work/first"
+    starts "$1" "$2"
+    for _ in $(seq "$tries"); do
+        [ "$(answers_to "$1")" -lt 3 ] || break
+        sleep 0.1
+    done
+    [ "$(grep -aoE "\"OutsideAnswered\":\{\"id\":$1,\"answer\":\"[A-Za-z]+\"" "$work/out" | sed 's/.*:"//; s/"$//' | paste -sd' ')" \
+        = "Open $3 NoProgram" ] || fail "the asks of $1 were not answered Open, $3 and NoProgram"
+    [ ! -e "$work/given $2" ] || fail "a second program was started for one Open"
+    mv "$work/first" "$work/given $2"
 }
 
 outside 1 "secret letter.odt"
 keys Escape
 told 1 Declined
+# Nothing was chosen on that card, and there was none for the other.
+for id in 1 9; do
+    starts "$id" "secret letter.odt"
+    told "$id" NoProgram
+done
+[ ! -e "$work/given secret letter.odt" ] || fail "a program was started that nobody chose"
 opens_outside 2 "secret letter.odt" Started
 opens_outside 3 unknown.kind NoProgram
 given="$work/given secret letter.odt"

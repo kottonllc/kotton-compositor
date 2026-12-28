@@ -54,12 +54,25 @@ fn starts_with(name: &[u8], start: &str) -> bool {
         .is_some_and(|there| there.eq_ignore_ascii_case(start.as_bytes()))
 }
 
-/// Of the environment variables `named`, those `kuid` has no use for and drops as it starts: every
-/// one of Kotton's but its own, which begin `KUID_` and which it reads later.
+/// The environment variables of Kotton's that `kuid` reads, once it draws.
+const READ_LATER: [&str; 4] = [
+    "KUID_DECORATIONS",
+    "KUID_PRESENT_LOG",
+    "KUID_RASTER_LOG",
+    "KUID_FRAME_TIMES",
+];
+
+/// Of the environment variables `named`, those `kuid` drops as it starts: every one of Kotton's but
+/// those it reads.
 fn dropped_at_start(
     named: impl Iterator<Item = std::ffi::OsString>,
 ) -> impl Iterator<Item = std::ffi::OsString> {
-    named.filter(|name| is_kottons(name) && !starts_with(name.as_encoded_bytes(), "KUID_"))
+    let read = |name: &std::ffi::OsStr| {
+        READ_LATER
+            .iter()
+            .any(|ours| name.eq_ignore_ascii_case(ours))
+    };
+    named.filter(move |name| is_kottons(name) && !read(name))
 }
 
 /// Take what the daemon's own environment has of Kotton's out of this process's, so that no program
@@ -75,9 +88,9 @@ fn drop_kottons_environment() {
 mod tests {
     use super::*;
 
-    /// **`kuid` drops every variable of Kotton's as it starts but its own**, and no other.
+    /// **`kuid` drops every variable of Kotton's as it starts but the four it reads**, and no other.
     #[test]
-    fn kuid_keeps_none_of_kottons_variables_but_its_own() {
+    fn kuid_keeps_none_of_kottons_variables_but_those_it_reads() {
         let kottons = [
             "KOTTON_SECRETS",
             "KUSERD_A",
@@ -87,8 +100,11 @@ mod tests {
             "KHTTPD_A",
             "KDEVICED_A",
             "Kotton_Secrets",
+            "KUID_ANOTHER",
+            "KUID_RASTER_LOG_2",
         ];
-        let kept = ["KUID_RASTER_LOG", "PATH", "MY_KOTTON_", "KOTTON", "K", ""];
+        let kept = ["PATH", "MY_KOTTON_", "KOTTON", "K", ""];
+        let kept = READ_LATER.into_iter().chain(kept);
         let named = kottons.into_iter().chain(kept).map(Into::into);
         assert_eq!(dropped_at_start(named).collect::<Vec<_>>(), kottons);
         assert!(is_kottons("KUID_RASTER_LOG".as_ref()));

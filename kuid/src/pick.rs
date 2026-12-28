@@ -202,13 +202,13 @@ pub(crate) enum Act {
     Cancel,
 }
 
-/// What a card asks about, and so what is done once the person says yes. A title and a path are
-/// not printed.
+/// What a card asks about, and so what is done once the person says yes. A title is not
+/// printed.
 pub(crate) enum Next {
     /// Open the computer's dialog that picks a folder, called this.
     Dialog(String),
-    /// Start the computer's program for the file at this path.
-    Program(SecretText),
+    /// Tell the daemon that the file may be opened in another program.
+    Program,
 }
 
 /// What a card is about, as it says it.
@@ -268,14 +268,14 @@ impl Note {
         Self::about(about, Next::Dialog(title), asker)
     }
 
-    /// A card that asks whether the file `name`, at `path`, may be opened in another program, for
+    /// A card that asks whether the file `name` may be opened in another program, for
     /// the app called `asker`.
-    pub(crate) fn outside(name: &SecretText, path: SecretText, asker: &str) -> Self {
+    pub(crate) fn outside(name: &SecretText, asker: &str) -> Self {
         // The heading does not scroll, so the name is no longer than the daemon gives one, and the
         // buttons stay in the smallest window.
         let name = drawn_name(name.expose(), CopiesAsked::NAME_CHARS);
         let about = About::Outside(name);
-        Self::about(about, Next::Program(path), asker)
+        Self::about(about, Next::Program, asker)
     }
 
     fn about(about: About, asks: Next, asker: &str) -> Self {
@@ -971,12 +971,11 @@ mod tests {
     }
 
     fn outside(name: &str) -> Note {
-        let path = SecretText::new("/outside/5f/the file");
-        Note::outside(&SecretText::new(name), path, "Files")
+        Note::outside(&SecretText::new(name), "Files")
     }
 
     /// **The card before another program names the file and the app that asked, and says that a
-    /// readable copy is on the computer.** Its button hands back the path, once.
+    /// readable copy is on the computer.** Its button says yes once.
     #[test]
     fn the_card_before_another_program_says_what_it_opens() {
         let mut note = laid(outside("a <b>.pdf"));
@@ -994,12 +993,7 @@ mod tests {
         assert_eq!(said(".act"), ["Cancel", "Open"]);
         assert!(said(".names").is_empty());
         assert!(note.is_outside() && !laid(all_of(1)).is_outside());
-        let html = note.html(Theme::Light, Contrast::Standard);
-        assert!(!html.contains("/outside"), "the path is not on the card");
-
-        let path =
-            |next| matches!(next, Next::Program(path) if path.expose() == "/outside/5f/the file");
-        assert!(note.chosen().is_some_and(path));
+        assert!(matches!(note.chosen(), Some(Next::Program)));
         assert!(!note.asks() && note.chosen().is_none());
     }
 
