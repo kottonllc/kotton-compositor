@@ -268,8 +268,8 @@ impl Note {
         Self::about(about, Next::Dialog(title), asker)
     }
 
-    /// A card that asks whether the file `name` may be opened in another program, for
-    /// the app called `asker`.
+    /// A card that asks whether to open the file `name` in another program, for the app called
+    /// `asker`.
     pub(crate) fn outside(name: &SecretText, asker: &str) -> Self {
         // The heading does not scroll, so the name is no longer than the daemon gives one, and the
         // buttons stay in the smallest window.
@@ -520,7 +520,7 @@ impl Note {
         match &self.about {
             About::Copies { count: 1, .. } => "Save a copy of 1 file".to_owned(),
             About::Copies { count, .. } => format!("Save copies of {count} files"),
-            About::Outside(name) => format!("Open “{name}” in another program?"),
+            About::Outside(name) => format!("Open “{name}” externally?"),
         }
     }
 
@@ -558,10 +558,11 @@ impl Note {
                 (body, "Choose a folder…")
             }
             About::Outside(_) => {
-                let body = "<div class=\"kept\">A readable copy will be on this computer, outside \
-                            Kotton, while it is open. Kotton removes it when you are done, when \
-                            you lock or when Kotton quits, or as soon after as it can.</div>";
-                (body.to_owned(), "Open")
+                let body =
+                    "<div class=\"kept\">A readable copy stays on this computer until you're \
+                            done or Kotton locks. It can stay longer after a power cut, or while \
+                            a program is using it.</div>";
+                (body.to_owned(), "Continue")
             }
         };
         format!(
@@ -980,17 +981,16 @@ mod tests {
     fn the_card_before_another_program_says_what_it_opens() {
         let mut note = laid(outside("a <b>.pdf"));
         let said = |selector| with(&note, selector, |node| node.text_content());
-        assert_eq!(said(".heading"), ["Open “a <b>.pdf” in another program?"]);
+        assert_eq!(said(".heading"), ["Open “a <b>.pdf” externally?"]);
         assert_eq!(said(".asker"), ["Asked by Files"]);
         assert_eq!(
             said(".kept"),
             [
-                "A readable copy will be on this computer, outside Kotton, while it is open. \
-              Kotton removes it when you are done, when you lock or when Kotton quits, or as soon after \
-              as it can."
+                "A readable copy stays on this computer until you're done or Kotton locks. It can \
+                 stay longer after a power cut, or while a program is using it."
             ]
         );
-        assert_eq!(said(".act"), ["Cancel", "Open"]);
+        assert_eq!(said(".act"), ["Cancel", "Continue"]);
         assert!(said(".names").is_empty());
         assert!(note.is_outside() && !laid(all_of(1)).is_outside());
         assert!(matches!(note.chosen(), Some(Next::Program)));
@@ -1004,7 +1004,7 @@ mod tests {
         let note = laid(outside("a\u{202e}fdp.exe\nb"));
         assert_eq!(
             with(&note, ".heading", |line| line.text_content()),
-            ["Open “a\u{fffd}fdp.exe\u{fffd}b” in another program?"]
+            ["Open “a\u{fffd}fdp.exe\u{fffd}b” externally?"]
         );
         let mut note = outside(&"W".repeat(5000));
         note.lay_out((520, 660), 1.0, Theme::Light, Contrast::Standard, 0.0);

@@ -110,43 +110,45 @@ for a folder. The library `kuid` uses gives the same answer for both.
 
 ## A file opened in another program
 
-When the daemon asks, `kuid` asks the person whether a file may be opened in the program this
-computer uses for its kind. It is the card above, with the same dim, half second and keys: it names
-the file and the app that asked, and says that a readable copy will be on this computer, outside
-Kotton, while it is open.
+When the daemon asks, `kuid` asks the person whether to open a file outside Kotton. It is the card
+above, with the same dim, half second and keys. It names the file and the app that asked, says that a
+readable copy stays on this computer until the person is done or Kotton locks, and when it can stay
+longer. Its buttons are "Cancel" and "Continue". The daemon's ask can name the computer's default
+program or its chooser. The card is the same for both, and so is what is started.
 
 It takes two steps, so that the daemon writes nothing of the file on the computer before the person
-says so. The ask (`OutsideRaise`) has the file's name and no place, and "Open" on the card starts
-nothing: `kuid` tells the daemon. The daemon writes the copy and asks for the program
+says so. The ask (`OutsideRaise`) has the file's name and no place, and "Continue" on the card starts
+nothing: `kuid` tells the daemon. The daemon writes the copy and asks for it to be opened
 (`OutsideStart`), with where the copy is. The daemon removes the copy too.
 
 | What `kuid` answers `OutsideRaise` | When |
 |---|---|
-| `Open` | "Open" |
+| `Open` | "Continue" |
 | `Declined` | "Cancel" or Escape |
-| `NotShown` | the window that asked is not there or is minimised, or went before the person answered; another card or a file dialog is up; or the ask is for the computer's own chooser, which is not built |
+| `NotShown` | the window that asked is not there or is minimised, or went before the person answered; or another card or a file dialog is up |
 
 | What `kuid` answers `OutsideStart` | When |
 |---|---|
-| `Started` | the computer took the file |
+| `Started` | the computer took the file; on Windows, it took the ask for its picker, whatever the person does there |
 | `NoProgram` | the computer has no program for the file, the call failed, or nothing was started for one of the reasons below |
 
-A program is started only for an ask the person chose "Open" on, once, within ten minutes of that,
+A file is opened only for an ask the person chose "Continue" on, once, within ten minutes of that,
 and for a whole path. Every `OutsideStart` is answered while the daemon's channel is open: one that
 `kuid` will not start is answered `NoProgram`, and `kuid` does not look for a program.
 When the daemon's channel ends the card goes, nothing is answered, and what was chosen is
 forgotten. Neither the file's name nor its place is in a log, and `kuid` opens none of it.
 
-| Computer | What `kuid` calls |
-|---|---|
-| Linux | `xdg-open` |
-| macOS | `/usr/bin/open` |
-| Windows | `ShellExecuteW`, by the verb `open` |
+| Computer | What `kuid` calls | What opens the file |
+|---|---|---|
+| Linux | `xdg-open` | the program the computer uses for its kind |
+| macOS | `/usr/bin/open` | the program the computer uses for its kind |
+| Windows | `ShellExecuteW`, by the verb `openas` | what the person picks in the system's "Open with" picker |
 
 On Linux and macOS that program has the null device for its three standard streams, and a process
 group of its own. One that ends with a failure within five seconds is `NoProgram`, and one still
-running then has the file. On Windows the call takes no handle to give the program; this was not run
-on Windows.
+running then has the file. On Windows the call is given the path as the file, no parameters, and no
+handle, and a path with a NUL in it is refused. The Windows call is type-checked and was not run, so
+whether the picker shows for every kind of file is not known here.
 
 As `kuid` starts, on every computer, it takes every environment variable of Kotton's out of its own
 environment but the four it reads later, so no program it starts is given another. Those are
@@ -216,8 +218,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   answers them from the keyboard. It closes the desk under a question, and asks one after, and
   holds that both are drawn and answered. It opens the computer's file dialogs with a script in
   their place, and holds that the card comes before the one to save copies, scrolls and cancels.
-  It opens files in another program with a script in place of `xdg-open`, and holds that "Open"
-  starts nothing by itself, that the daemon's ask after it starts the script once, and that the
+  It opens files in another program with a script in place of `xdg-open`, and holds that
+  "Continue" starts nothing by itself, that the daemon's ask after it starts the script once, and that the
   script is given none of `kuid`'s descriptors.
   It needs `xvfb`, `xdotool`, `x11-utils`,
   `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
@@ -260,8 +262,9 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 - A field has no selection, and nothing is copied out of one.
 - Nothing reduces motion. `kuid` follows what the desk's page says, and the desk has no setting
   for it and no call that tells it the person's. The operating system's is not read.
-- The computer's own chooser of programs, where the daemon would ask for it.
-- No file has been opened in another program on Windows or macOS.
+- The computer's own chooser of programs on Linux and macOS, where the default program opens the file.
+- No file has been opened in another program on Windows or macOS, and the Windows picker has not been
+  seen.
 - It has not been run from this repository on a real Windows PC.
 
 Comments in `kuid/` name decisions and records by identifiers that begin DEC-, IDEA-, RFC- or

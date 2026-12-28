@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! **The computer's own program for a file**: starting it, for a card the person chose Open on
-//! ([`crate::pick::Note`], [`Chosen`]).
+//! **The computer's own way to open a file**: starting it, for a card the person chose Continue on
+//! ([`crate::pick::Note`], [`Chosen`]). On Linux and macOS it is the program the computer uses for the
+//! file's kind. On Windows it is the system's "Open with" picker, and the person picks there.
 //!
 //! It takes two steps. The card is answered first, and nothing starts then. The daemon writes the
-//! copy once it is told Open, asks for the program with where the copy is, and removes it later. This module hands the path to the call that
-//! starts the program, opens and reads nothing there, and logs nothing. `scripts/hygiene.sh` holds
-//! that it names no call that would.
+//! copy once it is told so, asks for the start with where the copy is, and removes it later. This
+//! module hands the path to the call that starts, opens and reads nothing there, and logs nothing.
+//! `scripts/hygiene.sh` holds that it names no call that would.
 //!
-//! `kuid`'s standard input and output are its channel to the daemon, so the program is given
+//! `kuid`'s standard input and output are its channel to the daemon, so what is started is handed
 //! neither, nor the log.
 
 use std::future::Future;
@@ -21,24 +22,24 @@ use kotton_wire::kuid_ipc::OutsideAnswer;
 /// the call failed.
 pub(crate) type Taken = Pin<Box<dyn Future<Output = bool> + Send>>;
 
-/// How long a card the person chose Open on may wait for the daemon to ask for its program, in
+/// How long a card the person chose Continue on may wait for the daemon to ask for its program, in
 /// seconds. The daemon writes the copy meanwhile, which may be of a large file. One that waited
 /// longer starts nothing.
 const KEPT_FOR: f64 = 600.0;
 
-/// **The cards the person chose Open on**, by the id of each and when, on the app's clock, whose
+/// **The cards the person chose Continue on**, by the id of each and when, on the app's clock, whose
 /// program has not been asked for yet.
 #[derive(Default)]
 pub(crate) struct Chosen(std::collections::HashMap<u64, f64>);
 
 impl Chosen {
-    /// The person chose Open on the card `id`.
+    /// The person chose Continue on the card `id`.
     pub(crate) fn choose(&mut self, id: u64, now: f64) {
         self.0.retain(|_, at| now - *at <= KEPT_FOR);
         self.0.insert(id, now);
     }
 
-    /// Forget the card `id`, and say whether the person chose Open on it within [`KEPT_FOR`].
+    /// Forget the card `id`, and say whether the person chose Continue on it within [`KEPT_FOR`].
     pub(crate) fn take(&mut self, id: u64, now: f64) -> bool {
         self.0.remove(&id).is_some_and(|at| now - at <= KEPT_FOR)
     }
@@ -62,7 +63,7 @@ pub(crate) fn is_whole(path: &SecretText) -> bool {
 
 /// Where programs are started: on the computer ([`Computer`]), or in a test's script.
 pub(crate) trait Programs {
-    /// Start the computer's program for the file at `path`, which is whole ([`is_whole`]). Called on
+    /// Start what opens the file at `path`, which is whole ([`is_whole`]). Called on
     /// the main thread, and it does not wait: the answer is awaited on another.
     fn start(&self, path: SecretText) -> Taken;
 }
@@ -148,11 +149,30 @@ fn hand_over(path: &Path, tell: impl FnOnce(bool)) {
     let _ = opener.wait();
 }
 
-/// Open the file at `path`, and `tell` whether the computer took it. The shell starts the program,
-/// by the verb `open`, and that call has no way to hand it a handle of this process's.
+/// Ask the system for its "Open with" picker for the file at `path`, by the verb `openas`, and `tell`
+/// whether it took the ask. The call names no program and no handle, and gives the path as the file
+/// and never as a line of parameters. The system asks that a thread have COM before it.
 #[cfg(windows)]
 fn hand_over(path: &Path, tell: impl FnOnce(bool)) {
-    tell(opener::open(path).is_ok());
+    use winsafe::co::{COINIT, SW};
+    use winsafe::prelude::Handle as _;
+    let Some(path) = pickable(path) else {
+        return tell(false);
+    };
+    let Ok(_com) = winsafe::CoInitializeEx(COINIT::APARTMENTTHREADED | COINIT::DISABLE_OLE1DDE)
+    else {
+        return tell(false);
+    };
+    let asked = winsafe::HWND::NULL.ShellExecute("openas", path, None, None, SW::SHOWNORMAL);
+    tell(asked.is_ok());
+}
+
+/// `path` as the picker is asked with it. `None` for one that is not whole, or that has a NUL, where
+/// the system would read it to end.
+#[cfg(windows)]
+fn pickable(path: &Path) -> Option<&str> {
+    let path = path.to_str().filter(|path| !path.contains('\0'))?;
+    Path::new(path).is_absolute().then_some(path)
 }
 
 #[cfg(test)]
@@ -191,6 +211,31 @@ mod tests {
         assert_eq!(chosen.0.len(), 1, "what waited too long is let go");
         chosen.forget();
         assert!(!chosen.take(5, 1500.0));
+    }
+
+    /// **The picker is asked for a whole path with no NUL in it**, and for no other. Nothing is asked
+    /// for here, not even by the last call, which refuses before it would.
+    #[cfg(windows)]
+    #[test]
+    fn the_picker_is_not_asked_for_a_bad_path() {
+        for bad in [
+            "",
+            "a.pdf",
+            "\\a.pdf",
+            "C:a.pdf",
+            "/select,C:\\a.pdf",
+            "https://example.org/",
+            "C:\\a.pdf\0.exe",
+            "C:\\a.pdf\0",
+        ] {
+            assert_eq!(pickable(Path::new(bad)), None, "{bad:?}");
+        }
+        for good in ["C:\\a.pdf", "C:\\a b\\it's & (x).pdf"] {
+            assert_eq!(pickable(Path::new(good)), Some(good));
+        }
+        let mut told = None;
+        hand_over(Path::new("a.pdf\0"), |taken| told = Some(taken));
+        assert_eq!(told, Some(false));
     }
 
     /// **What opens the file has the path and nothing of `kuid`'s**: the null device for each

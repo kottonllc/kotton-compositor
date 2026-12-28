@@ -16,7 +16,7 @@
 # the daemon is told what the script picks, that the window goes on drawing until then, that
 # no dialog to save copies opens before the button on its card, and that a long list there scrolls.
 # It asks too for a file to be opened in another program, with a script in place of `xdg-open`,
-# and holds that nothing starts at Open nor before it, that one asked for then starts once, that
+# and holds that nothing starts at Continue nor before it, that one asked for then starts once, that
 # what starts is given none of kuid's descriptors and none of Kotton's variables, and that the
 # daemon is told how it went.
 # No daemon and no graphics card.
@@ -357,10 +357,11 @@ draws note "$((drawn + 2))"
 keys Escape
 said 5 '"shown":true,"paths":[],"dropped":0'
 
-# outside <id> <name>: asks for that file to be opened in another program, and waits for the card.
+# outside <id> <name> [Choose]: asks for that file to be opened in another program, by the way
+# named or by the default, and waits for the card, which is the same for both.
 outside() {
     drawn="$(grep -c 'raster:.* note' "$work/err")"
-    ask "{\"OutsideRaise\":{\"id\":$1,$app,\"name\":\"$2\",\"how\":\"Default\"}}"
+    ask "{\"OutsideRaise\":{\"id\":$1,$app,\"name\":\"$2\",\"how\":\"${3:-Default}\"}}"
     draws note "$((drawn + 1))"
 }
 
@@ -384,15 +385,15 @@ answers_to() {
     grep -aoF "\"OutsideAnswered\":{\"id\":$1," "$work/out" | wc -l
 }
 
-# opens_outside <id> <name> <answer>: chooses Open on the card, asks for the program, and holds what
-# is said of each. A second ask for the program starts nothing.
+# opens_outside <id> <name> <answer> [Choose]: chooses Continue on the card, asks for the program,
+# and holds what is said of each. A second ask for the program starts nothing.
 opens_outside() {
-    outside "$1" "$2"
+    outside "$1" "$2" "${4:-Default}"
     keys Return
     keys Tab Tab
     sleep 0.6
-    [ ! -e "$work/given $2" ] || fail "a program was started before Open was chosen"
-    ! grep -qa "\"OutsideAnswered\":{\"id\":$1," "$work/out" || fail "an ask was answered before Open was chosen"
+    [ ! -e "$work/given $2" ] || fail "a program was started before Continue was chosen"
+    ! grep -qa "\"OutsideAnswered\":{\"id\":$1," "$work/out" || fail "an ask was answered before Continue was chosen"
     for _ in $(seq "$tries"); do
         [ "$(answers_to "$1")" -eq 0 ] || break
         keys space
@@ -412,7 +413,7 @@ opens_outside() {
     done
     [ "$(grep -aoE "\"OutsideAnswered\":\{\"id\":$1,\"answer\":\"[A-Za-z]+\"" "$work/out" | sed 's/.*:"//; s/"$//' | paste -sd' ')" \
         = "Open $3 NoProgram" ] || fail "the asks of $1 were not answered Open, $3 and NoProgram"
-    [ ! -e "$work/given $2" ] || fail "a second program was started for one Open"
+    [ ! -e "$work/given $2" ] || fail "a second program was started for one Continue"
     mv "$work/first" "$work/given $2"
 }
 
@@ -426,7 +427,7 @@ for id in 1 9; do
 done
 [ ! -e "$work/given secret letter.odt" ] || fail "a program was started that nobody chose"
 opens_outside 2 "secret letter.odt" Started
-opens_outside 3 unknown.kind NoProgram
+opens_outside 3 unknown.kind NoProgram Choose
 given="$work/given secret letter.odt"
 grep -qxF '1:/none here/secret letter.odt' "$given" || fail "the program was not given the path alone"
 for fd in 0 1 2; do
@@ -445,4 +446,4 @@ leaves "with file dialogs opened and ended"
 ! grep -q 'zenity' "$work/err" || fail "the log holds a line of the dialogs' library"
 echo "window: a card named what is copied, scrolled, opened a dialog and cancelled one"
 echo "window: three file dialogs were answered with what was picked"
-echo "window: two files were handed to another program after Open, with none of kuid's descriptors"
+echo "window: two files were handed to another program after Continue, with none of kuid's descriptors"

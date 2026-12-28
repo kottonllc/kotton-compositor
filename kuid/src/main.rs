@@ -559,10 +559,9 @@ enum KuidEvent {
         id: u64,
         handle: SurfaceHandle,
         name: kotton_wire::ipc::SecretText,
-        how: kotton_wire::kuid_ipc::OutsideHow,
     },
-    /// The daemon asks for the computer's program for the file at `path`, which it wrote since the
-    /// person chose Open on the card `id`. The path is not printed.
+    /// The daemon asks for the file at `path` to be opened, which it wrote since the person chose
+    /// Continue on the card `id`. The path is not printed.
     OutsideStart {
         id: u64,
         path: kotton_wire::ipc::SecretText,
@@ -681,13 +680,9 @@ async fn serve_surface_channel(
                 id,
                 handle,
                 name,
-                how,
-            } => KuidEvent::Outside {
-                id,
-                handle,
-                name,
-                how,
-            },
+                // The computer has one way to open a file, whichever is asked for.
+                how: _,
+            } => KuidEvent::Outside { id, handle, name },
             KuidRequest::OutsideStart { id, path } => KuidEvent::OutsideStart { id, path },
         };
         {
@@ -988,7 +983,7 @@ struct KuidApp {
     /// up, if one is.
     picker: pick::Picker,
     picking: Option<pick::Picking>,
-    /// The cards the person chose Open on, whose program the daemon has not asked for yet.
+    /// The cards the person chose Continue on, whose program the daemon has not asked for yet.
     chosen: outside::Chosen,
     /// **The screen's base, rasterised** — the `Background` surface's retained buffer.
     ///
@@ -19607,12 +19602,7 @@ impl KuidApp {
                 saving,
             } => self.open_dialog(id, handle, pick, saving),
             KuidEvent::PickEnded(picked) => self.end_pick(picked),
-            KuidEvent::Outside {
-                id,
-                handle,
-                name,
-                how,
-            } => self.ask_to_open_outside(id, handle, &name, how),
+            KuidEvent::Outside { id, handle, name } => self.ask_to_open_outside(id, handle, &name),
             KuidEvent::OutsideStart { id, path } => self.open_outside(id, path),
             KuidEvent::Leave(why) => leave(self, event_loop, why),
         }
@@ -19646,27 +19636,24 @@ impl KuidApp {
     }
 
     /// The daemon asks whether the file `name` may be opened in another program. The card asks the
-    /// person, and the program is started once they chose Open there
-    /// ([`Self::do_what_the_card_asks`]) and the daemon asked for it ([`Self::open_outside`]). Nothing is drawn, and the answer is that nothing was
-    /// shown, where another card or dialog is up, where the window is gone or minimised, and for
-    /// the computer's own chooser, which is not built.
+    /// person, and it is opened once they chose Continue there ([`Self::do_what_the_card_asks`]) and
+    /// the daemon asked for that ([`Self::open_outside`]). Nothing is drawn, and the answer is that
+    /// nothing was shown, where another card or dialog is up and where the window is gone or
+    /// minimised.
     fn ask_to_open_outside(
         &mut self,
         id: u64,
         handle: SurfaceHandle,
         name: &kotton_wire::ipc::SecretText,
-        how: kotton_wire::kuid_ipc::OutsideHow,
     ) {
-        use kotton_wire::kuid_ipc::{OutsideAnswer, OutsideHow};
         // Whatever was chosen on an earlier card of this id was not chosen on this one.
         self.chosen.forget_one(id);
         let minimised = |l: &CompositedLayer| l.handle == handle && l.minimised;
-        if how != OutsideHow::Default
-            || self.picking.is_some()
+        if self.picking.is_some()
             || !self.has_surface(handle)
             || self.shown_layers().iter().any(minimised)
         {
-            self.answer_outside(id, OutsideAnswer::NotShown);
+            self.answer_outside(id, kotton_wire::kuid_ipc::OutsideAnswer::NotShown);
             return;
         }
         let note = Some(pick::Note::outside(name, self.name_of(handle)));
@@ -19718,9 +19705,9 @@ impl KuidApp {
         }
     }
 
-    /// Start the computer's program for the file at `path`, and go on: a task awaits whether the
-    /// computer took it, and tells the daemon. It is started for a card the person chose Open on, once
-    /// and within ten minutes ([`outside::Chosen`]), and for a whole path. For anything else nothing is
+    /// Start what opens the file at `path` ([`outside`]), and go on: a task awaits whether the computer
+    /// took it, and tells the daemon. It is started for a card the person chose Continue on, once and
+    /// within ten minutes ([`outside::Chosen`]), and for a whole path. For anything else nothing is
     /// started, and the answer is that there is no program.
     fn open_outside(&mut self, id: u64, path: kotton_wire::ipc::SecretText) {
         let chosen = self.chosen.take(id, self.clock());
@@ -28910,6 +28897,31 @@ mod the_channel_closing {
         assert_eq!(wakes, 2);
     }
 
+    /// **An ask to open a file is one ask, whichever way it names**: the computer has one, and the
+    /// card is the same.
+    #[test]
+    fn both_ways_to_open_a_file_are_read_as_one_ask() {
+        use kotton_wire::kuid_ipc::OutsideHow;
+        let handle = SurfaceHandle::mint();
+        let asked = [(1, OutsideHow::Default), (2, OutsideHow::Choose)].map(|(id, how)| {
+            KuidRequest::OutsideRaise {
+                id,
+                handle,
+                name: kotton_wire::ipc::SecretText::new("a.pdf"),
+                how,
+            }
+        });
+        let (events, _) = queued_by(&asked, true);
+        assert!(matches!(
+            &events[..],
+            [
+                KuidEvent::Outside { id: 1, handle: one, name: a },
+                KuidEvent::Outside { id: 2, handle: two, name: b },
+                KuidEvent::Leave(Leaving::ChannelEnded)
+            ] if (*one, *two) == (handle, handle) && a.expose() == b.expose()
+        ));
+    }
+
     /// The daemon's way to bring a minimised window back is not read as a raise, which leaves
     /// one where it is.
     #[test]
@@ -31172,7 +31184,7 @@ mod a_pick_in_the_app {
     use super::prompt_in_the_app::Desk;
     use super::*;
     use kotton_wire::ipc::SecretText;
-    use kotton_wire::kuid_ipc::{ComputerPick, CopiesAsked, OutsideHow};
+    use kotton_wire::kuid_ipc::{ComputerPick, CopiesAsked};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use tokio::sync::oneshot;
@@ -31352,7 +31364,6 @@ mod a_pick_in_the_app {
                 id,
                 handle: self.window,
                 name: SecretText::new(NAME),
-                how: OutsideHow::Default,
             };
             self.desk.app.handle_kuid_event(raise, &self.desk.events);
         }
@@ -31365,8 +31376,8 @@ mod a_pick_in_the_app {
             self.awaits();
         }
 
-        /// The card is raised, the person chooses Open, and the daemon is told so.
-        fn chooses_open(&mut self, id: u64) {
+        /// The card is raised, the person chooses Continue, and the daemon is told so.
+        fn chooses_continue(&mut self, id: u64) {
             self.asks_outside(id);
             self.clicks(".choose");
             assert_eq!(self.said(), answered(id, "Open"));
@@ -31938,10 +31949,10 @@ mod a_pick_in_the_app {
         assert_eq!((at(&after, card), at(&after, beside)), (green, green));
     }
 
-    /// **Nothing is said until the person chooses Open, and nothing is started by that.** The daemon
+    /// **Nothing is said until the person chooses Continue, and nothing is started by that.** The daemon
     /// is told, asks for the program, and is told whether the computer took the file.
     #[test]
-    fn a_program_is_started_once_it_is_asked_for_after_open() {
+    fn a_program_is_started_once_it_is_asked_for_after_continue() {
         let mut picks = Picks::new();
         for (id, taken, answer) in [(7, true, "Started"), (8, false, "NoProgram")] {
             picks.asks_outside(id);
@@ -31977,7 +31988,7 @@ mod a_pick_in_the_app {
         assert_eq!(picks.said(), answered(9, "Open"));
     }
 
-    /// **A program is started for a card the person chose Open on, and for no other**: not for an id
+    /// **A program is started for a card the person chose Continue on, and for no other**: not for an id
     /// there was no card for, nor for a card that is up, was declined, went with its window or was
     /// not shown. Each is answered at once that there is no program.
     #[test]
@@ -32000,7 +32011,7 @@ mod a_pick_in_the_app {
         refused(&mut picks, 2);
 
         // Another card's choice is its own.
-        picks.chooses_open(4);
+        picks.chooses_continue(4);
         refused(&mut picks, 5);
         // An id that is asked about again is chosen again or not at all.
         picks.asks_outside(4);
@@ -32015,7 +32026,7 @@ mod a_pick_in_the_app {
     fn a_choice_starts_one_program() {
         let mut picks = Picks::new();
         for (id, taken, answer) in [(1, true, "Started"), (2, false, "NoProgram")] {
-            picks.chooses_open(id);
+            picks.chooses_continue(id);
             picks.asks_to_start(id, PATH);
             picks.asks_to_start(id, PATH);
             assert_eq!(picks.said(), answered(id, "NoProgram"));
@@ -32033,7 +32044,7 @@ mod a_pick_in_the_app {
     fn a_path_that_is_not_whole_starts_nothing() {
         let mut picks = Picks::new();
         for path in ["", "letter.docx", "-h", "https://example.org/a"] {
-            picks.chooses_open(1);
+            picks.chooses_continue(1);
             for path in [path, PATH] {
                 picks.asks_to_start(1, path);
                 assert_eq!(picks.said(), answered(1, "NoProgram"));
@@ -32046,12 +32057,12 @@ mod a_pick_in_the_app {
     #[test]
     fn a_choice_that_waited_too_long_starts_nothing() {
         let mut picks = Picks::new();
-        picks.chooses_open(1);
+        picks.chooses_continue(1);
         picks.waits(601_000);
         picks.asks_to_start(1, PATH);
         assert_eq!(picks.said(), answered(1, "NoProgram"));
         assert_eq!(picks.started(), 0);
-        picks.chooses_open(2);
+        picks.chooses_continue(2);
         picks.waits(590_000);
         picks.asks_to_start(2, PATH);
         assert_eq!(picks.started(), 1);
@@ -32062,7 +32073,7 @@ mod a_pick_in_the_app {
     #[test]
     fn a_choice_goes_when_the_channel_ends() {
         let mut picks = Picks::new();
-        picks.chooses_open(1);
+        picks.chooses_continue(1);
         let path = SecretText::new(PATH);
         picks.desk.app.queue.lock().unwrap().extend([
             KuidEvent::Leave(Leaving::ChannelEnded),
@@ -32089,7 +32100,7 @@ mod a_pick_in_the_app {
     }
 
     /// **A card goes with its window, closed or minimised, and is answered as not shown.** Once
-    /// Open was chosen the program is started, whatever became of the window.
+    /// Continue was chosen the program is started, whatever became of the window.
     #[test]
     fn a_card_before_a_program_goes_with_its_window() {
         let closes: [fn(&mut Picks); 3] = [
@@ -32121,7 +32132,7 @@ mod a_pick_in_the_app {
             assert_eq!(picks.started(), 0);
 
             let mut picks = Picks::new();
-            picks.chooses_open(3);
+            picks.chooses_continue(3);
             close(&mut picks);
             assert!(told(&mut picks).is_empty());
             picks.asks_to_start(3, PATH);
@@ -32130,8 +32141,8 @@ mod a_pick_in_the_app {
         }
     }
 
-    /// **No card is drawn for a window that is not there, beside another card or an open dialog, or
-    /// for the computer's chooser**, and each is answered as not shown.
+    /// **No card is drawn for a window that is not there, or beside another card or an open dialog**,
+    /// and each is answered as not shown.
     #[test]
     fn an_ask_that_draws_no_card_says_so() {
         let mut picks = Picks::new();
@@ -32149,14 +32160,6 @@ mod a_pick_in_the_app {
         picks.ends(Some(Vec::new()));
         assert_eq!(picks.said(), picked(4, true, &[], 0));
 
-        let choose = KuidEvent::Outside {
-            id: 6,
-            handle: picks.window,
-            name: SecretText::new(NAME),
-            how: OutsideHow::Choose,
-        };
-        picks.desk.app.handle_kuid_event(choose, &picks.desk.events);
-        assert_eq!(picks.said(), answered(6, "NotShown"));
         picks.window = SurfaceHandle::mint();
         picks.asks_outside(7);
         assert_eq!(picks.said(), answered(7, "NotShown"));
@@ -32203,7 +32206,6 @@ mod a_pick_in_the_app {
             id: 1,
             handle: SurfaceHandle::mint(),
             name: SecretText::new(NAME),
-            how: OutsideHow::Default,
         };
         let path = SecretText::new(PATH);
         let start = KuidEvent::OutsideStart { id: 1, path };
