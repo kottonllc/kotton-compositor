@@ -363,7 +363,7 @@ impl Document for DrawnDocument {
 mod tests {
     use super::*;
     use crate::{
-        button_up_in, chrome_tests::layer_at, click_target_in, content_under, layer_pointer_event,
+        button_up_in, chrome_tests::layer_at, content_under, event_target_in, layer_pointer_event,
         move_pointer_over_layers, mutation::SurfaceState, wheel_into_layer, ButtonUp,
         CompositedLayer, SurfaceRole,
     };
@@ -511,7 +511,7 @@ mod tests {
         layer.doc.handle_ui_event(UiEvent::PointerDown(down));
         let pressed = layer.doc.inner().get_mousedown_node_id();
         button_up_in(layer, X, y, ButtonUp::Over);
-        let told = click_target_in(layer.doc.as_mut(), &state, X, y);
+        let told = event_target_in(layer.doc.as_mut(), &state, "click", X, y);
         let told = told.and_then(|n| {
             let of = state.element_of.iter().find(|(_, of)| **of == n);
             of.map(|(id, _)| *id)

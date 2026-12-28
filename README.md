@@ -47,6 +47,17 @@ A window is drawn in the desk's theme, its title bar and its contents. A stylesh
 `prefers-color-scheme` answers with that theme, and when the desk's switch is clicked every open
 window is drawn again in the same frame. The app is not told which theme it is.
 
+## The right button
+
+A right click on the content of an app's window is sent to that app as the event `contextmenu`, to
+the nearest element under the pointer that listens for it, when the button goes down. The window
+comes to the front and has the keyboard, as for a left click. Where nothing there listens the app
+is sent nothing. A window's frame, the desk's panels and its background do nothing for a right
+click, and nor does a window while the left button is down.
+
+The daemon lets an app ask for a file dialog, or for a file to be opened in another program, in
+answer to a key, a click or the pointer's release. `contextmenu` is none of those.
+
 ## What it asks a person
 
 The daemon asks one question at a time, and `kuid` draws it on a card of its own above every
@@ -224,7 +235,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   their place, and holds that the card comes before the one to save copies, scrolls and cancels.
   It opens files in another program with a script in place of `xdg-open`, and holds that
   "Continue" starts nothing by itself, that the daemon's ask after it starts the script once, and that the
-  script is given none of `kuid`'s descriptors.
+  script is given none of `kuid`'s descriptors. It right clicks on an app's window, and holds that
+  the app is sent one `contextmenu`, and none while a card is up.
   It needs `xvfb`, `xdotool`, `x11-utils`,
   `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
 - `just desk` runs the desk's checks. It is not part of `just lint`; GitHub's `lint` job runs
