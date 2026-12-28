@@ -141,6 +141,13 @@ fn start_logging() {
     carry_library_logs().expect("the first to carry logs");
 }
 
+/// Log that Windows did not open a file by `way`, with the system's `code` for it. [`outside`] has the
+/// file's path and logs nothing itself, and this is given nothing that says which file it was.
+#[cfg(windows)]
+fn log_failed_start(way: outside::Way, code: u32) {
+    tracing::debug!(?way, code, "kuid: a call to open a file outside failed");
+}
+
 /// This build shows no window.
 #[cfg(not(feature = "kuid-desktop"))]
 fn main() {

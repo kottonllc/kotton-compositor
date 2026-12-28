@@ -145,10 +145,11 @@ workspace = true
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.27.1", optional = true, default-features = false, features = ["fs"] }
 
-# Asks for the system's "Open with" picker for a file (`src/outside.rs`): `ShellExecuteW`, behind a
-# safe call. Linux and macOS have a program that opens a file, which needs no crate.
+# Asks for the system's "Open with" picker for a file (`src/outside.rs`): `ShellExecuteExW`, which
+# needs `shell` and `advapi`, behind a safe call. Linux and macOS have a program that opens a file,
+# which needs no crate.
 [target.'cfg(windows)'.dependencies]
-winsafe = { version = "=0.0.29", optional = true, default-features = false, features = ["shell"] }
+winsafe = { version = "=0.0.29", optional = true, default-features = false, features = ["advapi", "shell"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
