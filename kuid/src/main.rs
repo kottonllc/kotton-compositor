@@ -17921,12 +17921,13 @@ impl KuidApp {
         if self.held.is_some() || self.drag.is_some() {
             return;
         }
-        let Some(idx) = content_under(&self.composited, point)
-            .filter(|&idx| self.composited[idx].role == SurfaceRole::Window)
+        let shown = self.shown_layers();
+        let Some(idx) =
+            content_under(shown, point).filter(|&idx| shown[idx].role == SurfaceRole::Window)
         else {
             return;
         };
-        let handle = self.composited[idx].handle;
+        let handle = shown[idx].handle;
         self.raise_layer(idx);
         self.focused_layer = Some(handle);
         let Some(layer) = self.composited.iter_mut().find(|l| l.handle == handle) else {
@@ -33090,6 +33091,36 @@ mod prompt_in_the_app {
             .handle_kuid_event(KuidEvent::PromptWithdraw { id: 3 }, &desk.events);
         right_click(&mut desk, IN_THE_WINDOW);
         assert_eq!(sent(&mut desk), [(window, "contextmenu".to_owned())]);
+    }
+
+    /// **A right click reaches a window only while it is on the screen**: on kuid's own ground none
+    /// is, so nothing is sent, raised or given the keyboard until the desk is there.
+    #[test]
+    fn a_right_click_on_kuids_own_ground_reaches_no_window_behind_it() {
+        let (mut desk, window, _) = a_window_under_a_dock();
+        listens_for_a_right_click(&mut desk, window);
+        let rect = kurbo::Rect::new(300.0, 0.0, 700.0, 150.0);
+        let front = super::chrome_tests::layer_at("w", SurfaceRole::Window, None, rect, true);
+        let focused = Some(front.handle);
+        desk.app.composited.insert(1, front);
+        desk.app.focused_layer = focused;
+        let order = |desk: &Desk| -> Vec<_> {
+            let layers = desk.app.composited.iter();
+            layers.map(|l| (l.handle, l.focused)).collect()
+        };
+        let before = order(&desk);
+
+        desk.app.own_ground = desk.app.desktop;
+        right_click(&mut desk, IN_THE_WINDOW);
+        assert!(desk.says_nothing());
+        assert_eq!(order(&desk), before);
+        assert_eq!(desk.app.focused_layer, focused);
+
+        desk.app.own_ground = None;
+        right_click(&mut desk, IN_THE_WINDOW);
+        assert_eq!(sent(&mut desk), [(window, "contextmenu".to_owned())]);
+        assert_ne!(order(&desk), before);
+        assert_eq!(desk.app.focused_layer, Some(window));
     }
 
     /// The same for the desk's own surface, under a layer. Each half has a desk of its own: the
