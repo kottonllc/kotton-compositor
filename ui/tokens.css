@@ -482,6 +482,13 @@
   --door-shut:            #24443B;
   --door-shut-text:       #A9BDB3;
   --door-shadow:         0 6px 18px rgba(0, 0, 0, 0.3);
+  /* SETTINGS CARDS — a ground, and the boxes on it, lighter than it in both themes. Their words
+     and their accent are the front door's. `the_words_on_a_settings_card_are_readable` holds
+     every pair at 4.5 or more. */
+  --settings-ground:      #0A1915;
+  --settings-box:         #122822;
+  --settings-rule:        #2A4A41;
+  --settings-edge:        #2A4A41;
 
   /* Text — four stops, measured against the worst ground in-theme,
      which is `--color-surface-raised`: 12.35 AAA / 10.36 AAA / 5.72 AA / 4.24.
@@ -858,6 +865,10 @@
   --door-quiet:           #C4D6CC;
   --door-quiet-text:      #173A31;
   --door-shut:            #E4E0D2;
+  --settings-ground:      var(--neutral-50);
+  --settings-box:         var(--neutral-0);
+  --settings-rule:        var(--neutral-300);
+  --settings-edge:        var(--neutral-50);
   --door-shut-text:       #5E5A4C;
 
   /* 17.64 AAA / 7.19 AAA / 5.21 AA. */
@@ -1098,6 +1109,7 @@
   /* The front door's cards: the quiet words and a field's edge, one step nearer the ink. */
   --door-text-quiet:     #C4D6CC;
   --door-field-edge:     #A9BDB3;
+  --settings-rule:       #A9BDB3;
 
   /* The dock's five hues, one ladder stop up with them — 300 rather than 400.
      A launcher mark is not words, so `contrast-check` holds it at the non-text
@@ -1185,6 +1197,7 @@
 
   --door-text-quiet:     #1D1B16;
   --door-field-edge:     #5E5A4C;
+  --settings-rule:       #5E5A4C;
 
   /* The dock's five hues, one stop down with them — 800 rather than 700, for
      the reason the dark arm gives and by the same measurement from the other
@@ -1337,6 +1350,10 @@
   /* The front door's cards; their colours are in the theme blocks. */
   --door-danger: var(--color-danger);
   --door-focus: 0 0 0 2px var(--door-card), 0 0 0 4px var(--door-primary);
+
+  /* A settings card: its title, which is between two steps of the scale, and its ring. */
+  --settings-title: 18px;
+  --settings-focus: 0 0 0 2px var(--settings-ground), 0 0 0 4px var(--door-primary);
 
   /* Window chrome. Both desktops Kotton borrows from separate a window from the
      desk with a SHADOW and use the border only to define the edge; a solid

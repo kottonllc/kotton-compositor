@@ -25,11 +25,13 @@ Closing the window quits Kotton. `kuid` tells the daemon that the person closed 
 that is written or for two seconds, and exits. Starting Kotton again brings the window back.
 There is no tray.
 
+A request `kuid` does not know is answered with an error, in its turn, and `kuid` stays up.
+
 | Exit status | Why `kuid` left |
 |---|---|
 | 0 | the person closed the window |
 | 1 | the event loop ended with no reason given |
-| 2 | the daemon sent a frame `kuid` cannot read |
+| 2 | the daemon sent a frame that is over the limit or cut short |
 | 3 | the daemon's channel ended, or a write to it failed, and nobody closed the window |
 | 4 | the machine has no graphics card, or this build shows no window |
 
@@ -181,6 +183,33 @@ not given those either; on Windows it is. On Linux and macOS, any descriptor `ku
 started with beyond the standard three is marked then too, and closes in every program `kuid`
 starts.
 
+## The two cards about a drive
+
+When the daemon asks, `kuid` draws a card about a drive over the window that asked: one to make a
+drive on, or one that shows a drive only this computer has and renames it. The requests and answers
+are `DriveCardRaise`, `DriveCardNow`, `DriveCardWithdraw` and `DriveCardAnswered` in `kotton-wire`.
+Each is a card as those above are: one at a time, over the window that asked and gone with it, with
+every key and every use of the pointer its own, the release of the key that ends it included. Neither
+names an app. What is typed on one goes to the daemon and is in no log.
+
+"New drive" has a field for the name, with the keyboard, "Cancel" and "Make drive". The other card
+has the drive's name, "Done", a row that says there is one copy and opens to say what that means,
+and a row with the space the drive uses on this computer, which has no number until the daemon says
+one. A click on the name, or Enter on it, makes it a field. Enter, or a click elsewhere on the card,
+sends the name. Escape leaves it as it was, and closes the card where no name is being changed. A name
+that is empty or as it was is not sent.
+
+Typing goes into a field at once, by an input method and by a paste too. Cancel, "Done" and Escape
+close the card at once. Everything else acts once the card has been shown for half a second. "Done"
+with a new name in the field sends the name first, and the card closes when the daemon says the new
+name.
+
+| What `kuid` answers `DriveCardRaise` | When |
+|---|---|
+| `Named` | the person gave a name; the card stays up until the daemon withdraws it, or says why the name was refused, which is under the field |
+| `Closed` | "Cancel", "Done" or Escape |
+| `NotShown` | the window that asked is not there or is minimised, or went while the card was up; or another card or a file dialog is up |
+
 ## Build
 
 ```sh
@@ -237,7 +266,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
 - `just window` opens an empty window on a virtual display, with no daemon. It types into a
   prompt and reads the answer, and holds the status `kuid` leaves with when its input closes,
   with a window open and with none, when an answer cannot be written, and when it is sent a
-  frame it cannot read. It asks the front door's five questions, holds that each is drawn, and
+  frame longer than any it reads. It sends a request `kuid` does not know, and holds that it is
+  answered and that `kuid` stays. It asks the front door's five questions, holds that each is drawn, and
   answers them from the keyboard. It closes the desk under a question, and asks one after, and
   holds that both are drawn and answered. It opens the computer's file dialogs with a script in
   their place, and holds that the card comes before the one to save copies, scrolls and cancels.

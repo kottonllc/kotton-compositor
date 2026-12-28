@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Refuses a Rust file or script with no licence line, a second revision of kottonllc/kotton, a
-# call in `kuid/src/pick.rs` or `kuid/src/outside.rs` that would open or read a file, and, in this repository's own prose, record and tracker ids, sprint numbers, dates and two
+# call in `kuid/src/pick.rs`, `kuid/src/drive.rs` or `kuid/src/outside.rs` that would open or read a
+# file, or log, and, in this repository's own prose, record and tracker ids, sprint numbers, dates and two
 # history phrases. `kuid/` and `ui/` came from the reference tree and keep its references, so
 # the prose rules do not read them. It matches words, not meaning.
 #
@@ -55,6 +56,7 @@ refuse "a date or a history note" '\b20[0-9]{2}[-/][0-9]{1,2}\b|\b[u]sed to\b|\b
 
 # What a person picked in the computer's file dialog goes to the daemon unread and in no log, so
 # the module that has it names no call that opens, reads, or asks the disk about a file, or logs.
+# What a person typed on a card about a drive goes there in the same way.
 # The module that starts another program for a file is held to the same, but that it may start one.
 unread='\bfs\b|\bFile\b|OpenOptions|\b(open|read|write|copy|rename|remove)_(file|dir|to_string|to_end|link)|\.(read|write|metadata|symlink_metadata|canonicalize|exists|try_exists|is_file|is_dir|is_symlink)\b|\binclude_|\b(tracing|log)::|\b(dbg|e?print(ln)?)!'
 
@@ -70,6 +72,7 @@ leaves_unread() {
 }
 
 leaves_unread kuid/src/pick.rs "$unread"'|\bCommand\b'
+leaves_unread kuid/src/drive.rs "$unread"'|\bCommand\b'
 leaves_unread kuid/src/outside.rs "$unread"
 
 if [ "$failed" -eq 0 ]; then
