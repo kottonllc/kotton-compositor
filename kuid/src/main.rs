@@ -31542,12 +31542,22 @@ mod a_pick_in_the_app {
         assert_eq!(picks.note(), None, "nothing is saved");
         picks.ends(Some(Vec::new()));
 
+        // What the app calls its window is not the name of the app.
+        let titled = KuidEvent::SetTitle {
+            handle: picks.window,
+            title: "Kotton".to_owned(),
+        };
+        let desk = &mut picks.desk;
+        desk.app.handle_kuid_event(titled, &desk.events);
         picks.raise(2, ComputerPick::SaveInto, Some(three_of(5)));
         let rect = picks.note().expect("a note");
         assert_eq!(rect, kurbo::Rect::new(0.0, 0.0, 1280.0, 800.0));
         let app = &picks.desk.app;
         let html = app.picking.as_ref().unwrap().note.as_ref().unwrap();
-        assert_eq!(html.asker(), "Files", "the name on the window");
+        assert_eq!(
+            html.heading(),
+            "Files wants to save 5 files to this computer"
+        );
         picks.clicks(".choose");
         assert_eq!(
             picks.note(),

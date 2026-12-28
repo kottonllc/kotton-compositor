@@ -80,11 +80,14 @@ not. One is open at a time, and a second ask is answered as not shown. What the 
 the daemon and is in no log, and `kuid` opens none of it.
 
 The dialog to pick files opens at once. Before the one to save copies, `kuid` draws a card in the
-middle of its window and dims the rest, as it does for a question. The card says how many files and
-which app asked, by the name `kuid` has for it from the daemon. It lists every name the daemon
-gave, one to a line in the order given, and says that they will be ordinary files on this computer,
-outside Kotton. A long name wraps. A character that would hide text, turn it or break the line is
-drawn as `�`, and a name of more than 512 characters ends in `…` and its extension.
+middle of its window and dims the rest, as it does for a question. Its title says which app wants
+what: "Files wants to save 3 files to this computer", or the file's name where it is one. The app's
+name is the one the daemon opened its window with, never one the app gives. An app with no name is
+left out: "Save 3 files to this computer". The card lists every name the daemon gave, one to a line
+in the order given, and says that they will be ordinary files on this computer, outside Kotton. A
+long name wraps. A character that would hide text, turn it or break the line is drawn as `�`, and a
+name of more than 512 characters ends in `…` and its extension. In a title a file's name is cut so
+past 255 characters, and an app's past 64.
 
 Names that do not fit scroll inside the card, by the wheel over it or by Page Up, Page Down, Home
 and End. A line under them says how many are below. "Choose a folder…" opens the dialog, and the
@@ -97,7 +100,7 @@ window the pointer is, and the desk is an app here too. A second ask is answered
 the window that asked closes or is minimised before the dialog opens, the card goes and is answered
 as "Cancel" is.
 
-The dialog's title says how many files and not which. No name is in the title or in a log.
+The dialog's title says how many files and not which. No name is in that title or in a log.
 
 A daemon at the commit of kotton that `Cargo.toml` names gives every name. Where the names given are
 fewer than the files, the card says how many are not listed.
@@ -111,10 +114,11 @@ for a folder. The library `kuid` uses gives the same answer for both.
 ## A file opened in another program
 
 When the daemon asks, `kuid` asks the person whether to open a file outside Kotton. It is the card
-above, with the same dim, half second and keys. It names the file and the app that asked, says that a
-readable copy stays on this computer until the person is done or Kotton locks, and when it can stay
-longer. Its buttons are "Cancel" and "Continue". The daemon's ask can name the computer's default
-program or its chooser. The card is the same for both, and so is what is started.
+above, with the same dim, half second and keys. Its title is "Files wants to open “Letter to
+Zoe.docx” externally". It says that a readable copy stays on this computer until the person is done
+or Kotton locks, and when it can stay longer. Its buttons are "Cancel" and "Continue". The daemon's
+ask can name the computer's default program or its chooser. The card is the same for both, and so is
+what is started.
 
 It takes two steps, so that the daemon writes nothing of the file on the computer before the person
 says so. The ask (`OutsideRaise`) has the file's name and no place, and "Continue" on the card starts
