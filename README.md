@@ -131,8 +131,9 @@ nothing: `kuid` tells the daemon. The daemon writes the copy and asks for the pr
 | `Started` | the computer took the file |
 | `NoProgram` | the computer has no program for the file, the call failed, or nothing was started for one of the reasons below |
 
-A program is started only for an ask the person chose "Open" on, once, within 60 seconds of that, and
-for a whole path. Any other `OutsideStart` starts nothing, and `kuid` does not look for a program.
+A program is started only for an ask the person chose "Open" on, once, within ten minutes of that,
+and for a whole path. Every `OutsideStart` is answered while the daemon's channel is open: one that
+`kuid` will not start is answered `NoProgram`, and `kuid` does not look for a program.
 When the daemon's channel ends the card goes, nothing is answered, and what was chosen is
 forgotten. Neither the file's name nor its place is in a log, and `kuid` opens none of it.
 

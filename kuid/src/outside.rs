@@ -22,8 +22,9 @@ use kotton_wire::kuid_ipc::OutsideAnswer;
 pub(crate) type Taken = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 /// How long a card the person chose Open on may wait for the daemon to ask for its program, in
-/// seconds. One that waited longer starts nothing.
-const KEPT_FOR: f64 = 60.0;
+/// seconds. The daemon writes the copy meanwhile, which may be of a large file. One that waited
+/// longer starts nothing.
+const KEPT_FOR: f64 = 600.0;
 
 /// **The cards the person chose Open on**, by the id of each and when, on the app's clock, whose
 /// program has not been asked for yet.
@@ -174,7 +175,7 @@ mod tests {
         assert!(is_whole(&SecretText::new(whole)));
     }
 
-    /// **A choice is good once, for its own card, and for a minute.**
+    /// **A choice is good once, for its own card, and for ten minutes.**
     #[test]
     fn a_choice_is_taken_once_and_in_time() {
         let mut chosen = Chosen::default();
@@ -182,14 +183,14 @@ mod tests {
         chosen.choose(1, 100.0);
         chosen.choose(2, 130.0);
         assert!(!chosen.take(3, 130.0));
-        assert!(chosen.take(1, 160.0));
-        assert!(!chosen.take(1, 160.0), "it was taken");
-        assert!(!chosen.take(2, 190.5), "it waited too long");
-        chosen.choose(4, 200.0);
-        chosen.choose(5, 300.0);
+        assert!(chosen.take(1, 700.0));
+        assert!(!chosen.take(1, 700.0), "it was taken");
+        assert!(!chosen.take(2, 730.5), "it waited too long");
+        chosen.choose(4, 800.0);
+        chosen.choose(5, 1500.0);
         assert_eq!(chosen.0.len(), 1, "what waited too long is let go");
         chosen.forget();
-        assert!(!chosen.take(5, 300.0));
+        assert!(!chosen.take(5, 1500.0));
     }
 
     /// **What opens the file has the path and nothing of `kuid`'s**: the null device for each

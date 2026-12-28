@@ -19720,7 +19720,7 @@ impl KuidApp {
 
     /// Start the computer's program for the file at `path`, and go on: a task awaits whether the
     /// computer took it, and tells the daemon. It is started for a card the person chose Open on, once
-    /// and within a minute ([`outside::Chosen`]), and for a whole path. For anything else nothing is
+    /// and within ten minutes ([`outside::Chosen`]), and for a whole path. For anything else nothing is
     /// started, and the answer is that there is no program.
     fn open_outside(&mut self, id: u64, path: kotton_wire::ipc::SecretText) {
         let chosen = self.chosen.take(id, self.clock());
@@ -32042,17 +32042,17 @@ mod a_pick_in_the_app {
         }
     }
 
-    /// **A choice waits a minute for its start**, and then it is none.
+    /// **A choice waits ten minutes for its start**, and then it is none.
     #[test]
     fn a_choice_that_waited_too_long_starts_nothing() {
         let mut picks = Picks::new();
         picks.chooses_open(1);
-        picks.waits(61_000);
+        picks.waits(601_000);
         picks.asks_to_start(1, PATH);
         assert_eq!(picks.said(), answered(1, "NoProgram"));
         assert_eq!(picks.started(), 0);
         picks.chooses_open(2);
-        picks.waits(50_000);
+        picks.waits(590_000);
         picks.asks_to_start(2, PATH);
         assert_eq!(picks.started(), 1);
     }
