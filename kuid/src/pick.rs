@@ -193,6 +193,21 @@ fn drawn_name(name: &str, most: usize) -> String {
     drawn.into_iter().collect()
 }
 
+/// The most characters of an app's name that are drawn. It is in a title, which does not scroll,
+/// beside a file's name.
+const APP_CHARS: usize = 64;
+
+/// The title of every card an app asks for: the app called `asker` wants to `verb` (in small
+/// letters) `what`. Where `kuid` has no name for the app, it is what would be done, with no app.
+fn title_of(asker: &str, verb: &str, what: &str) -> String {
+    let app = drawn_name(asker.trim(), APP_CHARS);
+    if app.is_empty() {
+        let (first, rest) = verb.split_at(1);
+        return format!("{}{rest} {what}", first.to_uppercase());
+    }
+    format!("{app} wants to {verb} {what}")
+}
+
 /// What a person can ask of the card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
@@ -219,22 +234,22 @@ enum About {
         /// The names as the document has them, written once: there can be a thousand.
         rows: String,
     },
-    /// The name of the file to open in another program, as it is drawn.
-    Outside(String),
+    /// A file to open in another program.
+    Outside,
 }
 
 /// **What leaves Kotton, asked in its own window**: the files copies are saved of, or the file to
 /// open in another program.
 ///
 /// **What is being copied out is said in Kotton's own window before the dialog opens and until it
-/// ends**: a card in the middle of the window, over everything in it, with who asked and every name
-/// the daemon gave, in its order. The names
-/// scroll where they do not fit. The dialog opens by a button on the card, so every name can be
+/// ends**: a card in the middle of the window, over everything in it, headed by the app that asks and
+/// what it wants, with every name the daemon gave, in its order. The names scroll where they do not
+/// fit. The dialog opens by a button on the card, so every name can be
 /// reached first, also where the dialog keeps input from the window under it. `kuid` draws the
 /// card, and no app can.
 pub(crate) struct Note {
-    /// The name `kuid` has for the app that asked.
-    asker: String,
+    /// The app that asked, by the name `kuid` has for it, and what it wants ([`title_of`]).
+    heading: String,
     about: About,
     pub(crate) doc: Option<Box<dyn blitz_dom::Document>>,
     /// What the document was built in, and the size and scale it is laid out at.
@@ -260,12 +275,18 @@ impl Note {
             rows.push_str(&escaped(&drawn_name(name, DRAWN_CHARS)));
             rows.push_str("</div>");
         }
+        let what = match (saving.count, &saving.names[..]) {
+            (1, [name]) => format!("“{}”", drawn_name(name, CopiesAsked::NAME_CHARS)),
+            (1, _) => "1 file".to_owned(),
+            (count, _) => format!("{count} files"),
+        };
+        let heading = title_of(asker, "save", &format!("{what} to this computer"));
         let about = About::Copies {
             count: saving.count,
             named: saving.names.len(),
             rows,
         };
-        Self::about(about, Next::Dialog(title), asker)
+        Self::about(about, Next::Dialog(title), heading)
     }
 
     /// A card that asks whether to open the file `name` in another program, for the app called
@@ -274,13 +295,13 @@ impl Note {
         // The heading does not scroll, so the name is no longer than the daemon gives one, and the
         // buttons stay in the smallest window.
         let name = drawn_name(name.expose(), CopiesAsked::NAME_CHARS);
-        let about = About::Outside(name);
-        Self::about(about, Next::Program, asker)
+        let heading = title_of(asker, "open", &format!("“{name}” externally"));
+        Self::about(About::Outside, Next::Program, heading)
     }
 
-    fn about(about: About, asks: Next, asker: &str) -> Self {
+    fn about(about: About, asks: Next, heading: String) -> Self {
         Self {
-            asker: drawn_name(asker, DRAWN_CHARS),
+            heading,
             about,
             doc: None,
             built: None,
@@ -442,8 +463,8 @@ impl Note {
     }
 
     #[cfg(test)]
-    pub(crate) fn asker(&self) -> &str {
-        &self.asker
+    pub(crate) fn heading(&self) -> &str {
+        &self.heading
     }
 
     /// Whether it waits for one of its buttons, and no dialog is open yet.
@@ -453,7 +474,7 @@ impl Note {
 
     /// Whether it is about a file to open in another program.
     pub(crate) fn is_outside(&self) -> bool {
-        matches!(self.about, About::Outside(_))
+        matches!(self.about, About::Outside)
     }
 
     /// Take a wheel step at `at` of its document, which scrolls the names when that is on the card.
@@ -515,15 +536,6 @@ impl Note {
         self.built = None;
     }
 
-    /// What the card is headed.
-    fn heading(&self) -> String {
-        match &self.about {
-            About::Copies { count: 1, .. } => "Save a copy of 1 file".to_owned(),
-            About::Copies { count, .. } => format!("Save copies of {count} files"),
-            About::Outside(name) => format!("Open “{name}” externally?"),
-        }
-    }
-
     /// What it says where the names given are not as many as the files.
     fn unlisted(count: u32, named: usize) -> Option<String> {
         let count = count as usize;
@@ -557,7 +569,7 @@ impl Note {
                 );
                 (body, "Choose a folder…")
             }
-            About::Outside(_) => {
+            About::Outside => {
                 let body =
                     "<div class=\"kept\">A readable copy stays on this computer until you're \
                             done or Kotton locks. It can stay longer after a power cut, or while \
@@ -576,16 +588,15 @@ impl Note {
                background: var(--door-card); border-radius: var(--radius-md);\n\
                border: var(--border-hairline) solid var(--door-edge); color: var(--door-text);\n\
                font-size: var(--text-footnote); line-height: var(--leading-footnote); }}\n\
-             .heading, .asker, .unlisted, .scroll, .kept, .acts {{ flex: none; }}\n\
-             .heading, .asker {{ overflow-wrap: anywhere; }}\n\
+             .heading, .unlisted, .scroll, .kept, .acts {{ flex: none; }}\n\
              .heading {{ font-size: var(--text-callout); font-weight: var(--weight-medium);\n\
-               white-space: pre-wrap; }}\n\
+               white-space: pre-wrap; overflow-wrap: anywhere; }}\n\
              .names {{ min-height: 0; overflow-y: auto; }}\n\
              .name {{ padding: var(--space-1) 0; white-space: pre-wrap; overflow-wrap: anywhere;\n\
                border-top: var(--border-hairline) solid var(--door-quiet); }}\n\
              .scroll {{ display: none; }}\n\
              .scrolls .scroll {{ display: block; }}\n\
-             .asker, .kept {{ color: var(--door-text-quiet); }}\n\
+             .kept {{ color: var(--door-text-quiet); }}\n\
              .acts {{ display: none; gap: var(--space-3); }}\n\
              .asks .acts {{ display: flex; }}\n\
              .act {{ flex: 1; display: flex; align-items: center; justify-content: center;\n\
@@ -596,15 +607,13 @@ impl Note {
              .on-choose .choose, .on-cancel .cancel {{ box-shadow: var(--door-focus); }}\n\
              </style></head><body><div class=\"note\" role=\"dialog\" aria-label=\"{heading}\">\
              <div class=\"heading\">{heading}</div>\
-             <div class=\"asker\">Asked by {asker}</div>\
              {body}\
              <div class=\"acts\"><div class=\"act cancel\" role=\"button\">Cancel</div>\
              <div class=\"act choose\" role=\"button\">{choose}</div></div>\
              </div></body></html>",
             theme = theme.attr(),
             contrast = contrast.attr(),
-            heading = escaped(&self.heading()),
-            asker = escaped(&self.asker),
+            heading = escaped(&self.heading),
         )
     }
 }
@@ -668,10 +677,10 @@ mod tests {
     #[test]
     fn every_name_is_listed_in_order() {
         for (n, heading) in [
-            (1, "Save a copy of 1 file"),
-            (3, "Save copies of 3 files"),
-            (40, "Save copies of 40 files"),
-            (1024, "Save copies of 1024 files"),
+            (1, "Files wants to save “Letter 1.pdf” to this computer"),
+            (3, "Files wants to save 3 files to this computer"),
+            (40, "Files wants to save 40 files to this computer"),
+            (1024, "Files wants to save 1024 files to this computer"),
         ] {
             let note = laid(all_of(n));
             assert_eq!(with(&note, ".heading", |h| h.text_content()), [heading]);
@@ -792,7 +801,7 @@ mod tests {
         assert!(!scrolls(&laid(all_of(3))));
     }
 
-    /// **The card is in the middle**, and inside the smallest window, and says who asked.
+    /// **The card is in the middle**, and inside the smallest window, and says who asks.
     #[test]
     fn the_card_is_in_the_middle_and_names_the_app() {
         for (n, (w, h)) in [(1, (1280, 700)), (40, (1280, 700)), (40, (520, 660))] {
@@ -804,8 +813,7 @@ mod tests {
             let (right, foot) = (w as f32 - at.x - size.width, h as f32 - at.y - size.height);
             assert!(at.x > 0.0 && at.y > 0.0);
             assert!((at.x - right).abs() <= 1.0 && (at.y - foot).abs() <= 1.0);
-            let asker = with(&note, ".asker", |line| line.text_content());
-            assert_eq!(asker, ["Asked by Files"]);
+            assert!(note.heading().starts_with("Files wants to save "));
         }
     }
 
@@ -981,8 +989,10 @@ mod tests {
     fn the_card_before_another_program_says_what_it_opens() {
         let mut note = laid(outside("a <b>.pdf"));
         let said = |selector| with(&note, selector, |node| node.text_content());
-        assert_eq!(said(".heading"), ["Open “a <b>.pdf” externally?"]);
-        assert_eq!(said(".asker"), ["Asked by Files"]);
+        assert_eq!(
+            said(".heading"),
+            ["Files wants to open “a <b>.pdf” externally"]
+        );
         assert_eq!(
             said(".kept"),
             [
@@ -1004,12 +1014,80 @@ mod tests {
         let note = laid(outside("a\u{202e}fdp.exe\nb"));
         assert_eq!(
             with(&note, ".heading", |line| line.text_content()),
-            ["Open “a\u{fffd}fdp.exe\u{fffd}b” externally?"]
+            ["Files wants to open “a\u{fffd}fdp.exe\u{fffd}b” externally"]
         );
         let mut note = outside(&"W".repeat(5000));
         note.lay_out((520, 660), 1.0, Theme::Light, Contrast::Standard, 0.0);
         assert!(spans(&note, ".note")[0].0 >= 0.0);
         assert!(spans(&note, ".acts")[0].1 <= 660.0);
+    }
+
+    /// **A title starts with the app's name, drawn as a file's is**, and with what would be done
+    /// where there is no name. One name of a file is in it only where it is the one file.
+    #[test]
+    fn a_title_says_which_app_wants_what() {
+        let save = |asker: &str, count: u32, names: &[&str]| {
+            let names = names.iter().map(|n| (*n).to_owned()).collect();
+            let note = Note::new(CopiesAsked { count, names }, "a title".to_owned(), asker);
+            note.heading().to_owned()
+        };
+        let open = |asker: &str| {
+            let note = Note::outside(&SecretText::new("a.pdf"), asker);
+            note.heading().to_owned()
+        };
+        assert_eq!(
+            save("Files", 1, &["a.pdf"]),
+            "Files wants to save “a.pdf” to this computer"
+        );
+        for names in [&[][..], &["a.pdf", "b.txt"]] {
+            assert_eq!(
+                save("Files", 1, names),
+                "Files wants to save 1 file to this computer"
+            );
+        }
+        for unnamed in ["", " \n"] {
+            assert_eq!(open(unnamed), "Open “a.pdf” externally");
+            assert_eq!(
+                save(unnamed, 3, &["a.pdf"]),
+                "Save 3 files to this computer"
+            );
+        }
+        assert_eq!(
+            open("a\u{202e}b\nc"),
+            "a\u{fffd}b\u{fffd}c wants to open “a.pdf” externally"
+        );
+        assert_eq!(
+            open(&"W".repeat(5000)),
+            format!(
+                "{}… wants to open “a.pdf” externally",
+                "W".repeat(APP_CHARS - 1)
+            )
+        );
+    }
+
+    /// **The longest names of an app and of a file wrap in the title**, and leave the buttons in
+    /// the smallest window.
+    #[test]
+    fn the_longest_title_leaves_the_buttons_in_the_smallest_window() {
+        let long = "W".repeat(5000);
+        let one = CopiesAsked {
+            count: 1,
+            names: vec![long.clone()],
+        };
+        for mut note in [
+            Note::outside(&SecretText::new(&*long), &long),
+            Note::new(one, "a title".to_owned(), &long),
+        ] {
+            note.lay_out((520, 660), 1.0, Theme::Light, Contrast::Standard, 0.0);
+            assert!(spans(&note, ".note")[0].0 >= 0.0);
+            assert!(spans(&note, ".acts")[0].1 <= 660.0);
+            for wide in with(&note, ".note, .heading", |node| {
+                let layout = node.final_layout();
+                layout.scrollable_overflow_rect.right - layout.size.width
+            }) {
+                assert!(wide <= 0.0, "{wide} past the edge");
+            }
+        }
     }
 
     /// Only Unicode is told, and only so many; the rest are counted.
