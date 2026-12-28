@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! **The computer's own program for a file**: starting it, once the person chose Open on the card
-//! ([`crate::pick::Note`]).
+//! **The computer's own program for a file**: starting it, for a card the person chose Open on
+//! ([`crate::pick::Note`], [`Chosen`]).
 //!
-//! The daemon made the copy at the path and removes it. This module hands the path to the call that
+//! It takes two steps. The card is answered first, and nothing starts then. The daemon writes the
+//! copy once it is told Open, asks for the program with where the copy is, and removes it later. This module hands the path to the call that
 //! starts the program, opens and reads nothing there, and logs nothing. `scripts/hygiene.sh` holds
 //! that it names no call that would.
 //!
@@ -20,10 +21,49 @@ use kotton_wire::kuid_ipc::OutsideAnswer;
 /// the call failed.
 pub(crate) type Taken = Pin<Box<dyn Future<Output = bool> + Send>>;
 
+/// How long a card the person chose Open on may wait for the daemon to ask for its program, in
+/// seconds. The daemon writes the copy meanwhile, which may be of a large file. One that waited
+/// longer starts nothing.
+const KEPT_FOR: f64 = 600.0;
+
+/// **The cards the person chose Open on**, by the id of each and when, on the app's clock, whose
+/// program has not been asked for yet.
+#[derive(Default)]
+pub(crate) struct Chosen(std::collections::HashMap<u64, f64>);
+
+impl Chosen {
+    /// The person chose Open on the card `id`.
+    pub(crate) fn choose(&mut self, id: u64, now: f64) {
+        self.0.retain(|_, at| now - *at <= KEPT_FOR);
+        self.0.insert(id, now);
+    }
+
+    /// Forget the card `id`, and say whether the person chose Open on it within [`KEPT_FOR`].
+    pub(crate) fn take(&mut self, id: u64, now: f64) -> bool {
+        self.0.remove(&id).is_some_and(|at| now - at <= KEPT_FOR)
+    }
+
+    /// Forget the card `id`.
+    pub(crate) fn forget_one(&mut self, id: u64) {
+        self.0.remove(&id);
+    }
+
+    /// The daemon that raised them is gone.
+    pub(crate) fn forget(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Whether `path` is a whole one. What is not could be read as an option, an address or a program's
+/// name.
+pub(crate) fn is_whole(path: &SecretText) -> bool {
+    Path::new(path.expose()).is_absolute()
+}
+
 /// Where programs are started: on the computer ([`Computer`]), or in a test's script.
 pub(crate) trait Programs {
-    /// Start the computer's program for the file at `path`. Called on the main thread once the
-    /// person chose Open, and it does not wait: the answer is awaited on another.
+    /// Start the computer's program for the file at `path`, which is whole ([`is_whole`]). Called on
+    /// the main thread, and it does not wait: the answer is awaited on another.
     fn start(&self, path: SecretText) -> Taken;
 }
 
@@ -40,18 +80,14 @@ impl Programs for Computer {
             let tell = |taken| {
                 let _ = tell.send(taken);
             };
-            // What is not a whole path could be read as an option, an address or a program's name.
-            match Path::new(path.expose()) {
-                path if path.is_absolute() => hand_over(path, tell),
-                _ => tell(false),
-            }
+            hand_over(Path::new(path.expose()), tell);
         });
         // One that could not be started tells nothing.
         Box::pin(async move { told.await.unwrap_or(false) })
     }
 }
 
-/// What the daemon is told once the person chose Open.
+/// What the daemon is told of a program it asked for.
 pub(crate) fn answer(taken: bool) -> OutsideAnswer {
     if taken {
         OutsideAnswer::Started
@@ -123,23 +159,38 @@ fn hand_over(path: &Path, tell: impl FnOnce(bool)) {
 mod tests {
     use super::*;
 
-    /// **The answer after Open is one of two**, and neither says more than whether it was taken.
+    /// **A start is answered one of two ways**, and neither says more than whether it was taken.
     #[test]
-    fn what_is_told_after_open() {
+    fn what_is_told_of_a_start() {
         assert_eq!(answer(true), OutsideAnswer::Started);
         assert_eq!(answer(false), OutsideAnswer::NoProgram);
     }
 
-    /// **A path that is not whole starts nothing.**
     #[test]
-    fn what_is_not_a_whole_path_is_not_taken() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
+    fn a_whole_path_is_told_from_what_is_not_one() {
         for path in ["", "a.pdf", "-h", "https://example.org/", "mailto:a"] {
-            let taken = Computer.start(SecretText::new(path));
-            assert!(!runtime.block_on(taken), "{path}");
+            assert!(!is_whole(&SecretText::new(path)), "{path}");
         }
+        let whole = if cfg!(windows) { "C:\\a.pdf" } else { "/a.pdf" };
+        assert!(is_whole(&SecretText::new(whole)));
+    }
+
+    /// **A choice is good once, for its own card, and for ten minutes.**
+    #[test]
+    fn a_choice_is_taken_once_and_in_time() {
+        let mut chosen = Chosen::default();
+        assert!(!chosen.take(1, 0.0), "nothing was chosen");
+        chosen.choose(1, 100.0);
+        chosen.choose(2, 130.0);
+        assert!(!chosen.take(3, 130.0));
+        assert!(chosen.take(1, 700.0));
+        assert!(!chosen.take(1, 700.0), "it was taken");
+        assert!(!chosen.take(2, 730.5), "it waited too long");
+        chosen.choose(4, 800.0);
+        chosen.choose(5, 1500.0);
+        assert_eq!(chosen.0.len(), 1, "what waited too long is let go");
+        chosen.forget();
+        assert!(!chosen.take(5, 1500.0));
     }
 
     /// **What opens the file has the path and nothing of `kuid`'s**: the null device for each
