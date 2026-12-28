@@ -2040,7 +2040,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "kotton-common"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=77679005aaceea3586c2f06e4102babba4284fe2#77679005aaceea3586c2f06e4102babba4284fe2"
+source = "git+https://github.com/kottonllc/kotton?rev=7f1cf41f82ead80747ace4e3ce332420c6dd26a4#7f1cf41f82ead80747ace4e3ce332420c6dd26a4"
 dependencies = [
  "anyhow",
 ]
@@ -2048,7 +2048,7 @@ dependencies = [
 [[package]]
 name = "kotton-ed25519"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=77679005aaceea3586c2f06e4102babba4284fe2#77679005aaceea3586c2f06e4102babba4284fe2"
+source = "git+https://github.com/kottonllc/kotton?rev=7f1cf41f82ead80747ace4e3ce332420c6dd26a4#7f1cf41f82ead80747ace4e3ce332420c6dd26a4"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
@@ -2057,7 +2057,7 @@ dependencies = [
 [[package]]
 name = "kotton-ipc"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=77679005aaceea3586c2f06e4102babba4284fe2#77679005aaceea3586c2f06e4102babba4284fe2"
+source = "git+https://github.com/kottonllc/kotton?rev=7f1cf41f82ead80747ace4e3ce332420c6dd26a4#7f1cf41f82ead80747ace4e3ce332420c6dd26a4"
 dependencies = [
  "async-trait",
  "kotton-common",
@@ -2074,7 +2074,7 @@ dependencies = [
 [[package]]
 name = "kotton-pair"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=77679005aaceea3586c2f06e4102babba4284fe2#77679005aaceea3586c2f06e4102babba4284fe2"
+source = "git+https://github.com/kottonllc/kotton?rev=7f1cf41f82ead80747ace4e3ce332420c6dd26a4#7f1cf41f82ead80747ace4e3ce332420c6dd26a4"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -2094,7 +2094,7 @@ dependencies = [
 [[package]]
 name = "kotton-schemas"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=77679005aaceea3586c2f06e4102babba4284fe2#77679005aaceea3586c2f06e4102babba4284fe2"
+source = "git+https://github.com/kottonllc/kotton?rev=7f1cf41f82ead80747ace4e3ce332420c6dd26a4#7f1cf41f82ead80747ace4e3ce332420c6dd26a4"
 dependencies = [
  "blake3",
  "bs58",
@@ -2110,7 +2110,7 @@ dependencies = [
 [[package]]
 name = "kotton-sys"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=77679005aaceea3586c2f06e4102babba4284fe2#77679005aaceea3586c2f06e4102babba4284fe2"
+source = "git+https://github.com/kottonllc/kotton?rev=7f1cf41f82ead80747ace4e3ce332420c6dd26a4#7f1cf41f82ead80747ace4e3ce332420c6dd26a4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2128,7 +2128,7 @@ dependencies = [
 [[package]]
 name = "kotton-wire"
 version = "0.1.0"
-source = "git+https://github.com/kottonllc/kotton?rev=77679005aaceea3586c2f06e4102babba4284fe2#77679005aaceea3586c2f06e4102babba4284fe2"
+source = "git+https://github.com/kottonllc/kotton?rev=7f1cf41f82ead80747ace4e3ce332420c6dd26a4#7f1cf41f82ead80747ace4e3ce332420c6dd26a4"
 dependencies = [
  "base64 0.22.1",
  "chrono",

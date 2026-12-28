@@ -6,8 +6,8 @@ members = ["kuid"]
 # Kotton's own crates, all at one commit of kottonllc/kotton main. The lines name the
 # same `rev`, and moving it is a pull request. `kotton-ipc` without its defaults is the
 # framing alone: kuid reads and writes pipes it was handed, and links no listener or client.
-kotton-ipc = { git = "https://github.com/kottonllc/kotton", rev = "77679005aaceea3586c2f06e4102babba4284fe2", default-features = false }
-kotton-wire = { git = "https://github.com/kottonllc/kotton", rev = "77679005aaceea3586c2f06e4102babba4284fe2" }
+kotton-ipc = { git = "https://github.com/kottonllc/kotton", rev = "7f1cf41f82ead80747ace4e3ce332420c6dd26a4", default-features = false }
+kotton-wire = { git = "https://github.com/kottonllc/kotton", rev = "7f1cf41f82ead80747ace4e3ce332420c6dd26a4" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
