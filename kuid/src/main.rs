@@ -691,6 +691,17 @@ async fn serve_surface_channel(
                 how: _,
             } => KuidEvent::Outside { id, handle, name },
             KuidRequest::OutsideStart { id, path } => KuidEvent::OutsideStart { id, path },
+            // This build draws no card about a drive, and says so.
+            KuidRequest::DriveCardRaise { .. }
+            | KuidRequest::DriveCardNow { .. }
+            | KuidRequest::DriveCardWithdraw { .. } => {
+                let message = "this compositor draws no card about a drive".to_owned();
+                let answer = FromCompositor::Response(KuidResponse::Error { message });
+                if out_tx.send(answer).is_err() {
+                    break Leaving::ChannelEnded;
+                }
+                continue;
+            }
         };
         {
             let mut q = queue.lock().unwrap();
