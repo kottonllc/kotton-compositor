@@ -6,7 +6,8 @@
 # closes the daemon's end and holds that kuid leaves with exit 3, the status of a channel that
 # ended with nobody closing the window: with that window open and, run a second time, with none
 # ever opened. A third run holds the same when one answer cannot be written, with its input
-# still open, and a fourth that it leaves with exit 2 when it is sent a frame it cannot read.
+# still open, and a fourth that it answers a request it does not know and stays, and leaves with
+# exit 2 when it is sent a frame longer than any it reads.
 # A fifth raises the five questions of the front door with no surface open, and holds that kuid
 # opens a window, draws each one, writes the answer it is given by the keyboard, and leaves with
 # exit 0 once the last one, which says that the window closes, is answered. A sixth closes the
@@ -188,8 +189,16 @@ gone 3 "after one answer could not be written"
 exec 3>&-
 
 start
-ask '{}'
-gone 2 "after a frame it cannot read"
+ask '{"NoSuchRequest":{}}'
+for _ in $(seq "$tries"); do
+    ! grep -qa '"Error"' "$work/out" || break
+    sleep 0.1
+done
+grep -qa '"Error"' "$work/out" || fail "a request it does not know went unanswered"
+kill -0 "$pid" 2>/dev/null || fail "kuid left after a request it does not know"
+echo "window: a request it does not know was answered, and kuid stayed"
+printf '\xff\xff\xff\xff' >&3
+gone 2 "after a frame longer than any it reads"
 exec 3>&-
 
 start

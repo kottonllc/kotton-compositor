@@ -243,7 +243,8 @@ enum Leaving {
     /// The daemon's channel ended, or a write to it failed. Nobody chose it, so the daemon is
     /// to start the compositor again.
     ChannelEnded,
-    /// The daemon sent a frame this process will not read.
+    /// The daemon sent a frame that is over the ceiling or was cut short, so where the next one
+    /// starts is not known.
     Refused,
 }
 
@@ -600,7 +601,7 @@ enum KuidEvent {
 /// `unsafe`. Passing one socket as both standard streams reaches the same place
 /// with safe APIs, and it is the shape the guest runner has always used. kuid's
 /// logs go to stderr for the same reason: stdout is the wire now.
-/// Read kuserd's `KuidRequest`s until the pair closes or a frame is refused, then queue
+/// Read kuserd's `KuidRequest`s until the pair closes or a frame does not end, then queue
 /// [`KuidEvent::Leave`]: a compositor with no daemon has nothing to draw for and nobody to
 /// tell, so it leaves, from inside the pump and with [`Leaving`]'s status.
 ///
@@ -629,6 +630,18 @@ async fn serve_surface_channel(
             kotton_ipc::FrameRead::EndOfStream => {
                 tracing::info!("kuid: surface channel closed by kuserd");
                 break Leaving::ChannelEnded;
+            }
+            // The whole frame was read and it is no request this build knows, as one from
+            // another build can be. The next frame starts where this one ended, so it is
+            // answered in its turn and the desk stays.
+            kotton_ipc::FrameRead::Refused(refusal @ kotton_ipc::Refusal::Undecodable { .. }) => {
+                tracing::warn!("kuid: {refusal}; answered that it could not");
+                let message = "could not read the request".to_owned();
+                let answer = FromCompositor::Response(KuidResponse::Error { message });
+                if out_tx.send(answer).is_err() {
+                    break Leaving::ChannelEnded;
+                }
+                continue;
             }
             // kuserd is still there and said something this process will not
             // read. The frame boundary is lost, so there is nothing to carry
@@ -29006,6 +29019,48 @@ mod the_channel_closing {
         ));
     }
 
+    /// **A request this build does not know is answered that it could not, in its turn**, and what
+    /// is asked after it is done: the desk stays.
+    #[test]
+    fn a_request_kuid_cannot_read_is_answered_could_not_and_the_desk_stays() {
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = SurfaceHandle::mint();
+        let raise = KuidRequest::SurfaceRaise { handle };
+        let raise = serde_json::to_value(raise).unwrap();
+        let unknown = serde_json::json!({ "CardOfAnotherBuild": { "name": "Letters" } });
+        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        rt.block_on(async {
+            let mut bytes = Vec::new();
+            for asked in [&raise, &unknown, &serde_json::json!({}), &raise] {
+                kotton_ipc::write_frame(&mut bytes, asked)
+                    .await
+                    .expect("a frame");
+            }
+            serve_surface_channel(&bytes[..], queue.clone(), || (), out_tx).await;
+        });
+        let events: Vec<KuidEvent> = queue.lock().unwrap().drain(..).collect();
+        assert!(matches!(
+            events[..],
+            [
+                KuidEvent::Raise { .. },
+                KuidEvent::Raise { .. },
+                KuidEvent::Leave(Leaving::ChannelEnded)
+            ]
+        ));
+        let answers: Vec<_> = std::iter::from_fn(|| out_rx.try_recv().ok()).collect();
+        let could_not = "could not read the request";
+        assert!(matches!(
+            &answers[..],
+            [
+                FromCompositor::Response(KuidResponse::SurfaceOk),
+                FromCompositor::Response(KuidResponse::Error { message: one }),
+                FromCompositor::Response(KuidResponse::Error { message: two }),
+                FromCompositor::Response(KuidResponse::SurfaceOk),
+            ] if one == could_not && two == could_not
+        ));
+    }
+
     /// The daemon's way to bring a minimised window back is not read as a raise, which leaves
     /// one where it is.
     #[test]
@@ -29418,11 +29473,11 @@ mod leaving_the_runtime {
     }
 
     /// **A frame this process will not read: 2.** One whose length is over the ceiling, and one
-    /// that is not a request.
+    /// that was cut short.
     #[test]
     fn a_refused_frame_leaves_with_2() {
         let over = u32::try_from(MAX_KUID_FRAME_LEN + 1).unwrap().to_le_bytes();
-        for said in [&over[..], b"\x02\0\0\0{}"] {
+        for said in [&over[..], b"\x03\0\0\0{}"] {
             let why = reason_after(said);
             assert_eq!(why, Leaving::Refused);
             let (_daemon, ours) = UnixStream::pair().expect("a socket pair");

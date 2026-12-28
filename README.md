@@ -25,11 +25,13 @@ Closing the window quits Kotton. `kuid` tells the daemon that the person closed 
 that is written or for two seconds, and exits. Starting Kotton again brings the window back.
 There is no tray.
 
+A request `kuid` does not know is answered with an error, in its turn, and `kuid` stays up.
+
 | Exit status | Why `kuid` left |
 |---|---|
 | 0 | the person closed the window |
 | 1 | the event loop ended with no reason given |
-| 2 | the daemon sent a frame `kuid` cannot read |
+| 2 | the daemon sent a frame that is over the limit or cut short |
 | 3 | the daemon's channel ended, or a write to it failed, and nobody closed the window |
 | 4 | the machine has no graphics card, or this build shows no window |
 
@@ -237,7 +239,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
 - `just window` opens an empty window on a virtual display, with no daemon. It types into a
   prompt and reads the answer, and holds the status `kuid` leaves with when its input closes,
   with a window open and with none, when an answer cannot be written, and when it is sent a
-  frame it cannot read. It asks the front door's five questions, holds that each is drawn, and
+  frame longer than any it reads. It sends a request `kuid` does not know, and holds that it is
+  answered and that `kuid` stays. It asks the front door's five questions, holds that each is drawn, and
   answers them from the keyboard. It closes the desk under a question, and asks one after, and
   holds that both are drawn and answered. It opens the computer's file dialogs with a script in
   their place, and holds that the card comes before the one to save copies, scrolls and cancels.
