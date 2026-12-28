@@ -126,8 +126,9 @@ for a folder. The library `kuid` uses gives the same answer for both.
 
 When the daemon asks, `kuid` asks the person whether to open a file outside Kotton. It is the card
 above, with the same dim, half second and keys. Its title is "Files wants to open “Letter to
-Zoe.docx” externally". It says that a readable copy stays on this computer until the person is done
-or Kotton locks, and when it can stay longer. Its buttons are "Cancel" and "Continue". The daemon's
+Zoe.docx” externally". It says first that Kotton doesn't have an app for this kind of file yet, then
+that a readable copy stays on this computer until the person is done or Kotton locks, and what can
+keep it longer. Its buttons are "Cancel" and "Continue". The daemon's
 ask can name the computer's default program or its chooser. The card is the same for both, and so is
 what is started.
 
