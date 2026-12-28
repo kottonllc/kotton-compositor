@@ -49,9 +49,13 @@ pub(crate) struct Drive {
     open: bool,
     /// The name the daemon was sent and has not answered yet.
     sent: Option<Held>,
+    /// How many names were sent and then left, whose answers are still to come and are for nothing
+    /// that is on the card now. The daemon answers names in their order.
+    left: u32,
     /// Why the last name was refused, in words.
     refused: Option<String>,
-    /// Done was chosen with a name on its way: the card closes when the daemon has taken it.
+    /// Done was chosen with a name on its way: the card closes when the daemon has taken it, and
+    /// takes nothing but Escape until then.
     closing: bool,
     /// What the left button went down on, while it is down.
     pressed: Option<Part>,
@@ -72,6 +76,7 @@ impl Drive {
             renaming: false,
             open: false,
             sent: None,
+            left: 0,
             refused: None,
             closing: false,
             pressed: None,
@@ -107,7 +112,7 @@ impl Drive {
 
     /// Whether what is typed goes into the field.
     pub(crate) fn takes_text(&self) -> bool {
-        self.has_field() && self.form.focus() == NAME
+        self.has_field() && !self.closing && self.form.focus() == NAME
     }
 
     fn typed(&self) -> &Held {
@@ -129,7 +134,8 @@ impl Drive {
 
     /// **The daemon says what is on the card from now.** What is typed stays. Every field of the
     /// card comes each time, so one that changes the space and nothing else is the drive measured,
-    /// and no answer to a name.
+    /// and no answer to a name. It sends no name, whatever is in the field: only the person's own act
+    /// on the card does.
     pub(crate) fn now(&mut self, card: DriveCard) {
         self.changes += 1;
         let answers = match (&self.card, &card) {
@@ -153,6 +159,10 @@ impl Drive {
         if !answers {
             return;
         }
+        if self.left > 0 {
+            self.left -= 1;
+            return;
+        }
         let Some(why) = refusal_of(&self.card) else {
             let sent = self.sent.take();
             self.refused = None;
@@ -160,7 +170,7 @@ impl Drive {
                 self.renaming = false;
             }
             if std::mem::take(&mut self.closing) {
-                self.done();
+                self.said = Some(DriveCardAnswer::Closed);
             }
             return;
         };
@@ -225,15 +235,26 @@ impl Drive {
         (self.renaming, self.refused) = (true, None);
     }
 
+    /// A name on its way is not waited for any more.
+    fn forget_what_was_sent(&mut self) {
+        self.left += u32::from(self.sent.take().is_some());
+    }
+
     fn leave_the_name(&mut self) {
+        self.forget_what_was_sent();
         (self.renaming, self.refused, self.closing) = (false, None, false);
     }
 
     /// Done. A name in the title is sent first, and the card closes once it is taken.
     fn done(&mut self) {
         if self.renaming && self.has_new_name() {
+            // One that was changed since Enter is another name.
+            if self.sent.as_ref().is_some_and(|sent| sent != self.typed()) {
+                self.forget_what_was_sent();
+            }
             self.send();
             self.closing = true;
+            self.form.focus_on(Focus::Nowhere);
         } else {
             self.said = Some(DriveCardAnswer::Closed);
         }
@@ -265,6 +286,9 @@ impl Drive {
                 (false, true) => self.leave_the_name(),
                 (false, false) => self.said = Some(DriveCardAnswer::Closed),
             }
+            return;
+        }
+        if self.closing {
             return;
         }
         if !self.has_field() && self.form.focus() == NAME && !matches!(key, PromptKey::Tab { .. }) {
@@ -314,6 +338,9 @@ impl Drive {
 
     /// **The left button goes down.** In the field it puts the caret there.
     pub(crate) fn press(&mut self, doc: &BaseDocument, at: (f32, f32), settled: bool) {
+        if self.closing {
+            return;
+        }
         let part = self.part_at(doc, at);
         if part == Some(Part::Field) {
             self.form.press(doc, at.0, at.1);

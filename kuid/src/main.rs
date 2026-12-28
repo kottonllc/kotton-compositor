@@ -32862,6 +32862,66 @@ mod a_pick_in_the_app {
         assert_eq!((picks.told(), picks.note()), (closed(1), None));
     }
 
+    /// **The daemon's word after Done closes the card and sends nothing**: once Done is chosen the
+    /// field takes no key, no composed text, no paste and no press.
+    #[test]
+    fn done_then_typing_then_the_daemons_word_closes_and_sends_no_second_name() {
+        use winit::keyboard::ModifiersState;
+        let mut picks = Picks::new();
+        picks.desk.app.clipboard = Box::new(Copied("pasted"));
+        picks.has_a_drive_card(1, one("Letters", None, None));
+        picks.clicks(".title");
+        picks.types("!");
+        picks.clicks(".done");
+        assert_eq!(picks.told(), named(1, "Letters!"));
+        picks.types("more");
+        picks.strikes(KeyCode::KeyX);
+        picks.clicks(".well");
+        picks.types("more");
+        picks.desk.app.modifiers = ModifiersState::CONTROL;
+        picks.strikes(KeyCode::KeyV);
+        picks.desk.app.modifiers = ModifiersState::empty();
+        picks.strikes(KeyCode::Enter);
+        picks.clicks(".done");
+        assert_eq!(picks.reads(".typed"), ["Letters!"]);
+        assert_eq!(picks.told(), None);
+        // Its space is measured, which is no word on the name.
+        picks.drive_card_is_now(1, one("Letters", Some(5), None));
+        assert_eq!(picks.told(), None);
+        picks.drive_card_is_now(1, one("Letters!", Some(5), None));
+        assert_eq!((picks.told(), picks.note()), (closed(1), None));
+        assert_eq!(picks.told(), None);
+    }
+
+    /// **A name that was left is not waited for**, by Escape or by Done with another in the field:
+    /// its answer is not taken for the next one's.
+    #[test]
+    fn the_answer_to_a_name_that_was_left_is_not_the_next_ones() {
+        use DriveNameRefusal::Taken;
+        let mut picks = Picks::new();
+        let refused = || one("Letters", None, Some(Taken));
+        picks.has_a_drive_card(1, one("Letters", None, None));
+        picks.clicks(".title");
+        picks.types("1");
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.told(), named(1, "Letters1"));
+        picks.strikes(KeyCode::Escape);
+        picks.clicks(".title");
+        picks.types("2");
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.told(), named(1, "Letters2"), "it need not wait");
+        picks.drive_card_is_now(1, refused());
+        assert!(picks.reads(".refused").is_empty(), "that was the first");
+        picks.types("3");
+        picks.clicks(".done");
+        assert_eq!(picks.told(), named(1, "Letters23"));
+        picks.drive_card_is_now(1, one("Letters2", None, None));
+        assert_eq!(picks.told(), None);
+        assert!(picks.note().is_some(), "that was the second");
+        picks.drive_card_is_now(1, one("Letters23", None, None));
+        assert_eq!((picks.told(), picks.note()), (closed(1), None));
+    }
+
     /// **Escape leaves the name as it was, and the next one closes the card.** One that is held down
     /// is one. Cancel, Done and Escape need not wait for the card to settle.
     #[test]
