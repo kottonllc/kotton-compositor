@@ -126,8 +126,9 @@ for a folder. The library `kuid` uses gives the same answer for both.
 
 When the daemon asks, `kuid` asks the person whether to open a file outside Kotton. It is the card
 above, with the same dim, half second and keys. Its title is "Files wants to open “Letter to
-Zoe.docx” externally". It says that a readable copy stays on this computer until the person is done
-or Kotton locks, and when it can stay longer. Its buttons are "Cancel" and "Continue". The daemon's
+Zoe.docx” externally". It says first that Kotton doesn't have an app for this kind of file yet, then
+that a readable copy stays on this computer until the person is done or Kotton locks, and what can
+keep it longer. Its buttons are "Cancel" and "Continue". The daemon's
 ask can name the computer's default program or its chooser. The card is the same for both, and so is
 what is started.
 
@@ -144,8 +145,8 @@ nothing: `kuid` tells the daemon. The daemon writes the copy and asks for it to 
 
 | What `kuid` answers `OutsideStart` | When |
 |---|---|
-| `Started` | the computer took the file; on Windows, it took the ask for its picker, whatever the person does there |
-| `NoProgram` | the computer has no program for the file, the call failed, or nothing was started for one of the reasons below |
+| `Started` | the computer took the file; on Windows, it took the ask for its picker or for the default program, or the person cancelled the picker |
+| `NoProgram` | the computer has no program for the file, the call failed (on Windows, the picker's, and the default program's where it was asked), or nothing was started for one of the reasons below |
 
 A file is opened only for an ask the person chose "Continue" on, once, within ten minutes of that,
 and for a whole path. Every `OutsideStart` is answered while the daemon's channel is open: one that
@@ -157,13 +158,20 @@ forgotten. Neither the file's name nor its place is in a log, and `kuid` opens n
 |---|---|---|
 | Linux | `xdg-open` | the program the computer uses for its kind |
 | macOS | `/usr/bin/open` | the program the computer uses for its kind |
-| Windows | `ShellExecuteW`, by the verb `openas` | what the person picks in the system's "Open with" picker |
+| Windows | `ShellExecuteExW`, by the verb `openas` and the mask `SEE_MASK_INVOKEIDLIST` | what the person picks in the system's "Open with" picker |
+| Windows, where that call fails, other than because the person cancelled, for a kind Kotton opens outside | `ShellExecuteW`, by the verb `open` | the program the computer uses for its kind |
 
 On Linux and macOS that program has the null device for its three standard streams, and a process
 group of its own. One that ends with a failure within five seconds is `NoProgram`, and one still
-running then has the file. On Windows the call is given the path as the file, no parameters, and no
-handle, and a path with a NUL in it is refused. The Windows call is type-checked and was not run, so
-whether the picker shows for every kind of file is not known here.
+running then has the file. On Windows each call is given the path as the file, no parameters, and no
+handle, and a path with a NUL in it is refused. `kuid` does not wait for the picker to close, so
+closing it with nothing picked is still `Started`. `kuid` holds the file's kind itself before the
+default program opens it, by the list in `kotton-wire` that the daemon holds an ask to. For any
+other kind the default program is not asked, and the answer is `NoProgram`. At the `debug` level the
+log has the system's code for each call that failed or was cancelled, and not which file it was for.
+On a Windows 11 computer the first call, made outside `kuid`, showed the picker for `.txt`, `.docx`
+and a kind Windows does not know. Inside `kuid` it is type-checked and was not run on such a
+computer.
 
 As `kuid` starts, on every computer, it takes every environment variable of Kotton's out of its own
 environment but the four it reads later, so no program it starts is given another. Those are

@@ -570,10 +570,11 @@ impl Note {
                 (body, "Choose a folder…")
             }
             About::Outside => {
-                let body =
-                    "<div class=\"kept\">A readable copy stays on this computer until you're \
-                            done or Kotton locks. It can stay longer after a power cut, or while \
-                            a program is using it.</div>";
+                let body = "<div class=\"kept\">Kotton doesn't have an app for this kind of file \
+                            yet.</div>\
+                            <div class=\"kept\">A readable copy stays on this computer until you're \
+                            done or Kotton locks. A power cut, or a program using it, can keep it \
+                            longer.</div>";
                 (body.to_owned(), "Continue")
             }
         };
@@ -983,8 +984,8 @@ mod tests {
         Note::outside(&SecretText::new(name), "Files")
     }
 
-    /// **The card before another program names the file and the app that asked, and says that a
-    /// readable copy is on the computer.** Its button says yes once.
+    /// **The card before another program names the file and the app that asked, and says that
+    /// Kotton has no app for it and that a readable copy is on the computer.** Its button says yes once.
     #[test]
     fn the_card_before_another_program_says_what_it_opens() {
         let mut note = laid(outside("a <b>.pdf"));
@@ -996,8 +997,9 @@ mod tests {
         assert_eq!(
             said(".kept"),
             [
-                "A readable copy stays on this computer until you're done or Kotton locks. It can \
-                 stay longer after a power cut, or while a program is using it."
+                "Kotton doesn't have an app for this kind of file yet.",
+                "A readable copy stays on this computer until you're done or Kotton locks. A power \
+                 cut, or a program using it, can keep it longer."
             ]
         );
         assert_eq!(said(".act"), ["Cancel", "Continue"]);
