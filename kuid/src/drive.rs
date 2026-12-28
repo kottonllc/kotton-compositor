@@ -1,0 +1,804 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! **The two cards about a drive**: the one a drive is made on, and the one that shows a drive only
+//! this computer has and renames it.
+//!
+//! Each is held as every other card is, by [`crate::pick::Note`], which says when it has settled,
+//! draws it and gives it the input. This module is what is on them and what the person did there.
+//! What was typed goes to the daemon and nowhere else: nothing here logs, and `scripts/hygiene.sh`
+//! holds that.
+
+use blitz_dom::BaseDocument;
+use kotton_wire::kuid_ipc::{CopiesAsked, DriveCard, DriveCardAnswer, DriveNameRefusal};
+
+use crate::field::{Field, Focus, Form, Held, PromptKey, Said, FIELD_MAX, FIELD_STYLE};
+use crate::pick::{drawn_name, is_on, page, CARD_STYLE};
+use crate::settings::SETTINGS_STYLE;
+use crate::{escaped, Contrast, Theme, TOKENS_CSS};
+
+/// What one copy means, as the copies row says it once it is opened.
+const ONE_COPY: &str = "Everything in this drive is on this computer and nowhere else. If this \
+                        computer is lost or breaks, these files are gone.";
+
+/// The field, and on the settings card the title it is drawn in. The form's two buttons are Cancel
+/// and Make drive on one card, and on the other the copies row and Done: that is the order Tab goes
+/// in.
+const NAME: Focus = Focus::Field(0);
+
+/// What of a card a point is on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// Cancel, or Done.
+    Close,
+    Make,
+    Copies,
+    /// The name, while it is not a field.
+    Title,
+    Field,
+    /// The card, and nothing on it.
+    Card,
+}
+
+/// A card about a drive, and what has been typed on it.
+pub(crate) struct Drive {
+    /// As the daemon said it last.
+    card: DriveCard,
+    form: Form,
+    /// Whether the settings card's title is a field.
+    renaming: bool,
+    /// Whether the copies row is open.
+    open: bool,
+    /// The name the daemon was sent and has not answered yet.
+    sent: Option<Held>,
+    /// Why the last name was refused, in words.
+    refused: Option<String>,
+    /// Done was chosen with a name on its way: the card closes when the daemon has taken it.
+    closing: bool,
+    /// What the left button went down on, while it is down.
+    pressed: Option<Part>,
+    /// What the person did, until it is told.
+    said: Option<DriveCardAnswer>,
+    changes: u64,
+}
+
+impl Drive {
+    pub(crate) fn new(card: DriveCard) -> Self {
+        let mut form = Form::new(vec![Field::plain("Name", "", FIELD_MAX)]);
+        if matches!(card, DriveCard::OneComputer { .. }) {
+            form.focus_on(Focus::Nowhere);
+        }
+        let mut drive = Self {
+            card: card.clone(),
+            form,
+            renaming: false,
+            open: false,
+            sent: None,
+            refused: None,
+            closing: false,
+            pressed: None,
+            said: None,
+            changes: 0,
+        };
+        drive.refused = refusal_of(&card).map(|why| drive.words(why));
+        drive
+    }
+
+    /// Another number whenever it may be drawn differently.
+    pub(crate) fn revision(&self) -> u64 {
+        self.changes + self.form.revision()
+    }
+
+    /// What the person did since this was asked last.
+    pub(crate) fn said(&mut self) -> Option<DriveCardAnswer> {
+        self.said.take()
+    }
+
+    /// The drive's name, on the card of a drive there is.
+    fn name(&self) -> Option<&str> {
+        match &self.card {
+            DriveCard::New { .. } => None,
+            DriveCard::OneComputer { name, .. } => Some(name.expose()),
+        }
+    }
+
+    /// Whether there is a field on it.
+    fn has_field(&self) -> bool {
+        self.renaming || self.name().is_none()
+    }
+
+    /// Whether what is typed goes into the field.
+    pub(crate) fn takes_text(&self) -> bool {
+        self.has_field() && self.form.focus() == NAME
+    }
+
+    fn typed(&self) -> &Held {
+        self.form.field(0).expect("a card has one field").value()
+    }
+
+    /// Where the caret is drawn in `doc`, while what is typed goes into the field.
+    pub(crate) fn caret(&self, doc: &BaseDocument) -> Option<(f64, f64, f64, f64)> {
+        self.form.caret(doc).filter(|_| self.takes_text())
+    }
+
+    /// Something is over the card: a press is let go of, and text being composed is dropped.
+    pub(crate) fn covered(&mut self) {
+        self.pressed = None;
+        if self.takes_text() {
+            self.form.key(&PromptKey::Composing(Held::default(), None));
+        }
+    }
+
+    /// **The daemon says what is on the card from now.** What is typed stays. Every field of the
+    /// card comes each time, so one that changes the space and nothing else is the drive measured,
+    /// and no answer to a name.
+    pub(crate) fn now(&mut self, card: DriveCard) {
+        self.changes += 1;
+        let answers = match (&self.card, &card) {
+            (
+                DriveCard::OneComputer {
+                    name,
+                    space_used,
+                    refused,
+                },
+                DriveCard::OneComputer {
+                    name: new_name,
+                    space_used: new_space,
+                    refused: new_refused,
+                },
+            ) => space_used == new_space || (name, refused) != (new_name, new_refused),
+            (DriveCard::New { .. }, DriveCard::New { .. }) => true,
+            // A card does not become the other one.
+            _ => return,
+        };
+        self.card = card;
+        if !answers {
+            return;
+        }
+        let Some(why) = refusal_of(&self.card) else {
+            let sent = self.sent.take();
+            self.refused = None;
+            if sent.is_some_and(|sent| sent == *self.typed()) {
+                self.renaming = false;
+            }
+            if std::mem::take(&mut self.closing) {
+                self.done();
+            }
+            return;
+        };
+        // Escape may have taken the field away since the name was sent.
+        self.refused = self.has_field().then(|| self.words(why));
+        self.sent = None;
+        self.closing = false;
+        if self.has_field() {
+            self.form.focus_on(NAME);
+        }
+    }
+
+    /// Why a name was refused, in words. The name is the one that was sent, with its spaces as the
+    /// daemon reads them.
+    fn words(&self, why: DriveNameRefusal) -> String {
+        match why {
+            DriveNameRefusal::Taken => {
+                let name = self.sent.as_ref().unwrap_or(self.typed()).as_str();
+                let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                let name = drawn_name(&name, CopiesAsked::NAME_CHARS);
+                format!("You already have a drive called “{name}”.")
+            }
+            DriveNameRefusal::TooLong => "That name is too long.".to_owned(),
+            DriveNameRefusal::NotUsable => "That name can't be used.".to_owned(),
+            DriveNameRefusal::Failed if self.name().is_none() => {
+                "The drive could not be made.".to_owned()
+            }
+            DriveNameRefusal::Failed => "The name could not be changed.".to_owned(),
+        }
+    }
+
+    /// Whether the field holds a name to send: one is there, and it is not the drive's already.
+    fn has_new_name(&self) -> bool {
+        let typed = self.typed().as_str().trim();
+        !typed.is_empty() && self.name().map(str::trim) != Some(typed)
+    }
+
+    /// Send what is typed, unless a name is on its way.
+    fn send(&mut self) {
+        if self.sent.is_none() {
+            self.sent = Some(self.typed().clone());
+            self.said = Some(DriveCardAnswer::Named(self.typed().secret()));
+        }
+    }
+
+    /// Enter in the field, or Make drive. A new drive with no name is not made, and a title left
+    /// empty or as it was is the name there was.
+    fn send_name(&mut self) {
+        if self.has_new_name() {
+            self.send();
+        } else if self.renaming {
+            self.leave_the_name();
+        }
+    }
+
+    fn rename(&mut self) {
+        let name = self.name().unwrap_or_default();
+        let field = Field::plain("Name", "", FIELD_MAX).holding(name);
+        self.form = Form::new(vec![field]);
+        // The new form counts its changes from none.
+        self.changes += 1 << 32;
+        (self.renaming, self.refused) = (true, None);
+    }
+
+    fn leave_the_name(&mut self) {
+        (self.renaming, self.refused, self.closing) = (false, None, false);
+    }
+
+    /// Done. A name in the title is sent first, and the card closes once it is taken.
+    fn done(&mut self) {
+        if self.renaming && self.has_new_name() {
+            self.send();
+            self.closing = true;
+        } else {
+            self.said = Some(DriveCardAnswer::Closed);
+        }
+    }
+
+    /// Cancel, or Done.
+    fn close(&mut self) {
+        match self.name() {
+            Some(_) => self.done(),
+            None => self.said = Some(DriveCardAnswer::Closed),
+        }
+    }
+
+    /// Whether Cancel or Done only closes the card, which waits for nothing.
+    fn only_closes(&self) -> bool {
+        !(self.renaming && self.has_new_name())
+    }
+
+    /// **A key, or text from an input method.** Typing goes into the field at once. What acts does
+    /// once the card has `settled` and not while the key is held down; Escape, Cancel and Done need
+    /// not wait.
+    pub(crate) fn key(&mut self, key: &PromptKey, repeat: bool, settled: bool) {
+        self.changes += 1;
+        let presses = matches!(key, PromptKey::Enter)
+            || matches!(key, PromptKey::Text(text) if text.as_str() == " ");
+        if matches!(key, PromptKey::Escape) {
+            match (repeat, self.renaming) {
+                (true, _) => {}
+                (false, true) => self.leave_the_name(),
+                (false, false) => self.said = Some(DriveCardAnswer::Closed),
+            }
+            return;
+        }
+        if !self.has_field() && self.form.focus() == NAME && !matches!(key, PromptKey::Tab { .. }) {
+            if presses && settled && !repeat {
+                self.rename();
+            }
+            return;
+        }
+        let on = self.form.focus();
+        let said = self.form.key(key);
+        if repeat {
+            return;
+        }
+        match (said, on) {
+            (Said::Act, NAME) if settled => self.send_name(),
+            (Said::Act, Focus::Act) if self.name().is_some() => {
+                if settled || self.only_closes() {
+                    self.close();
+                }
+            }
+            (Said::Act, Focus::Act) if settled => self.send_name(),
+            (Said::Decline, _) if self.name().is_none() => self.close(),
+            (Said::Decline, _) if settled => self.open = !self.open,
+            _ => {}
+        }
+    }
+
+    /// Put the clipboard's text in the field.
+    pub(crate) fn paste(&mut self, text: &str) {
+        if self.takes_text() {
+            self.form.paste(text);
+        }
+    }
+
+    fn part_at(&self, doc: &BaseDocument, at: (f32, f32)) -> Option<Part> {
+        [
+            (".close", Part::Close),
+            (".choose", Part::Make),
+            (".copies", Part::Copies),
+            (".title", Part::Title),
+            (".well", Part::Field),
+            ("[role=dialog]", Part::Card),
+        ]
+        .into_iter()
+        .find_map(|(selector, part)| is_on(doc, selector, at).then_some(part))
+    }
+
+    /// **The left button goes down.** In the field it puts the caret there.
+    pub(crate) fn press(&mut self, doc: &BaseDocument, at: (f32, f32), settled: bool) {
+        let part = self.part_at(doc, at);
+        if part == Some(Part::Field) {
+            self.form.press(doc, at.0, at.1);
+        }
+        let waits = part != Some(Part::Close) || !self.only_closes();
+        self.pressed = part.filter(|_| settled || !waits);
+    }
+
+    /// The left button comes up: it does something only where the press was on the same.
+    pub(crate) fn release_at(&mut self, doc: &BaseDocument, at: (f32, f32)) {
+        let Some(part) = self.pressed.take() else {
+            return;
+        };
+        if self.part_at(doc, at) != Some(part) {
+            return;
+        }
+        self.changes += 1;
+        if self.name().is_some() && matches!(part, Part::Copies | Part::Card) {
+            self.form.focus_on(Focus::Nowhere);
+            // Anywhere else on the card is where a name in the title is sent from.
+            if self.renaming {
+                self.send_name();
+            }
+        }
+        match part {
+            Part::Close => self.close(),
+            Part::Make => self.send_name(),
+            Part::Copies => self.open = !self.open,
+            Part::Title => self.rename(),
+            Part::Field | Part::Card => {}
+        }
+    }
+
+    pub(crate) fn html(&self, theme: Theme, contrast: Contrast) -> String {
+        let refused = self.refused.as_ref().map_or(String::new(), |why| {
+            format!(
+                "<div class=\"refused\" role=\"alert\">{}</div>",
+                escaped(why)
+            )
+        });
+        let ring = |focus, class| {
+            let there = self.form.focus() == focus;
+            if there {
+                class
+            } else {
+                ""
+            }
+        };
+        let DriveCard::OneComputer {
+            name, space_used, ..
+        } = &self.card
+        else {
+            let shut = !self.has_new_name();
+            let body = format!(
+                "<div class=\"note lifted{cancel}{choose}\" role=\"dialog\" aria-label=\"New drive\">\
+                 <div class=\"heading\">New drive</div>{field}{refused}\
+                 <div class=\"acts\">\
+                 <div class=\"act cancel close\" role=\"button\">Cancel</div>\
+                 <div class=\"act choose{shut}\" role=\"button\" aria-disabled=\"{off}\">Make drive</div>\
+                 </div></div>",
+                cancel = ring(Focus::Decline, " on-cancel"),
+                choose = ring(Focus::Act, " on-choose"),
+                field = self.form.html(),
+                shut = if shut { " shut" } else { "" },
+                off = shut,
+            );
+            return page(
+                theme,
+                contrast,
+                &[CARD_STYLE, NAME_STYLE, FIELD_STYLE],
+                &body,
+            );
+        };
+        let shown = escaped(&drawn_name(name.expose(), CopiesAsked::NAME_CHARS));
+        let title = if self.renaming {
+            format!("<div class=\"naming\">{}</div>", self.form.html())
+        } else {
+            format!(
+                "<div class=\"title{ring}\" role=\"button\"><span>{shown}</span>{pencil}</div>",
+                ring = ring(NAME, " ring"),
+                pencil = pencil(theme, contrast),
+            )
+        };
+        let (open, more) = if self.open {
+            (" open", format!("<div class=\"more\">{ONE_COPY}</div>"))
+        } else {
+            ("", String::new())
+        };
+        let body = format!(
+            "<div class=\"settings\" role=\"dialog\" aria-label=\"{shown}\">\
+             <div class=\"top\">{title}\
+             <div class=\"done close{done}\" role=\"button\">Done</div></div>{refused}\
+             <div class=\"box\">\
+             <div class=\"row copies{open}\" role=\"button\" aria-expanded=\"{is_open}\">\
+             <div class=\"line-of{copies}\"><div class=\"what\">1 copy, on this computer</div>\
+             <div class=\"chevron\"></div></div>{more}</div>\
+             <div class=\"row\"><div class=\"line-of\">\
+             <div class=\"what\">Space used on this computer</div>\
+             <div class=\"value space\">{space}</div></div></div>\
+             </div></div>",
+            done = ring(Focus::Act, " ring"),
+            copies = ring(Focus::Decline, " ring"),
+            is_open = self.open,
+            space = space_used.map_or(String::new(), size),
+        );
+        page(
+            theme,
+            contrast,
+            &[CARD_STYLE, SETTINGS_STYLE, NAME_STYLE, FIELD_STYLE],
+            &body,
+        )
+    }
+}
+
+fn refusal_of(card: &DriveCard) -> Option<DriveNameRefusal> {
+    match card {
+        DriveCard::New { refused } | DriveCard::OneComputer { refused, .. } => *refused,
+    }
+}
+
+/// The field a name is typed in, on either card, and what is said under it.
+const NAME_STYLE: &str = "
+.lifted { box-shadow: var(--door-shadow); padding: var(--space-4); gap: var(--space-3); }
+.note, .settings { --color-text: var(--door-text); --color-text-secondary: var(--door-text-quiet);
+  --color-text-tertiary: var(--door-text-quiet); }
+.field, .naming { min-width: 0; }
+.field { flex: none; }
+.label { margin: 0 0 var(--space-1); color: var(--door-text-quiet); }
+.well { display: flex; align-items: center; box-sizing: border-box; min-height: var(--space-10);
+  padding: var(--space-1) var(--space-3); background: var(--door-field);
+  border: var(--border-hairline) solid var(--door-field-edge); border-radius: var(--input-radius);
+  font-size: var(--text-callout); }
+.on { border-color: var(--door-primary); box-shadow: 0 0 0 2px var(--door-quiet); }
+.refused { flex: none; color: var(--door-text); overflow-wrap: anywhere;
+  font-size: var(--text-footnote); line-height: var(--leading-footnote); }
+.settings .refused { margin: calc(-1 * var(--space-1)) var(--space-2) var(--space-3); }
+.acts { display: flex; margin-top: var(--space-2); }
+.shut { background: var(--door-shut); color: var(--door-shut-text); }
+.naming { flex: 1; margin-left: calc(-1 * var(--space-2)); }
+.naming .label { display: none; }
+.naming .well { padding: var(--space-1) var(--space-2); font-size: var(--settings-title);
+  font-weight: var(--weight-semibold); line-height: var(--leading-heading); }
+";
+
+/// The pencil beside a name that can be changed. Its ink is written on it: Blitz draws an `<svg>`
+/// with no stylesheet.
+fn pencil(theme: Theme, contrast: Contrast) -> String {
+    let tokens = match (contrast, theme) {
+        (Contrast::Standard, Theme::Light) => crate::light_tokens(TOKENS_CSS),
+        (Contrast::Standard, Theme::Dark) => crate::root_tokens(TOKENS_CSS),
+        (Contrast::More, theme) => crate::more_tokens(TOKENS_CSS, theme),
+    };
+    let ink = crate::resolve_token(&tokens, "--door-text-quiet").unwrap_or_default();
+    format!(
+        "<svg class=\"pencil\" viewBox=\"0 0 16 16\" fill=\"none\"><path d=\"M10.6 2.9l2.5 2.5M2.5 \
+         13.5l.6-3.1 8-8a1.2 1.2 0 0 1 1.7 0l.8.8a1.2 1.2 0 0 1 0 1.7l-8 8z\" stroke=\"{ink}\" \
+         stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+    )
+}
+
+/// A size in decimal units to one place, as Files says one: `820 bytes`, `2.3 MB`.
+fn size(bytes: u64) -> String {
+    match bytes {
+        1 => return "1 byte".to_owned(),
+        0..=999 => return format!("{bytes} bytes"),
+        _ => {}
+    }
+    let mut unit = 1000u128;
+    for name in ["kB", "MB", "GB", "TB"] {
+        // In tenths, rounded before the unit is chosen, so that none reads `1000.0`.
+        let tenths = (u128::from(bytes) * 10 + unit / 2) / unit;
+        if tenths < 10_000 || name == "TB" {
+            return format!("{}.{} {name}", tenths / 10, tenths % 10);
+        }
+        unit *= 1000;
+    }
+    unreachable!("a terabyte is the last unit")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pick::Note;
+    use kotton_wire::ipc::SecretText;
+
+    const SIZE: (u32, u32) = (1280, 700);
+
+    fn new_drive(refused: Option<DriveNameRefusal>) -> DriveCard {
+        DriveCard::New { refused }
+    }
+
+    fn one(name: &str, space_used: Option<u64>) -> DriveCard {
+        DriveCard::OneComputer {
+            name: SecretText::new(name),
+            space_used,
+            refused: None,
+        }
+    }
+
+    fn lay_out(note: &mut Note, theme: Theme) {
+        note.lay_out(SIZE, 1.0, theme, Contrast::Standard, 0.0);
+    }
+
+    fn up(card: DriveCard) -> Note {
+        let mut note = Note::drive(card);
+        lay_out(&mut note, Theme::Light);
+        note.seen(0.0);
+        note
+    }
+
+    fn with<T>(note: &Note, selector: &str, read: impl Fn(&blitz_dom::Node) -> T) -> Vec<T> {
+        let doc = note.doc.as_ref().unwrap().inner();
+        let found = doc.query_selector_all(selector).unwrap();
+        found
+            .iter()
+            .map(|id| read(doc.get_node(*id).unwrap()))
+            .collect()
+    }
+
+    fn said(note: &Note, selector: &str) -> Vec<String> {
+        with(note, selector, |node| node.text_content())
+    }
+
+    /// Left, top, right and bottom of what `selector` finds first.
+    fn rect(note: &Note, selector: &str) -> (f32, f32, f32, f32) {
+        with(note, selector, |node| {
+            let (at, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+            (at.x, at.y, at.x + size.width, at.y + size.height)
+        })[0]
+    }
+
+    fn click(note: &mut Note, selector: &str) {
+        let (x0, y0, x1, y1) = rect(note, selector);
+        let at = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        note.press(at, 9.0);
+        assert_eq!(note.release_at(at), None);
+        lay_out(note, Theme::Light);
+    }
+
+    fn key(note: &mut Note, key: PromptKey) {
+        note.typed(&key, None, false, 9.0);
+        lay_out(note, Theme::Light);
+    }
+
+    fn text(note: &mut Note, text: &str) {
+        key(note, PromptKey::Text(text.into()));
+    }
+
+    #[test]
+    fn the_new_drive_card_has_a_name_field_and_two_buttons_and_names_no_app() {
+        let mut note = up(new_drive(None));
+        assert_eq!(said(&note, ".heading"), ["New drive"]);
+        assert_eq!(said(&note, ".label"), ["Name"]);
+        assert_eq!(said(&note, ".act"), ["Cancel", "Make drive"]);
+        assert!(note.takes_text(), "the field has the focus");
+        assert!(note.caret().is_some());
+        text(&mut note, "Letters");
+        assert_eq!(said(&note, ".typed"), ["Letters"]);
+        // What is on it, and no more: the app that asked is not said.
+        let all = said(&note, "[role=dialog]").concat();
+        assert_eq!(all, "New driveNameLettersCancelMake drive");
+        let (a, b) = (rect(&note, ".cancel"), rect(&note, ".choose"));
+        assert!(a.2 < b.0 && (a.1, a.3) == (b.1, b.3), "side by side");
+        assert_eq!(a.2 - a.0, b.2 - b.0);
+    }
+
+    #[test]
+    fn the_one_computer_card_has_its_two_rows_and_no_host_and_no_eject() {
+        let note = up(one("My PC", Some(1_200_000_000)));
+        let all = said(&note, "[role=dialog]").concat();
+        assert_eq!(
+            all,
+            "My PCDone1 copy, on this computerSpace used on this computer1.2 GB"
+        );
+        assert_eq!(with(&note, ".box", |_| ()).len(), 1);
+        assert_eq!(with(&note, ".row", |_| ()).len(), 2);
+        assert_eq!(with(&note, ".chevron", |_| ()).len(), 1);
+        assert_eq!(with(&note, ".title .pencil", |_| ()).len(), 1);
+        let (title, done, group) = (
+            rect(&note, ".title"),
+            rect(&note, ".done"),
+            rect(&note, ".box"),
+        );
+        assert!(title.2 < done.0 && done.3 <= group.1);
+        assert!(!note.takes_text() && note.caret().is_none());
+        assert_eq!(with(&note, ".ring", |_| ()).len(), 0);
+    }
+
+    #[test]
+    fn the_copies_row_opens_in_place_and_says_what_one_copy_means() {
+        let mut note = up(one("My PC", None));
+        let shut = rect(&note, ".copies");
+        let height = |r: (f32, f32, f32, f32)| r.3 - r.1;
+        let chevron = |note: &Note| {
+            with(note, ".chevron", |c| {
+                c.primary_styles().unwrap().clone_transform()
+            })
+        };
+        let points = chevron(&note);
+        click(&mut note, ".copies");
+        assert_eq!(
+            said(&note, ".copies .more"),
+            ["Everything in this drive is on this computer and nowhere else. If this computer is \
+              lost or breaks, these files are gone."]
+        );
+        assert!(height(rect(&note, ".copies")) > height(shut) + 20.0);
+        assert!(chevron(&note) != points, "the chevron turned");
+        assert_eq!(with(&note, ".row", |_| ()).len(), 2);
+        click(&mut note, ".copies");
+        assert!(said(&note, ".more").is_empty());
+        assert_eq!(height(rect(&note, ".copies")), height(shut));
+        assert!(chevron(&note) == points);
+        // By the keyboard: past the title.
+        key(&mut note, PromptKey::Tab { back: false });
+        key(&mut note, PromptKey::Tab { back: false });
+        key(&mut note, PromptKey::Enter);
+        assert_eq!(said(&note, ".more").len(), 1);
+        text(&mut note, " ");
+        assert!(said(&note, ".more").is_empty());
+        assert_eq!(note.drive_said(), None, "the daemon is told nothing of it");
+    }
+
+    #[test]
+    fn the_space_row_has_no_number_until_it_is_told_one() {
+        let mut note = up(one("My PC", None));
+        assert_eq!(said(&note, ".space"), [""]);
+        note.drive_is_now(one("My PC", Some(0)));
+        lay_out(&mut note, Theme::Light);
+        assert_eq!(said(&note, ".space"), ["0 bytes"]);
+        for (bytes, says) in [
+            (1, "1 byte"),
+            (820, "820 bytes"),
+            (1000, "1.0 kB"),
+            (24_060, "24.1 kB"),
+            (999_949, "999.9 kB"),
+            (999_950, "1.0 MB"),
+            (1_249_999_999, "1.2 GB"),
+            (3_000_000_000_000, "3.0 TB"),
+            (u64::MAX, "18446744.1 TB"),
+        ] {
+            assert_eq!(size(bytes), says);
+        }
+    }
+
+    /// **In both themes a box is lighter than the ground it is on**, in pixels, and the cards name no
+    /// colour of their own.
+    #[test]
+    fn the_boxes_are_lighter_than_the_ground_in_dark() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let drive = Drive::new(one("My PC", Some(1)));
+            let page = drive.html(theme, Contrast::Standard);
+            let note = up(one("My PC", Some(1)));
+            let buf = crate::through_blitz::render_at(&page, SIZE.0, SIZE.1);
+            let at = |x: f32, y: f32| {
+                let at = (y as u32 * SIZE.0 + x as u32) as usize * 4;
+                [buf[at], buf[at + 1], buf[at + 2]].map(u32::from)
+            };
+            let group = rect(&note, ".box");
+            let ground = at(group.0 - 6.0, (group.1 + group.3) / 2.0);
+            let on_the_box = at(group.0 + 4.0, (group.1 + group.3) / 2.0);
+            assert!(
+                on_the_box.iter().sum::<u32>() > ground.iter().sum::<u32>(),
+                "{on_the_box:?} on {ground:?}"
+            );
+        }
+        for style in [SETTINGS_STYLE, NAME_STYLE] {
+            assert!(!style.contains('#') && !style.contains("rgb"), "{style}");
+        }
+    }
+
+    /// **Every word on a settings card is at least 4.5 to 1 with what is behind it.**
+    #[test]
+    fn the_words_on_a_settings_card_are_readable() {
+        let luminance = |c: peniko::Color| {
+            let [r, g, b, _] = c.components.map(|c| match c {
+                c if c <= 0.04045 => c / 12.92,
+                c => ((c + 0.055) / 1.055).powf(2.4),
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        for tokens in [
+            crate::light_tokens(TOKENS_CSS),
+            crate::root_tokens(TOKENS_CSS),
+            crate::more_tokens(TOKENS_CSS, Theme::Light),
+            crate::more_tokens(TOKENS_CSS, Theme::Dark),
+        ] {
+            let token = |name: &str| {
+                luminance(
+                    crate::parse_color(&crate::resolve_token(&tokens, name).unwrap()).unwrap(),
+                )
+            };
+            for behind in ["--settings-ground", "--settings-box"] {
+                for words in ["--door-text", "--door-text-quiet", "--door-primary"] {
+                    let (a, b) = (token(words), token(behind));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= 4.5, "{words} on {behind}: {ratio}");
+                }
+            }
+        }
+    }
+
+    /// **A name is text wherever it is drawn**: in the title, in its field and in a refusal.
+    #[test]
+    fn a_name_brings_no_markup_to_the_card() {
+        let odd = "<b class=\"act\">a</b> &amp; \" onclick";
+        let mut note = up(one(odd, None));
+        assert_eq!(said(&note, ".title"), [odd]);
+        click(&mut note, ".title");
+        assert_eq!(said(&note, ".naming .typed"), [odd]);
+        text(&mut note, "<i>");
+        key(&mut note, PromptKey::Enter);
+        note.drive_is_now(DriveCard::OneComputer {
+            name: SecretText::new(odd),
+            space_used: None,
+            refused: Some(DriveNameRefusal::Taken),
+        });
+        lay_out(&mut note, Theme::Light);
+        assert_eq!(
+            said(&note, ".refused"),
+            [format!("You already have a drive called “{odd}<i>”.")]
+        );
+        assert!(with(&note, "b, i, .act", |_| ()).is_empty());
+
+        // What would turn or hide text is marked, as in a file's name.
+        let note = up(one("a\u{202e}b\u{200b}", None));
+        assert_eq!(said(&note, ".title"), ["a\u{fffd}b\u{fffd}"]);
+    }
+
+    /// The longest names there can be stay inside the card, in the smallest window too.
+    #[test]
+    fn the_longest_name_fits() {
+        let long = "W".repeat(128);
+        for (card, rename) in [
+            (one(&long, Some(u64::MAX)), false),
+            (one(&long, None), true),
+            (new_drive(None), false),
+        ] {
+            let mut note = up(card);
+            if rename {
+                click(&mut note, ".title");
+            }
+            if note.takes_text() {
+                text(&mut note, &long);
+            }
+            note.lay_out(
+                crate::MIN_WINDOW,
+                1.0,
+                Theme::Light,
+                Contrast::Standard,
+                0.0,
+            );
+            let card = rect(&note, "[role=dialog]");
+            assert!(card.1 >= 0.0 && card.3 <= crate::MIN_WINDOW.1 as f32);
+            for selector in [".close", ".title", ".naming", ".well", ".box", ".choose"] {
+                for (at, size) in with(&note, selector, |node| {
+                    (node.absolute_position(0.0, 0.0), node.final_layout().size)
+                }) {
+                    let ends = (at.x + size.width, at.y + size.height);
+                    assert!(at.x >= card.0 && ends.0 <= card.2, "{selector}");
+                    assert!(at.y >= card.1 && ends.1 <= card.3, "{selector}");
+                }
+            }
+        }
+    }
+
+    /// No word a person reads on either card is one of ours.
+    #[test]
+    fn the_cards_say_nothing_in_our_own_words() {
+        let mut said = String::new();
+        for why in [
+            DriveNameRefusal::Taken,
+            DriveNameRefusal::TooLong,
+            DriveNameRefusal::NotUsable,
+            DriveNameRefusal::Failed,
+        ] {
+            let mut shown = up(one("My PC", None));
+            click(&mut shown, ".copies");
+            said += &with(&shown, "[role=dialog]", |n| n.text_content()).concat();
+            for drive in [Drive::new(new_drive(None)), Drive::new(one("My PC", None))] {
+                said += &drive.words(why);
+            }
+        }
+        let said = said.to_lowercase();
+        for word in ["vault", "keeper", "kept", "storage", "eject"] {
+            assert!(!said.contains(word), "{word}");
+        }
+    }
+}

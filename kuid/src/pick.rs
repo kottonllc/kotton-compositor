@@ -8,15 +8,19 @@
 //! The title is read by the computer's own dialog, which on Linux is another program, so it says
 //! how many files and not which. Which ones is on [`Note`], in Kotton's own window. The card that
 //! asks before a file is opened in another program is a [`Note`] too; starting the program is
-//! `outside.rs`'s.
+//! `outside.rs`'s. So are the two cards about a drive, and what is on those is `drive.rs`'s.
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
 use kotton_wire::ipc::SecretText;
-use kotton_wire::kuid_ipc::{CompositorEvent, ComputerPick, CopiesAsked};
+use kotton_wire::kuid_ipc::{
+    CompositorEvent, ComputerPick, CopiesAsked, DriveCard, DriveCardAnswer,
+};
 
+use crate::drive::Drive;
+use crate::field::{Held, PromptKey};
 use crate::{escaped, Contrast, SurfaceBuffer, Theme, TOKENS_CSS};
 
 /// The most picks one answer carries (`CompositorEvent::Picked`).
@@ -157,8 +161,8 @@ pub(crate) struct Picking {
     pub(crate) id: u64,
     /// The surface it was asked for.
     pub(crate) handle: kotton_wire::SurfaceHandle,
-    /// The card, where there is one: what copies are being saved of, or what is to be opened in
-    /// another program.
+    /// The card, where there is one: what copies are being saved of, what is to be opened in
+    /// another program, or a drive.
     pub(crate) note: Option<Note>,
 }
 
@@ -172,7 +176,7 @@ const DRAWN_CHARS: usize = 512;
 /// A name as the card draws it. A character that draws nothing or turns the text around it is
 /// `\u{fffd}`, so that a name reads as it is written and stays on its own line. The daemon marks
 /// these and more before a name is sent ([`kotton_wire::kuid_ipc::shown_name`]). One of more than `most` characters ends in `…` and its extension.
-fn drawn_name(name: &str, most: usize) -> String {
+pub(crate) fn drawn_name(name: &str, most: usize) -> String {
     let turns = |c: char| {
         c.is_control()
             || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
@@ -236,6 +240,17 @@ enum About {
     },
     /// A file to open in another program.
     Outside,
+    /// A drive, to make or to show. What is asked on it and answered is all its own.
+    Drive(Box<Drive>),
+}
+
+/// Whether `(x, y)` of `doc` is in what `selector` finds.
+pub(crate) fn is_on(doc: &blitz_dom::BaseDocument, selector: &str, (x, y): (f32, f32)) -> bool {
+    let found = doc.query_selector(selector).ok().flatten();
+    found.and_then(|id| doc.get_node(id)).is_some_and(|node| {
+        let (at, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+        (at.x..at.x + size.width).contains(&x) && (at.y..at.y + size.height).contains(&y)
+    })
 }
 
 /// **What leaves Kotton, asked in its own window**: the files copies are saved of, or the file to
@@ -252,8 +267,9 @@ pub(crate) struct Note {
     heading: String,
     about: About,
     pub(crate) doc: Option<Box<dyn blitz_dom::Document>>,
-    /// What the document was built in, and the size and scale it is laid out at.
-    built: Option<(Theme, Contrast)>,
+    /// What the document was built in and, of a card about a drive, its [`Drive::revision`]; and the
+    /// size and scale it is laid out at.
+    built: Option<(Theme, Contrast, u64)>,
     laid: Option<((u32, u32), f32)>,
     /// What it asks about, until the person says yes.
     asks: Option<Next>,
@@ -286,7 +302,7 @@ impl Note {
             named: saving.names.len(),
             rows,
         };
-        Self::about(about, Next::Dialog(title), heading)
+        Self::about(about, Some(Next::Dialog(title)), heading)
     }
 
     /// A card that asks whether to open the file `name` in another program, for the app called
@@ -296,17 +312,23 @@ impl Note {
         // buttons stay in the smallest window.
         let name = drawn_name(name.expose(), CopiesAsked::NAME_CHARS);
         let heading = title_of(asker, "open", &format!("“{name}” externally"));
-        Self::about(About::Outside, Next::Program, heading)
+        Self::about(About::Outside, Some(Next::Program), heading)
     }
 
-    fn about(about: About, asks: Next, heading: String) -> Self {
+    /// A card about a drive. It names no app: nothing of the person's goes to the one that asked.
+    pub(crate) fn drive(card: DriveCard) -> Self {
+        let about = About::Drive(Box::new(Drive::new(card)));
+        Self::about(about, None, String::new())
+    }
+
+    fn about(about: About, asks: Option<Next>, heading: String) -> Self {
         Self {
             heading,
             about,
             doc: None,
             built: None,
             laid: None,
-            asks: Some(asks),
+            asks,
             focus: None,
             pressed: None,
             shown: None,
@@ -314,8 +336,66 @@ impl Note {
         }
     }
 
-    /// Lay it out, if it is not laid out so already. It is built once for a theme: a new size
-    /// lays out the same document, which stays where it was scrolled to.
+    /// The card about a drive, if it is one.
+    fn as_drive(&self) -> Option<&Drive> {
+        match &self.about {
+            About::Drive(drive) => Some(drive),
+            _ => None,
+        }
+    }
+
+    /// The same with its document, once it has been laid out.
+    fn as_drive_mut(&mut self) -> Option<(&mut Drive, Option<&dyn blitz_dom::Document>)> {
+        match &mut self.about {
+            About::Drive(drive) => Some((drive, self.doc.as_deref())),
+            _ => None,
+        }
+    }
+
+    /// Whether it is about a drive.
+    pub(crate) fn is_drive(&self) -> bool {
+        self.as_drive().is_some()
+    }
+
+    /// Whether what is typed goes into a field on it.
+    pub(crate) fn takes_text(&self) -> bool {
+        self.as_drive().is_some_and(Drive::takes_text)
+    }
+
+    /// Where the caret is in its document, while what is typed goes into a field on it.
+    pub(crate) fn caret(&self) -> Option<(f64, f64, f64, f64)> {
+        self.as_drive()?.caret(&self.doc.as_ref()?.inner())
+    }
+
+    /// What the daemon says is on it from now, if it is about a drive.
+    pub(crate) fn drive_is_now(&mut self, card: DriveCard) {
+        if let Some((drive, _)) = self.as_drive_mut() {
+            drive.now(card);
+        }
+    }
+
+    /// What the person did on a card about a drive, since this was asked last.
+    pub(crate) fn drive_said(&mut self) -> Option<DriveCardAnswer> {
+        self.as_drive_mut()?.0.said()
+    }
+
+    /// A key, or text from an input method, on a card about a drive. `pasted` is the clipboard's
+    /// text where the key pastes.
+    pub(crate) fn typed(&mut self, key: &PromptKey, pasted: Option<Held>, repeat: bool, now: f64) {
+        let settled = self.settled(now);
+        let Some((drive, _)) = self.as_drive_mut() else {
+            return;
+        };
+        match (key, pasted) {
+            (PromptKey::Paste, Some(text)) => drive.paste(text.as_str()),
+            (PromptKey::Paste | PromptKey::Other, _) => {}
+            _ => drive.key(key, repeat, settled),
+        }
+    }
+
+    /// Lay it out, if it is not laid out so already. It is built once for a theme, and one about a
+    /// drive again when what is on it changes: a new size lays out the same document, which stays
+    /// where it was scrolled to.
     pub(crate) fn lay_out(
         &mut self,
         size: (u32, u32),
@@ -324,7 +404,8 @@ impl Note {
         contrast: Contrast,
         now: f64,
     ) {
-        let (built, laid) = (Some((theme, contrast)), Some((size, scale)));
+        let revision = self.as_drive().map_or(0, Drive::revision);
+        let (built, laid) = (Some((theme, contrast, revision)), Some((size, scale)));
         if self.built == built && self.laid == laid {
             return;
         }
@@ -348,6 +429,11 @@ impl Note {
             return;
         };
         let mut doc = doc.inner_mut();
+        // What shows of a card about a drive is in its document as it is built.
+        if matches!(self.about, About::Drive(_)) {
+            doc.resolve(now);
+            return;
+        }
         let mut class = "note".to_owned();
         if self.asks.is_some() {
             class.push_str(" asks");
@@ -406,17 +492,12 @@ impl Note {
         }
     }
 
-    /// Whether `(x, y)` of its document is in what `selector` finds.
-    fn is_on(&self, selector: &str, (x, y): (f32, f32)) -> bool {
+    /// Whether `at` of its document is in what `selector` finds.
+    fn is_on(&self, selector: &str, at: (f32, f32)) -> bool {
         let Some(doc) = self.doc.as_ref() else {
             return false;
         };
-        let doc = doc.inner();
-        let found = doc.query_selector(selector).ok().flatten();
-        found.and_then(|id| doc.get_node(id)).is_some_and(|node| {
-            let (at, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
-            (at.x..at.x + size.width).contains(&x) && (at.y..at.y + size.height).contains(&y)
-        })
+        is_on(&doc.inner(), selector, at)
     }
 
     /// The button a point is on, while the card asks.
@@ -437,6 +518,9 @@ impl Note {
     pub(crate) fn covered(&mut self) {
         self.pressed = None;
         self.shown = None;
+        if let Some((drive, _)) = self.as_drive_mut() {
+            drive.covered();
+        }
     }
 
     /// Whether it has been there for long enough to be answered.
@@ -446,11 +530,21 @@ impl Note {
 
     /// The left button goes down. One that does before the card has settled presses nothing.
     pub(crate) fn press(&mut self, at: (f32, f32), now: f64) {
-        self.pressed = self.act_at(at).filter(|_| self.settled(now));
+        let settled = self.settled(now);
+        if let Some((drive, Some(doc))) = self.as_drive_mut() {
+            drive.press(&doc.inner(), at, settled);
+            return;
+        }
+        self.pressed = self.act_at(at).filter(|_| settled);
     }
 
-    /// The left button comes up: it asks for a button only when the press was on it too.
+    /// The left button comes up: it asks for a button only when the press was on it too. What it
+    /// does on a card about a drive is [`Self::drive_said`]'s to say.
     pub(crate) fn release_at(&mut self, at: (f32, f32)) -> Option<Act> {
+        if let Some((drive, Some(doc))) = self.as_drive_mut() {
+            drive.release_at(&doc.inner(), at);
+            return None;
+        }
         let pressed = self.pressed.take()?;
         (self.act_at(at) == Some(pressed)).then_some(pressed)
     }
@@ -467,9 +561,10 @@ impl Note {
         &self.heading
     }
 
-    /// Whether it waits for one of its buttons, and no dialog is open yet.
+    /// Whether it waits for one of its buttons, and no dialog is open yet. One about a drive does
+    /// for as long as it is up.
     pub(crate) fn asks(&self) -> bool {
-        self.asks.is_some()
+        self.asks.is_some() || self.is_drive()
     }
 
     /// Whether it is about a file to open in another program.
@@ -577,46 +672,60 @@ impl Note {
                             longer.</div>";
                 (body.to_owned(), "Continue")
             }
+            About::Drive(drive) => return drive.html(theme, contrast),
         };
-        format!(
-            "<html data-theme=\"{theme}\" data-contrast=\"{contrast}\"><head><style>{TOKENS_CSS}\n\
-             html, body {{ margin: 0; padding: 0; height: 100%; background: transparent; }}\n\
-             body {{ box-sizing: border-box; padding: var(--space-3) var(--space-5);\n\
-               display: flex; flex-direction: column; align-items: center;\n\
-               justify-content: center; font-family: var(--font-ui); }}\n\
-             .note {{ box-sizing: border-box; width: 420px; max-width: 100%; min-height: 0; padding: var(--space-3) var(--space-4);\n\
-               display: flex; flex-direction: column; gap: var(--space-2);\n\
-               background: var(--door-card); border-radius: var(--radius-md);\n\
-               border: var(--border-hairline) solid var(--door-edge); color: var(--door-text);\n\
-               font-size: var(--text-footnote); line-height: var(--leading-footnote); }}\n\
-             .heading, .unlisted, .scroll, .kept, .acts {{ flex: none; }}\n\
-             .heading {{ font-size: var(--text-callout); font-weight: var(--weight-medium);\n\
-               white-space: pre-wrap; overflow-wrap: anywhere; }}\n\
-             .names {{ min-height: 0; overflow-y: auto; }}\n\
-             .name {{ padding: var(--space-1) 0; white-space: pre-wrap; overflow-wrap: anywhere;\n\
-               border-top: var(--border-hairline) solid var(--door-quiet); }}\n\
-             .scroll {{ display: none; }}\n\
-             .scrolls .scroll {{ display: block; }}\n\
-             .kept {{ color: var(--door-text-quiet); }}\n\
-             .acts {{ display: none; gap: var(--space-3); }}\n\
-             .asks .acts {{ display: flex; }}\n\
-             .act {{ flex: 1; display: flex; align-items: center; justify-content: center;\n\
-               min-height: var(--space-10); border-radius: var(--btn-radius);\n\
-               font-size: var(--text-callout); font-weight: var(--weight-medium); }}\n\
-             .choose {{ background: var(--door-primary); color: var(--door-primary-text); }}\n\
-             .cancel {{ background: var(--door-quiet); color: var(--door-quiet-text); }}\n\
-             .on-choose .choose, .on-cancel .cancel {{ box-shadow: var(--door-focus); }}\n\
-             </style></head><body><div class=\"note\" role=\"dialog\" aria-label=\"{heading}\">\
+        let heading = escaped(&self.heading);
+        let body = format!(
+            "<div class=\"note\" role=\"dialog\" aria-label=\"{heading}\">\
              <div class=\"heading\">{heading}</div>\
              {body}\
              <div class=\"acts\"><div class=\"act cancel\" role=\"button\">Cancel</div>\
              <div class=\"act choose\" role=\"button\">{choose}</div></div>\
-             </div></body></html>",
-            theme = theme.attr(),
-            contrast = contrast.attr(),
-            heading = escaped(&self.heading),
-        )
+             </div>"
+        );
+        page(theme, contrast, &[CARD_STYLE], &body)
     }
+}
+
+/// How a card looks, and where on its page it is.
+pub(crate) const CARD_STYLE: &str = "
+html, body { margin: 0; padding: 0; height: 100%; background: transparent; }
+body { box-sizing: border-box; padding: var(--space-3) var(--space-5);
+  display: flex; flex-direction: column; align-items: center;
+  justify-content: center; font-family: var(--font-ui); }
+.note { box-sizing: border-box; width: 420px; max-width: 100%; min-height: 0; padding: var(--space-3) var(--space-4);
+  display: flex; flex-direction: column; gap: var(--space-2);
+  background: var(--door-card); border-radius: var(--radius-md);
+  border: var(--border-hairline) solid var(--door-edge); color: var(--door-text);
+  font-size: var(--text-footnote); line-height: var(--leading-footnote); }
+.heading, .unlisted, .scroll, .kept, .acts { flex: none; }
+.heading { font-size: var(--text-callout); font-weight: var(--weight-medium);
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+.names { min-height: 0; overflow-y: auto; }
+.name { padding: var(--space-1) 0; white-space: pre-wrap; overflow-wrap: anywhere;
+  border-top: var(--border-hairline) solid var(--door-quiet); }
+.scroll { display: none; }
+.scrolls .scroll { display: block; }
+.kept { color: var(--door-text-quiet); }
+.acts { display: none; gap: var(--space-3); }
+.asks .acts { display: flex; }
+.act { flex: 1; display: flex; align-items: center; justify-content: center;
+  min-height: var(--space-10); border-radius: var(--btn-radius);
+  font-size: var(--text-callout); font-weight: var(--weight-medium); }
+.choose { background: var(--door-primary); color: var(--door-primary-text); }
+.cancel { background: var(--door-quiet); color: var(--door-quiet-text); }
+.on-choose .choose, .on-cancel .cancel { box-shadow: var(--door-focus); }
+";
+
+/// A card's page: `body`, in `styles`.
+pub(crate) fn page(theme: Theme, contrast: Contrast, styles: &[&str], body: &str) -> String {
+    format!(
+        "<html data-theme=\"{theme}\" data-contrast=\"{contrast}\"><head><style>{TOKENS_CSS}\n\
+         {styles}</style></head><body>{body}</body></html>",
+        theme = theme.attr(),
+        contrast = contrast.attr(),
+        styles = styles.concat(),
+    )
 }
 
 #[cfg(test)]

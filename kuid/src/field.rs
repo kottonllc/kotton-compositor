@@ -161,6 +161,12 @@ impl Field {
         }
     }
 
+    /// The same with `text` in it, and the caret after it.
+    pub(crate) fn holding(mut self, text: &str) -> Self {
+        self.insert(text);
+        self
+    }
+
     /// A field that draws a dot for each character.
     pub(crate) fn masked(label: impl Into<String>, max: usize) -> Self {
         Self {
@@ -403,6 +409,12 @@ impl Form {
 
     pub(crate) fn focus(&self) -> Focus {
         self.focus
+    }
+
+    /// Put the focus on `focus`, or nowhere until Tab.
+    pub(crate) fn focus_on(&mut self, focus: Focus) {
+        self.revision += 1;
+        self.set_focus(focus);
     }
 
     /// The field that has the focus: its number, and whether it is masked.

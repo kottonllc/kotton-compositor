@@ -57,6 +57,8 @@ mod door;
 #[cfg(feature = "kuid-desktop")]
 mod drawn;
 #[cfg(feature = "kuid-desktop")]
+mod drive;
+#[cfg(feature = "kuid-desktop")]
 mod field;
 #[cfg(any(feature = "kuid-desktop", test))]
 mod fonts;
@@ -68,6 +70,8 @@ mod mutation;
 mod outside;
 #[cfg(feature = "kuid-desktop")]
 mod pick;
+#[cfg(feature = "kuid-desktop")]
+mod settings;
 
 // ---------------------------------------------------------------------------
 // kuid has nothing to say on the user channel — 2026-08-27
@@ -399,6 +403,11 @@ enum BackgroundMsg {
         id: u64,
         answer: kotton_wire::kuid_ipc::OutsideAnswer,
     },
+    /// What the person did on the card `id` about a drive.
+    DriveCardAnswered {
+        id: u64,
+        answer: kotton_wire::DriveCardAnswer,
+    },
     /// The person closed the window. The last thing this process says.
     Quit,
 }
@@ -483,6 +492,9 @@ async fn forward_events(
             BackgroundMsg::Picked { id, picked } => picked.told(id),
             BackgroundMsg::OutsideAnswered { id, answer } => {
                 CompositorEvent::OutsideAnswered { id, answer }
+            }
+            BackgroundMsg::DriveCardAnswered { id, answer } => {
+                CompositorEvent::DriveCardAnswered { id, answer }
             }
             BackgroundMsg::Quit => CompositorEvent::QuitRequested,
         };
@@ -573,6 +585,21 @@ enum KuidEvent {
     OutsideStart {
         id: u64,
         path: kotton_wire::ipc::SecretText,
+    },
+    /// The daemon asks for a card about a drive, over the window `handle`. A name is not printed.
+    DriveCard {
+        id: u64,
+        handle: SurfaceHandle,
+        card: kotton_wire::DriveCard,
+    },
+    /// What the card `id` about a drive says from now.
+    DriveCardNow {
+        id: u64,
+        card: kotton_wire::DriveCard,
+    },
+    /// The daemon takes the card `id` about a drive down.
+    DriveCardWithdraw {
+        id: u64,
     },
     /// The dialog that was open has ended. Not the daemon's: the task that awaited it says so.
     PickEnded(pick::Picked),
@@ -704,17 +731,11 @@ async fn serve_surface_channel(
                 how: _,
             } => KuidEvent::Outside { id, handle, name },
             KuidRequest::OutsideStart { id, path } => KuidEvent::OutsideStart { id, path },
-            // This build draws no card about a drive, and says so.
-            KuidRequest::DriveCardRaise { .. }
-            | KuidRequest::DriveCardNow { .. }
-            | KuidRequest::DriveCardWithdraw { .. } => {
-                let message = "this compositor draws no card about a drive".to_owned();
-                let answer = FromCompositor::Response(KuidResponse::Error { message });
-                if out_tx.send(answer).is_err() {
-                    break Leaving::ChannelEnded;
-                }
-                continue;
+            KuidRequest::DriveCardRaise { id, handle, card } => {
+                KuidEvent::DriveCard { id, handle, card }
             }
+            KuidRequest::DriveCardNow { id, card } => KuidEvent::DriveCardNow { id, card },
+            KuidRequest::DriveCardWithdraw { id } => KuidEvent::DriveCardWithdraw { id },
         };
         {
             let mut q = queue.lock().unwrap();
@@ -15467,7 +15488,8 @@ fn typed_at_prompt(
     }
 }
 
-/// **What the window is asked of the input method while a prompt is up.**
+/// **What the window is asked of the input method while a prompt is up**, or a card with a field
+/// ([`note_ime`]).
 #[cfg(feature = "kuid-desktop")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PromptIme {
@@ -15685,6 +15707,18 @@ impl PromptLayer {
             _ => PromptIme::Off,
         }
     }
+}
+
+/// What to ask of the input method for the card `id`, whose document's corner is at `origin` in the
+/// window.
+#[cfg(feature = "kuid-desktop")]
+fn note_ime(note: &pick::Note, id: u64, origin: kurbo::Point) -> PromptIme {
+    note.caret()
+        .map_or(PromptIme::Off, |(x, y, w, h)| PromptIme::On {
+            prompt: id,
+            field: 0,
+            caret: kurbo::Rect::from_origin_size((origin.x + x, origin.y + y), (w, h)),
+        })
 }
 
 /// The name a prompt asks to have typed back.
@@ -17252,8 +17286,9 @@ impl KuidApp {
             .send(BackgroundMsg::PromptAnswered { id, answer });
     }
 
-    /// Lay out the prompt that is up and ask the input method for what it needs, before its
-    /// first frame: a person may type as soon as the prompt has come.
+    /// Lay out the prompt that is up, or the card about a drive with no prompt over it, and ask the
+    /// input method for what it needs, before its first frame: a person may type as soon as it has
+    /// come.
     fn ask_prompt_ime(&mut self) {
         let Some(wid) = self.desktop_window() else {
             return;
@@ -17261,12 +17296,18 @@ impl KuidApp {
         let (scale, now) = (self.desktop_scale(), self.clock());
         let (desk_w, desk_h) = self.desktop_size();
         let rect = prompt_rect_of(self.shown_layers(), desk_w, desk_h);
-        let Some(p) = self.prompt.as_mut() else {
-            return;
+        let (size, theme, contrast) = (viewport_of(rect, scale), self.theme, self.contrast);
+        let wanted = if let Some(p) = self.prompt.as_mut() {
+            p.lay_out(size, scale, theme, contrast, now);
+            p.ime(rect.origin())
+        } else {
+            let id = self.picking.as_ref().map_or(0, |p| p.id);
+            let Some((note, rect)) = self.note_placed() else {
+                return;
+            };
+            note.lay_out(size, scale, theme, contrast, now);
+            note_ime(note, id, rect.origin())
         };
-        let size = viewport_of(rect, scale);
-        p.lay_out(size, scale, self.theme, self.contrast, now);
-        let wanted = p.ime(rect.origin());
         if let Some(view) = self.inner.windows.get(&wid) {
             for request in ime_requests(self.prompt_ime, wanted) {
                 let _ = view.window.request_ime_update(request);
@@ -17298,10 +17339,15 @@ impl KuidApp {
     /// The prompt that was up has ended, however it ended: what is still arriving of what was
     /// typed at it is consumed ([`Typing`]), and the input method goes back to the desk as it
     /// last asked for it ([`hand_back_ime`]) if a field of its own still has the focus. When
-    /// another prompt has taken its place, that one asks for itself ([`Self::ask_prompt_ime`]).
+    /// another prompt has taken its place, that one asks for itself ([`Self::ask_prompt_ime`]), and
+    /// a card about a drive that was under it asks again. The end of such a card is the same.
     fn release_prompt_ime(&mut self) {
         self.typing.prompt_ended();
         self.prompt_ime = None;
+        if self.prompt.is_none() && self.has_a_drive_card() {
+            self.ask_prompt_ime();
+            return;
+        }
         let mut wish = ImeWish::default();
         let wid = self.desktop_window();
         if self.prompt.is_none() {
@@ -18137,6 +18183,15 @@ impl KuidApp {
         let now = self.clock();
         // A wheel step says no place: it is where the pointer was last.
         let mut pointer = self.desktop_pointer;
+        // Only a card about a drive is typed on.
+        let typed = self
+            .has_a_drive_card()
+            .then(|| typed_at_prompt(event, self.modifiers));
+        let typed = typed.flatten();
+        let takes_text = |p: &pick::Picking| p.note.as_ref().is_some_and(pick::Note::takes_text);
+        let pastes =
+            typed == Some(PromptKey::Paste) && self.picking.as_ref().is_some_and(takes_text);
+        let pasted = pastes.then(|| self.clipboard.read()).flatten();
         let Some((note, rect)) = self.note_placed() else {
             return false;
         };
@@ -18168,6 +18223,13 @@ impl KuidApp {
                 }
             }
             WindowEvent::PointerButton { .. } => {}
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) if typed.is_some() => {
+                let repeat =
+                    matches!(event, WindowEvent::KeyboardInput { event: ke, .. } if ke.repeat);
+                if let Some(key) = &typed {
+                    note.typed(key, pasted.map(Held::from), repeat, now);
+                }
+            }
             WindowEvent::KeyboardInput { event: ke, .. } => {
                 if ke.state == ElementState::Pressed {
                     act = note.key(&ke.logical_key, ke.repeat, now);
@@ -18176,7 +18238,11 @@ impl KuidApp {
             WindowEvent::Ime(ime) if !matches!(ime, Ime::Enabled | Ime::Disabled) => {}
             _ => return false,
         }
+        let said = note.drive_said();
         self.desktop_pointer = pointer;
+        if let Some(answer) = said {
+            self.answer_drive_card(answer);
+        }
         match act {
             Some(pick::Act::Choose) => self.do_what_the_card_asks(),
             Some(pick::Act::Cancel) => {
@@ -18206,6 +18272,12 @@ impl KuidApp {
         }
     }
 
+    /// Whether the card there is is about a drive.
+    fn has_a_drive_card(&self) -> bool {
+        let note = self.picking.as_ref().and_then(|p| p.note.as_ref());
+        note.is_some_and(pick::Note::is_drive)
+    }
+
     /// The card there is, and where it is drawn.
     fn note_placed(&mut self) -> Option<(&mut pick::Note, kurbo::Rect)> {
         let desk = self.desktop_size();
@@ -18217,8 +18289,8 @@ impl KuidApp {
     }
 
     /// The window that asked may be gone or minimised, and its card with it. Of copies the daemon is
-    /// told what it is told of "Cancel", and of a file to open that the card was not shown. One whose
-    /// dialog is open is answered when that ends.
+    /// told what it is told of "Cancel", and of a file to open or a drive that the card was not shown.
+    /// One whose dialog is open is answered when that ends.
     fn end_a_card_with_no_window(&mut self) {
         let asks = |p: &pick::Picking| p.note.as_ref().is_some_and(pick::Note::asks);
         if self.picking.as_ref().is_some_and(asks) && self.note_placed().is_none() {
@@ -19058,6 +19130,7 @@ impl KuidApp {
             let mut note_rect = None;
             let mut note_animating = false;
             let note = self.picking.as_mut();
+            let note_id = note.as_ref().map_or(0, |p| p.id);
             if let Some((note, rect)) = note.and_then(|p| place_note(p, layers, self.desktop, desk))
             {
                 if draw_note(note, rect, gpu, scale, theme, contrast, now) {
@@ -19065,6 +19138,13 @@ impl KuidApp {
                 }
                 note_rect = Some(rect);
                 note_animating = note.doc.as_ref().is_some_and(|d| d.inner().is_animating());
+                if self.prompt.is_none() && note.is_drive() {
+                    let wanted = note_ime(note, note_id, rect.origin());
+                    for request in ime_requests(self.prompt_ime, wanted) {
+                        let _ = view.window.request_ime_update(request);
+                    }
+                    self.prompt_ime = Some(wanted);
+                }
             }
             // Anything still animating — in the shell or in any composited guest —
             // keeps the paced frame loop alive. A minimised guest is not painted, so its
@@ -19654,6 +19734,11 @@ impl KuidApp {
                 }
                 self.shell_ime.hold();
                 self.typing.swallow_held();
+                if self.has_a_drive_card() && self.prompt.is_none() {
+                    // Text still being composed for the card is not the prompt's.
+                    self.typing.prompt_ended();
+                    self.prompt_ime = None;
+                }
                 if let Some(note) = self.picking.as_mut().and_then(|p| p.note.as_mut()) {
                     note.covered();
                 }
@@ -19686,6 +19771,13 @@ impl KuidApp {
             KuidEvent::PickEnded(picked) => self.end_pick(picked),
             KuidEvent::Outside { id, handle, name } => self.ask_to_open_outside(id, handle, &name),
             KuidEvent::OutsideStart { id, path } => self.open_outside(id, path),
+            KuidEvent::DriveCard { id, handle, card } => self.raise_drive_card(id, handle, card),
+            KuidEvent::DriveCardNow { id, card } => self.drive_card_is_now(id, card),
+            KuidEvent::DriveCardWithdraw { id } => {
+                if self.has_a_drive_card() && self.picking.as_ref().is_some_and(|p| p.id == id) {
+                    self.take_the_card_down();
+                }
+            }
             KuidEvent::Leave(why) => leave(self, event_loop, why),
         }
     }
@@ -19730,16 +19822,70 @@ impl KuidApp {
     ) {
         // Whatever was chosen on an earlier card of this id was not chosen on this one.
         self.chosen.forget_one(id);
-        let minimised = |l: &CompositedLayer| l.handle == handle && l.minimised;
-        if self.picking.is_some()
-            || !self.has_surface(handle)
-            || self.shown_layers().iter().any(minimised)
-        {
+        if !self.has_room_for_a_card(handle) {
             self.answer_outside(id, kotton_wire::kuid_ipc::OutsideAnswer::NotShown);
             return;
         }
         let note = Some(pick::Note::outside(name, self.name_of(handle)));
         self.put_up(pick::Picking { id, handle, note });
+    }
+
+    /// The daemon asks for a card about a drive. Nothing is drawn, and the answer is that nothing was
+    /// shown, where [`Self::ask_to_open_outside`] would draw nothing.
+    fn raise_drive_card(&mut self, id: u64, handle: SurfaceHandle, card: kotton_wire::DriveCard) {
+        if !self.has_room_for_a_card(handle) {
+            self.tell_drive_card(id, kotton_wire::DriveCardAnswer::NotShown);
+            return;
+        }
+        let note = Some(pick::Note::drive(card));
+        self.put_up(pick::Picking { id, handle, note });
+        self.shell_ime.hold();
+        self.ask_prompt_ime();
+    }
+
+    /// The daemon says what the card `id` about a drive says from now. For one no longer up it is
+    /// nothing.
+    fn drive_card_is_now(&mut self, id: u64, card: kotton_wire::DriveCard) {
+        let up = self.picking.as_mut().filter(|p| p.id == id);
+        let Some(note) = up.and_then(|p| p.note.as_mut()) else {
+            return;
+        };
+        note.drive_is_now(card);
+        let said = note.drive_said();
+        if let Some(answer) = said {
+            self.answer_drive_card(answer);
+        }
+        self.request_desktop_redraw();
+    }
+
+    /// Tell the daemon what the person did on the card about a drive that is up. It stays up for a
+    /// name, and is gone for anything else.
+    fn answer_drive_card(&mut self, answer: kotton_wire::DriveCardAnswer) {
+        let id = match answer {
+            kotton_wire::DriveCardAnswer::Named(_) => self.picking.as_ref().map(|p| p.id),
+            _ => self.take_the_card_down(),
+        };
+        if let Some(id) = id {
+            self.tell_drive_card(id, answer);
+        }
+    }
+
+    /// The line in the log says that there was a name, and not which.
+    fn tell_drive_card(&self, id: u64, answer: kotton_wire::DriveCardAnswer) {
+        let named = matches!(answer, kotton_wire::DriveCardAnswer::Named(_));
+        tracing::info!(id, named, "kuid: a card about a drive was answered");
+        let _ = self
+            .background_tx
+            .send(BackgroundMsg::DriveCardAnswered { id, answer });
+    }
+
+    /// Whether a card can be put up over the surface `handle`: it is there and not minimised, and no
+    /// other card or dialog is up.
+    fn has_room_for_a_card(&self, handle: SurfaceHandle) -> bool {
+        let minimised = |l: &CompositedLayer| l.handle == handle && l.minimised;
+        self.picking.is_none()
+            && self.has_surface(handle)
+            && !self.shown_layers().iter().any(minimised)
     }
 
     /// Whether the desk has the surface `handle`, or is it.
@@ -19837,10 +19983,13 @@ impl KuidApp {
     }
 
     /// The card ends before the person said yes on it. `answer` is what is said of a file to open in
-    /// another program; of copies it is always that nothing was picked.
+    /// another program; of copies it is always that nothing was picked, and of a drive that the card
+    /// was not shown.
     fn end_card(&mut self, answer: kotton_wire::kuid_ipc::OutsideAnswer) {
         let note = self.picking.as_ref().and_then(|p| p.note.as_ref());
-        if !note.is_some_and(pick::Note::is_outside) {
+        if self.has_a_drive_card() {
+            self.answer_drive_card(kotton_wire::DriveCardAnswer::NotShown);
+        } else if !note.is_some_and(pick::Note::is_outside) {
             self.end_pick(pick::Picked::of(Some(Vec::new())));
         } else if let Some(id) = self.take_the_card_down() {
             self.answer_outside(id, answer);
@@ -19851,8 +20000,12 @@ impl KuidApp {
     /// the app's.
     fn take_the_card_down(&mut self) -> Option<u64> {
         let p = self.picking.take()?;
-        if p.note.is_some() {
+        if let Some(note) = &p.note {
             self.typing.swallow_held();
+            // A prompt over it has the input method, and hands it back when it ends.
+            if note.is_drive() && self.prompt.is_none() {
+                self.release_prompt_ime();
+            }
         }
         self.request_desktop_redraw();
         Some(p.id)
@@ -31828,67 +31981,70 @@ mod a_pick_in_the_app {
         }
     }
 
+    /// How much the app heard since this was asked last.
+    fn heard(picks: &mut Picks) -> usize {
+        std::iter::from_fn(|| picks.desk.said.try_recv().ok())
+            .filter(|said| matches!(said, BackgroundMsg::Input { .. }))
+            .count()
+    }
+    /// Everything a person can do on the card at what `selector` finds, beside it, and by the keys.
+    fn everything(picks: &mut Picks, selector: &str) {
+        use winit::event::{Ime, MouseScrollDelta, PointerSource, TouchPhase};
+        use winit::keyboard::ModifiersState;
+        let content = picks.desk.app.composited[0].content_rect();
+        let card = picks.on_the_card(selector);
+        let beside = (content.x0 + 40.0, content.center().y);
+        let title_bar = (content.x0 + 80.0, content.y0 - 10.0);
+        for at in [card, beside, title_bar, (5.0, 5.0)] {
+            for button in [MouseButton::Left, MouseButton::Right] {
+                for state in [ElementState::Pressed, ElementState::Released] {
+                    picks.desk.event(WindowEvent::PointerMoved {
+                        device_id: None,
+                        position: (at.0 + 1.0, at.1).into(),
+                        primary: true,
+                        source: PointerSource::Mouse,
+                    });
+                    picks.desk.event(WindowEvent::PointerButton {
+                        device_id: None,
+                        state,
+                        position: at.into(),
+                        primary: true,
+                        button: ButtonSource::Mouse(button),
+                    });
+                }
+            }
+            picks.desk.event(WindowEvent::MouseWheel {
+                device_id: None,
+                delta: MouseScrollDelta::LineDelta(0.0, -3.0),
+                phase: TouchPhase::Moved,
+            });
+        }
+        picks.strikes(KeyCode::KeyS);
+        picks.strikes(KeyCode::Enter);
+        let ime = Ime::Preedit("sa".to_owned(), None);
+        picks.desk.event(WindowEvent::Ime(ime));
+        picks
+            .desk
+            .event(WindowEvent::Ime(Ime::Commit("sam".to_owned())));
+        picks.desk.app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        picks.strikes(KeyCode::KeyV);
+        picks.desk.app.modifiers = ModifiersState::empty();
+    }
+    fn right(picks: &mut Picks, (x, y): (f64, f64)) {
+        picks.desk.event(WindowEvent::PointerButton {
+            device_id: None,
+            state: ElementState::Pressed,
+            position: (x, y).into(),
+            primary: true,
+            button: ButtonSource::Mouse(MouseButton::Right),
+        });
+    }
+
     /// **No app hears anything while the card is up**: not of the pointer, on the card or beside
     /// it, nor of the keys, an input method or a paste, before the dialog opens or while it is
     /// open. What was held down as the card came ends with it.
     #[test]
     fn the_app_behind_the_card_hears_nothing_of_it() {
-        use winit::event::{Ime, MouseScrollDelta, PointerSource, TouchPhase};
-        use winit::keyboard::ModifiersState;
-        fn heard(picks: &mut Picks) -> usize {
-            std::iter::from_fn(|| picks.desk.said.try_recv().ok())
-                .filter(|said| matches!(said, BackgroundMsg::Input { .. }))
-                .count()
-        }
-        fn everything(picks: &mut Picks) {
-            let content = picks.desk.app.composited[0].content_rect();
-            let card = picks.on_the_card(".heading");
-            let beside = (content.x0 + 40.0, content.center().y);
-            let title_bar = (content.x0 + 80.0, content.y0 - 10.0);
-            for at in [card, beside, title_bar, (5.0, 5.0)] {
-                for button in [MouseButton::Left, MouseButton::Right] {
-                    for state in [ElementState::Pressed, ElementState::Released] {
-                        picks.desk.event(WindowEvent::PointerMoved {
-                            device_id: None,
-                            position: (at.0 + 1.0, at.1).into(),
-                            primary: true,
-                            source: PointerSource::Mouse,
-                        });
-                        picks.desk.event(WindowEvent::PointerButton {
-                            device_id: None,
-                            state,
-                            position: at.into(),
-                            primary: true,
-                            button: ButtonSource::Mouse(button),
-                        });
-                    }
-                }
-                picks.desk.event(WindowEvent::MouseWheel {
-                    device_id: None,
-                    delta: MouseScrollDelta::LineDelta(0.0, -3.0),
-                    phase: TouchPhase::Moved,
-                });
-            }
-            picks.strikes(KeyCode::KeyS);
-            picks.strikes(KeyCode::Enter);
-            let ime = Ime::Preedit("sa".to_owned(), None);
-            picks.desk.event(WindowEvent::Ime(ime));
-            picks
-                .desk
-                .event(WindowEvent::Ime(Ime::Commit("sam".to_owned())));
-            picks.desk.app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
-            picks.strikes(KeyCode::KeyV);
-            picks.desk.app.modifiers = ModifiersState::empty();
-        }
-        fn right(picks: &mut Picks, (x, y): (f64, f64)) {
-            picks.desk.event(WindowEvent::PointerButton {
-                device_id: None,
-                state: ElementState::Pressed,
-                position: (x, y).into(),
-                primary: true,
-                button: ButtonSource::Mouse(MouseButton::Right),
-            });
-        }
         let mut picks = Picks::new();
         let content = picks.desk.app.composited[0].content_rect();
         let middle = (content.center().x, content.y0 + 60.0);
@@ -31922,11 +32078,11 @@ mod a_pick_in_the_app {
             .desk
             .key(KeyCode::Escape, ElementState::Released, false);
         let window = picks.desk.app.composited[0].rect;
-        everything(&mut picks);
+        everything(&mut picks, ".heading");
         assert_eq!(heard(&mut picks), 0);
         picks.clicks(".choose");
         assert_eq!(picks.opened(), 1);
-        everything(&mut picks);
+        everything(&mut picks, ".heading");
         assert_eq!(heard(&mut picks), 0);
         assert_eq!(picks.desk.app.composited[0].rect, window, "it did not move");
         picks.ends(Some(Vec::new()));
@@ -32386,6 +32542,538 @@ mod a_pick_in_the_app {
         assert!(!printed.contains("letter") && !printed.contains("5f/"));
     }
 
+    use kotton_wire::{DriveCard, DriveCardAnswer, DriveNameRefusal};
+
+    const NEW: DriveCard = DriveCard::New { refused: None };
+
+    fn one(name: &str, space_used: Option<u64>, refused: Option<DriveNameRefusal>) -> DriveCard {
+        DriveCard::OneComputer {
+            name: SecretText::new(name),
+            space_used,
+            refused,
+        }
+    }
+
+    /// A clipboard with this on it.
+    struct Copied(&'static str);
+    impl ClipboardBridge for Copied {
+        fn read(&self) -> Option<String> {
+            Some(self.0.to_owned())
+        }
+    }
+
+    impl Picks {
+        fn asks_for_a_drive_card(&mut self, id: u64, card: DriveCard) {
+            let handle = self.window;
+            let raise = KuidEvent::DriveCard { id, handle, card };
+            self.desk.app.handle_kuid_event(raise, &self.desk.events);
+        }
+
+        fn drive_card_is_now(&mut self, id: u64, card: DriveCard) {
+            let now = KuidEvent::DriveCardNow { id, card };
+            self.desk.app.handle_kuid_event(now, &self.desk.events);
+        }
+
+        fn drive_card_goes(&mut self, id: u64) {
+            let withdraw = KuidEvent::DriveCardWithdraw { id };
+            self.desk.app.handle_kuid_event(withdraw, &self.desk.events);
+        }
+
+        /// The card is up and has settled.
+        fn has_a_drive_card(&mut self, id: u64, card: DriveCard) {
+            self.asks_for_a_drive_card(id, card);
+            self.on_the_card("[role=dialog]");
+            self.settles();
+        }
+
+        /// Text is committed by an input method, which says first that it began.
+        fn types(&mut self, text: &str) {
+            use winit::event::Ime;
+            self.desk.event(WindowEvent::Ime(Ime::Enabled));
+            let typed = Ime::Commit(text.to_owned());
+            self.desk.event(WindowEvent::Ime(typed));
+        }
+
+        /// What `selector` finds on the card as it is drawn now, as text.
+        fn reads(&mut self, selector: &str) -> Vec<String> {
+            self.on_the_card("[role=dialog]");
+            let note = self.desk.app.picking.as_ref().unwrap().note.as_ref();
+            let doc = note.unwrap().doc.as_ref().unwrap().inner();
+            let found = doc.query_selector_all(selector).unwrap();
+            let read = |id: &blitz_dom::NodeId| doc.get_node(*id).unwrap().text_content();
+            found.iter().map(read).collect()
+        }
+
+        /// What the daemon is told next of a card about a drive, past what an app hears of its
+        /// window.
+        fn told(&mut self) -> Option<(u64, DriveCardAnswer)> {
+            std::iter::from_fn(|| self.desk.said.try_recv().ok()).find_map(|said| match said {
+                BackgroundMsg::DriveCardAnswered { id, answer } => Some((id, answer)),
+                _ => None,
+            })
+        }
+    }
+
+    fn named(id: u64, name: &str) -> Option<(u64, DriveCardAnswer)> {
+        Some((id, DriveCardAnswer::Named(SecretText::new(name))))
+    }
+
+    const fn closed(id: u64) -> Option<(u64, DriveCardAnswer)> {
+        Some((id, DriveCardAnswer::Closed))
+    }
+
+    const fn not_shown(id: u64) -> Option<(u64, DriveCardAnswer)> {
+        Some((id, DriveCardAnswer::NotShown))
+    }
+
+    /// **Make drive sends the name once there is one and the card has settled**, once, and the card
+    /// stays until the daemon takes it down.
+    #[test]
+    fn make_drive_waits_for_a_name_and_for_the_card_to_settle() {
+        let mut picks = Picks::new();
+        picks.asks_for_a_drive_card(1, NEW);
+        picks.clicks(".choose");
+        assert_eq!(picks.told(), None, "there is no name");
+        picks.types("  ");
+        picks.clicks(".choose");
+        assert_eq!(picks.told(), None, "nor is one of spaces");
+        assert_eq!(picks.reads(".shut"), ["Make drive"]);
+        picks.drive_card_goes(1);
+
+        // Typing need not wait.
+        picks.asks_for_a_drive_card(2, NEW);
+        picks.types("Letters");
+        assert_eq!(picks.reads(".typed"), ["Letters"]);
+        assert!(picks.reads(".shut").is_empty());
+        let make = picks.on_the_card(".choose");
+        for shown_for in [0, 400] {
+            picks.desk.app.note_was_shown();
+            picks.waits(shown_for);
+            picks.left(ElementState::Pressed, make);
+            picks.left(ElementState::Released, make);
+            picks.strikes(KeyCode::Enter);
+            assert_eq!(picks.told(), None, "it was shown just now");
+        }
+        picks.waits(100);
+        picks.left(ElementState::Pressed, make);
+        assert_eq!(picks.told(), None, "the button is down");
+        picks.left(ElementState::Released, make);
+        assert_eq!(picks.told(), named(2, "Letters"));
+        assert!(picks.note().is_some(), "it stays until it is told");
+        picks.clicks(".choose");
+        assert_eq!(picks.told(), None, "the name is on its way");
+        picks.drive_card_goes(9);
+        assert!(picks.note().is_some(), "that is another card's");
+        picks.drive_card_goes(2);
+        assert_eq!((picks.note(), picks.told()), (None, None));
+        picks.drive_card_is_now(2, NEW);
+        assert_eq!((picks.note(), picks.told()), (None, None));
+    }
+
+    #[test]
+    fn enter_in_the_field_is_make_drive() {
+        let mut picks = Picks::new();
+        picks.has_a_drive_card(1, NEW);
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.told(), None, "there is no name");
+        picks.strikes(KeyCode::KeyX);
+        picks.strikes(KeyCode::Space);
+        picks.strikes(KeyCode::KeyX);
+        picks.desk.key(KeyCode::Enter, ElementState::Pressed, true);
+        assert_eq!(picks.told(), None, "it was held down");
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.told(), named(1, "x x"));
+        picks.drive_card_goes(1);
+        // The field, Cancel, Make drive, and round again.
+        picks.has_a_drive_card(2, NEW);
+        picks.types("Study");
+        picks.strikes(KeyCode::Tab);
+        picks.strikes(KeyCode::Tab);
+        picks.strikes(KeyCode::Space);
+        assert_eq!(picks.told(), named(2, "Study"));
+        picks.strikes(KeyCode::Tab);
+        picks.strikes(KeyCode::Tab);
+        picks.strikes(KeyCode::Space);
+        assert_eq!((picks.told(), picks.note()), (closed(2), None));
+    }
+
+    /// **A refusal is said in words, and what was typed stays**, to be changed and sent again.
+    #[test]
+    fn a_refused_name_is_said_under_the_field_and_what_was_typed_stays() {
+        use DriveNameRefusal::{Failed, NotUsable, Taken, TooLong};
+        let mut picks = Picks::new();
+        picks.has_a_drive_card(1, NEW);
+        let typed = " My   things";
+        picks.types(typed);
+        for (why, says) in [
+            (Taken, "You already have a drive called “My things”."),
+            (TooLong, "That name is too long."),
+            (NotUsable, "That name can't be used."),
+            (Failed, "The drive could not be made."),
+        ] {
+            picks.strikes(KeyCode::Enter);
+            assert_eq!(picks.told(), named(1, typed));
+            picks.drive_card_is_now(1, DriveCard::New { refused: Some(why) });
+            assert_eq!(picks.reads(".refused"), [says]);
+            assert_eq!(picks.reads(".typed"), [typed]);
+            let field = picks.on_the_card(".well");
+            assert!(picks.on_the_card(".refused").1 > field.1);
+        }
+        picks.types("!");
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.told(), named(1, " My   things!"));
+
+        picks.drive_card_goes(1);
+        picks.has_a_drive_card(2, one("Letters", None, None));
+        picks.clicks(".title");
+        picks.types("!");
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.told(), named(2, "Letters!"));
+        picks.drive_card_is_now(2, one("Letters", None, Some(Failed)));
+        assert_eq!(picks.reads(".refused"), ["The name could not be changed."]);
+        assert_eq!(picks.reads(".typed"), ["Letters!"]);
+    }
+
+    /// **A name is typed as the Welcome's is**: composed text is drawn and typed once it is committed,
+    /// the caret is where the input method is told, and a paste goes in at it.
+    #[test]
+    fn a_name_is_typed_with_an_input_method() {
+        use winit::event::Ime;
+        use winit::keyboard::ModifiersState;
+        let mut picks = Picks::new();
+        picks.asks_for_a_drive_card(3, NEW);
+        let held = |picks: &Picks| picks.desk.app.shell_ime.update(|_| ()).held;
+        let on = |picks: &Picks| {
+            let asked = picks.desk.app.prompt_ime;
+            matches!(
+                asked,
+                Some(PromptIme::On {
+                    prompt: 3,
+                    field: 0,
+                    ..
+                })
+            )
+        };
+        assert!(held(&picks) && on(&picks), "before a frame is drawn");
+        let composing = Ime::Preedit("ni".to_owned(), Some((2, 2)));
+        picks.desk.event(WindowEvent::Ime(composing));
+        assert_eq!(picks.reads(".composing"), ["ni"]);
+        assert!(picks.reads(".typed").is_empty());
+        picks.types("你");
+        assert!(picks.reads(".composing").is_empty());
+        picks.desk.app.clipboard = Box::new(Copied("\n家"));
+        picks.desk.app.modifiers = ModifiersState::CONTROL;
+        picks.strikes(KeyCode::KeyV);
+        picks.desk.app.modifiers = ModifiersState::empty();
+        assert_eq!(picks.reads(".typed"), ["你家"]);
+
+        // A question over it has the input method, and the card has it again after.
+        let composing = Ime::Preedit("ni".to_owned(), None);
+        picks.desk.event(WindowEvent::Ime(composing));
+        let prompt = kotton_wire::PlatformPrompt::NoDesk;
+        let ask = KuidEvent::Prompt { id: 3, prompt };
+        picks.desk.app.handle_kuid_event(ask, &picks.desk.events);
+        assert!(held(&picks) && !on(&picks));
+        let withdraw = KuidEvent::PromptWithdraw { id: 3 };
+        let app = &mut picks.desk.app;
+        app.handle_kuid_event(withdraw, &picks.desk.events);
+        assert!(held(&picks) && on(&picks));
+        assert!(picks.reads(".composing").is_empty());
+        assert_eq!(picks.reads(".typed"), ["你家"]);
+        picks.clicks(".cancel");
+        assert!(!held(&picks) && picks.desk.app.prompt_ime.is_none());
+
+        // The other card has it only while its title is a field.
+        picks.has_a_drive_card(3, one("Letters", None, None));
+        assert!(held(&picks) && !on(&picks));
+    }
+
+    /// **The title is the field a drive is renamed in.** Enter sends the name, and so do a click
+    /// elsewhere on the card and Done, which closes the card once the name is taken. A name that is
+    /// empty or as it was is not sent.
+    #[test]
+    fn the_title_is_renamed_in_place() {
+        use DriveNameRefusal::Taken;
+        let mut picks = Picks::new();
+        let sheet = |name| one(name, Some(5), None);
+        picks.has_a_drive_card(1, one("Letters", None, None));
+        picks.types("x");
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(
+            picks.reads(".title"),
+            ["Letters"],
+            "Enter is on nothing yet"
+        );
+        // By the keyboard, and the caret is at the end.
+        picks.strikes(KeyCode::Tab);
+        picks.strikes(KeyCode::Enter);
+        assert!(picks.reads(".title").is_empty());
+        assert_eq!(picks.reads(".naming .typed"), ["Letters"]);
+        picks.types("  two");
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.told(), named(1, "Letters  two"));
+        // Its space is measured meanwhile, which answers nothing.
+        picks.drive_card_is_now(1, sheet("Letters"));
+        assert_eq!(picks.reads(".naming .typed"), ["Letters  two"]);
+        assert_eq!(picks.reads(".space"), ["5 bytes"]);
+        picks.drive_card_is_now(1, sheet("Letters two"));
+        assert_eq!(picks.reads(".title"), ["Letters two"]);
+
+        // A click elsewhere on the card, and not one beside it.
+        picks.clicks(".title");
+        picks.types("!");
+        let beside = (5.0, 300.0);
+        picks.left(ElementState::Pressed, beside);
+        picks.left(ElementState::Released, beside);
+        assert_eq!(picks.told(), None);
+        picks.clicks(".space");
+        assert_eq!(picks.told(), named(1, "Letters two!"));
+        picks.drive_card_is_now(1, one("Letters two", Some(5), Some(Taken)));
+        assert_eq!(picks.reads(".naming .typed"), ["Letters two!"]);
+        picks.types("!");
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.told(), named(1, "Letters two!!"));
+        picks.drive_card_is_now(1, sheet("Letters two!!"));
+
+        // Emptied, or as it was.
+        picks.clicks(".title");
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.reads(".title"), ["Letters two!!"]);
+        picks.clicks(".title");
+        for _ in 0.."Letters two!!".len() {
+            picks.strikes(KeyCode::Backspace);
+        }
+        assert!(picks.reads(".typed").is_empty());
+        picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.reads(".title"), ["Letters two!!"]);
+        assert_eq!(picks.told(), None);
+
+        // Done sends the name first, stays where it is refused, and closes where it is taken.
+        picks.clicks(".title");
+        picks.types("?");
+        picks.clicks(".done");
+        assert_eq!(picks.told(), named(1, "Letters two!!?"));
+        picks.drive_card_is_now(1, one("Letters two!!", Some(5), Some(Taken)));
+        assert_eq!(picks.told(), None);
+        assert_eq!(picks.reads(".refused").len(), 1);
+        picks.clicks(".done");
+        assert_eq!(picks.told(), named(1, "Letters two!!?"));
+        picks.drive_card_is_now(1, sheet("Letters two!!?"));
+        assert_eq!((picks.told(), picks.note()), (closed(1), None));
+    }
+
+    /// **Escape leaves the name as it was, and the next one closes the card.** One that is held down
+    /// is one. Cancel, Done and Escape need not wait for the card to settle.
+    #[test]
+    fn escape_leaves_the_name_and_then_closes_the_card() {
+        let mut picks = Picks::new();
+        picks.has_a_drive_card(1, one("Letters", None, None));
+        picks.clicks(".title");
+        picks.types("!");
+        picks
+            .desk
+            .key(KeyCode::Escape, ElementState::Pressed, false);
+        picks.desk.key(KeyCode::Escape, ElementState::Pressed, true);
+        picks
+            .desk
+            .key(KeyCode::Escape, ElementState::Released, false);
+        assert_eq!(picks.reads(".title"), ["Letters"]);
+        assert_eq!(picks.told(), None);
+        picks.strikes(KeyCode::Escape);
+        assert_eq!((picks.told(), picks.note()), (closed(1), None));
+
+        for (card, close) in [(NEW, ".cancel"), (one("Letters", None, None), ".done")] {
+            picks.asks_for_a_drive_card(2, card.clone());
+            picks.strikes(KeyCode::Escape);
+            assert_eq!((picks.told(), picks.note()), (closed(2), None));
+            picks.asks_for_a_drive_card(3, card);
+            let close = picks.on_the_card(close);
+            picks.left(ElementState::Pressed, close);
+            picks.left(ElementState::Released, close);
+            assert_eq!((picks.told(), picks.note()), (closed(3), None));
+        }
+    }
+
+    #[test]
+    fn the_app_behind_a_drive_card_hears_nothing_of_it() {
+        let mut picks = Picks::new();
+        let content = picks.desk.app.composited[0].content_rect();
+        let middle = (content.center().x, content.y0 + 60.0);
+        picks.left(ElementState::Pressed, middle);
+        picks.left(ElementState::Released, middle);
+        assert!(heard(&mut picks) > 0);
+        for (card, on) in [
+            (NEW, ".well"),
+            (NEW, ".heading"),
+            (one("Letters", None, None), ".what"),
+            (one("Letters", None, None), ".title"),
+        ] {
+            // What is down as the card comes ends with it.
+            picks.desk.app.typing.down.insert(KeyCode::Escape.into());
+            picks.asks_for_a_drive_card(1, card);
+            let window = picks.desk.app.composited[0].rect;
+            for _ in ["as it comes", "settled"] {
+                everything(&mut picks, on);
+                picks.settles();
+            }
+            picks.desk.key(KeyCode::Escape, ElementState::Pressed, true);
+            assert_eq!(heard(&mut picks), 0, "{on}");
+            assert!(picks.note().is_some());
+            assert_eq!(picks.desk.app.composited[0].rect, window);
+            picks
+                .desk
+                .key(KeyCode::Escape, ElementState::Released, false);
+            picks.drive_card_goes(1);
+            assert_eq!(heard(&mut picks), 0, "{on}");
+        }
+        picks.left(ElementState::Pressed, middle);
+        picks.left(ElementState::Released, middle);
+        assert!(heard(&mut picks) > 0, "the card is gone");
+    }
+
+    /// **The release of the key that ends a card is the card's too**, whether the key closed it or
+    /// the daemon took it down while the key was held.
+    #[test]
+    fn the_key_that_closes_a_drive_card_is_not_released_into_the_app() {
+        let mut picks = Picks::new();
+        // The app has the keyboard.
+        let content = picks.desk.app.composited[0].content_rect();
+        let middle = (content.center().x, content.y0 + 60.0);
+        picks.left(ElementState::Pressed, middle);
+        picks.left(ElementState::Released, middle);
+        heard(&mut picks);
+
+        let sheet = || one("Letters", None, None);
+        for (card, tabs, key) in [
+            (NEW, 0, KeyCode::Escape),
+            (NEW, 1, KeyCode::Space),
+            (NEW, 1, KeyCode::Enter),
+            (sheet(), 0, KeyCode::Escape),
+            (sheet(), 3, KeyCode::Space),
+            (sheet(), 3, KeyCode::Enter),
+        ] {
+            picks.has_a_drive_card(1, card);
+            for _ in 0..tabs {
+                picks.strikes(KeyCode::Tab);
+            }
+            picks.desk.key(key, ElementState::Pressed, false);
+            assert_eq!(
+                (picks.told(), picks.note()),
+                (closed(1), None),
+                "{key:?} after {tabs}"
+            );
+            picks.desk.key(key, ElementState::Pressed, true);
+            picks.desk.key(key, ElementState::Released, false);
+            assert_eq!(heard(&mut picks), 0, "{key:?}");
+        }
+        // Make drive by Enter, and by Space on its button.
+        for (tabs, key) in [(0, KeyCode::Enter), (2, KeyCode::Space)] {
+            picks.has_a_drive_card(2, NEW);
+            picks.types("Letters");
+            for _ in 0..tabs {
+                picks.strikes(KeyCode::Tab);
+            }
+            picks.desk.key(key, ElementState::Pressed, false);
+            assert_eq!(picks.told(), named(2, "Letters"));
+            picks.drive_card_goes(2);
+            assert_eq!(picks.note(), None);
+            picks.desk.key(key, ElementState::Pressed, true);
+            picks.desk.key(key, ElementState::Released, false);
+            assert_eq!(heard(&mut picks), 0, "{key:?}");
+        }
+        picks.strikes(KeyCode::Enter);
+        assert!(heard(&mut picks) > 0, "the next key is the app's");
+    }
+
+    #[test]
+    fn a_drive_card_is_not_raised_over_another_card() {
+        let mut picks = Picks::new();
+        picks.asks_outside(1);
+        picks.asks_for_a_drive_card(2, NEW);
+        assert_eq!(picks.told(), not_shown(2));
+        picks.drive_card_is_now(1, NEW);
+        picks.drive_card_goes(1);
+        assert_eq!(
+            picks.reads(".heading").len(),
+            1,
+            "it is no card about a drive"
+        );
+        picks.clicks(".cancel");
+        picks.raise(3, ComputerPick::Files, None);
+        picks.asks_for_a_drive_card(4, NEW);
+        assert_eq!(picks.told(), not_shown(4));
+        picks.ends(Some(Vec::new()));
+
+        picks.asks_for_a_drive_card(5, NEW);
+        picks.types("Letters");
+        picks.asks_for_a_drive_card(6, one("Study", None, None));
+        assert_eq!(picks.told(), not_shown(6));
+        assert_eq!(picks.reads(".typed"), ["Letters"], "the first goes on");
+        picks.asks_outside(7);
+        assert_eq!(picks.said(), answered(7, "NotShown"));
+        picks.raise(8, ComputerPick::Files, None);
+        assert_eq!(picks.said(), picked(8, false, &[], 0));
+        picks.clicks(".cancel");
+        assert_eq!(picks.told(), closed(5));
+
+        picks.window = SurfaceHandle::mint();
+        picks.asks_for_a_drive_card(9, NEW);
+        assert_eq!((picks.told(), picks.note()), (not_shown(9), None));
+    }
+
+    #[test]
+    fn a_drive_card_goes_with_its_window() {
+        let goes: [fn(&mut Picks); 3] = [
+            |picks| picks.desk.app.minimise_layer_at(0),
+            |picks| {
+                let handle = picks.window;
+                let close = KuidEvent::Close { handle };
+                picks.desk.app.queue.lock().unwrap().push_back(close);
+                picks.desk.app.drain_queue(&picks.desk.events);
+            },
+            |picks| picks.desk.app.close_layer(picks.window),
+        ];
+        for go in goes {
+            for card in [NEW, one("Letters", None, None)] {
+                let mut picks = Picks::new();
+                picks.has_a_drive_card(1, card);
+                go(&mut picks);
+                assert_eq!((picks.told(), picks.told()), (not_shown(1), None));
+                assert!(picks.desk.app.picking.is_none());
+                assert!(!picks.desk.app.shell_ime.update(|_| ()).held);
+                picks.asks_for_a_drive_card(2, NEW);
+                assert_eq!(picks.told(), not_shown(2));
+            }
+        }
+    }
+
+    /// **The daemon is told of a card in its own words, and neither a request nor an answer prints a
+    /// name.**
+    #[test]
+    fn a_drive_cards_name_is_sent_and_not_printed() {
+        let mut picks = Picks::new();
+        picks.has_a_drive_card(4, NEW);
+        picks.types("Letters");
+        picks.strikes(KeyCode::Enter);
+        let named = serde_json::json!({"Event": {"DriveCardAnswered": {
+            "id": 4, "answer": { "Named": "Letters" },
+        }}});
+        assert_eq!(picks.said(), Some(named));
+        let (id, handle) = (1, SurfaceHandle::mint());
+        let card = || one("Letters", None, None);
+        let raise = KuidEvent::DriveCard {
+            id,
+            handle,
+            card: card(),
+        };
+        let now = KuidEvent::DriveCardNow { id, card: card() };
+        let printed = format!("{raise:?} {now:?}");
+        assert!(
+            printed.contains("OneComputer") && !printed.contains("Letters"),
+            "{printed}"
+        );
+    }
+
     /// **A pick is in no log**: the dialogs' crate has a line that would hold one, and this
     /// process's own line has the counts.
     #[test]
@@ -32583,6 +33271,7 @@ mod prompt_in_the_app {
                 KeyCode::Enter => Key::Named(NamedKey::Enter),
                 KeyCode::Tab => Key::Named(NamedKey::Tab),
                 KeyCode::Escape => Key::Named(NamedKey::Escape),
+                KeyCode::Backspace => Key::Named(NamedKey::Backspace),
                 KeyCode::Space => Key::Character(" ".into()),
                 KeyCode::KeyV => Key::Character("V".into()),
                 _ => Key::Character("x".into()),
