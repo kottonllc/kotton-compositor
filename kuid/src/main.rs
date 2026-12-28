@@ -13345,10 +13345,11 @@ fn key_scroll_into_layer(doc: &mut dyn blitz_dom::Document, dx: f64, dy: f64) ->
         .scroll_node_by_has_changed(node, dx, dy, |_| {})
 }
 
-/// The dioxus element a click at `(x, y)` should be delivered to, in **this** document.
+/// The dioxus element an `event` (`click` or `contextmenu`) at `(x, y)` should be delivered to,
+/// in **this** document.
 ///
 /// Walks the blitz hit-test result upward through ancestors looking for an element with a
-/// registered `click` listener, and answers the first one.
+/// listener registered for `event`, and answers the first one.
 ///
 /// **A free function over a document and its surface state, because there are two kinds of
 /// document now.** It was a method that took a `WindowId`, which could only ever be asked
@@ -13362,9 +13363,10 @@ fn key_scroll_into_layer(doc: &mut dyn blitz_dom::Document, dx: f64, dy: f64) ->
 /// the window. Passing desktop coordinates here would hit-test the right document at the
 /// wrong place, which reads as clicks landing on whatever is that far into the window.
 #[cfg(feature = "kuid-desktop")]
-fn click_target_in(
+fn event_target_in(
     doc: &mut dyn blitz_dom::Document,
     state: &mutation::SurfaceState,
+    event: &str,
     x: f32,
     y: f32,
 ) -> Option<u64> {
@@ -13375,7 +13377,7 @@ fn click_target_in(
             if state
                 .listeners
                 .get(&element_id)
-                .is_some_and(|evts| evts.iter().any(|e| e == "click"))
+                .is_some_and(|evts| evts.iter().any(|e| e == event))
             {
                 return Some(element_id);
             }
@@ -17904,6 +17906,55 @@ impl KuidApp {
         true
     }
 
+    /// Take a right press at `point` (**logical** desktop coordinates) to the app's window whose
+    /// content is there. The window comes to the front and has the keyboard, as for a left press,
+    /// and its guest is sent `contextmenu` where an element there listens for it.
+    ///
+    /// Where none does the guest is sent nothing. A pointer event on the wire names no button, so
+    /// it would read there as the left one, and the release of that lets an app ask for a file
+    /// dialog, which `contextmenu` does not (`InputEventPayload::may_ask_for_a_transfer`).
+    ///
+    /// A frame, a panel and the desk's own surface do nothing for it, and nor does anything while
+    /// the left button is down: the pointer is then what had that press.
+    fn context_menu_at(&mut self, point: kurbo::Point) {
+        use kotton_wire::ipc::types::InputEventPayload;
+        if self.held.is_some() || self.drag.is_some() {
+            return;
+        }
+        let shown = self.shown_layers();
+        let Some(idx) =
+            content_under(shown, point).filter(|&idx| shown[idx].role == SurfaceRole::Window)
+        else {
+            return;
+        };
+        let handle = shown[idx].handle;
+        self.raise_layer(idx);
+        self.focused_layer = Some(handle);
+        let Some(layer) = self.composited.iter_mut().find(|l| l.handle == handle) else {
+            return;
+        };
+        let content = layer.content_rect();
+        let (x, y) = ((point.x - content.x0) as f32, (point.y - content.y0) as f32);
+        let event_type = "contextmenu";
+        let Some(element_id) = self
+            .surfaces
+            .get(&handle)
+            .and_then(|state| event_target_in(layer.doc.as_mut(), state, event_type, x, y))
+        else {
+            return;
+        };
+        let _ = self.background_tx.send(BackgroundMsg::Input {
+            handle,
+            event: InputEventPayload::Dom {
+                element_id,
+                event_type: event_type.to_owned(),
+                x,
+                y,
+                value: None,
+            },
+        });
+    }
+
     /// Send the release at `point` (**logical** desktop coordinates) to what had the press, and
     /// forget the press. Returns `false` when that is the desktop's own surface, whose events
     /// go through its window and are the caller's to pass on.
@@ -17959,7 +18010,7 @@ impl KuidApp {
             ButtonUp::Over => self
                 .surfaces
                 .get(&handle)
-                .and_then(|state| click_target_in(layer.doc.as_mut(), state, x, y)),
+                .and_then(|state| event_target_in(layer.doc.as_mut(), state, "click", x, y)),
             ButtonUp::Elsewhere => None,
         };
         let event = match target {
@@ -18688,7 +18739,7 @@ impl KuidApp {
     ) -> Option<u64> {
         let view = self.inner.windows.get_mut(&window_id)?;
         let state = self.surfaces.get(&handle)?;
-        click_target_in(view.doc.as_mut(), state, x, y)
+        event_target_in(view.doc.as_mut(), state, "click", x, y)
     }
 
     /// Render a window by compositing its document(s) ourselves, rather than letting
@@ -20278,6 +20329,21 @@ impl winit::application::ApplicationHandler for KuidApp {
         let mut under_a_layer = false;
         if Some(window_id) == self.desktop_window() {
             let scale = self.desktop_scale() as f64;
+            // The right button goes to the window under the pointer or nowhere. Neither half of it
+            // is the shell's document's, which would take it through whatever window is over it.
+            if let WindowEvent::PointerButton {
+                button: ButtonSource::Mouse(MouseButton::Right),
+                state,
+                position,
+                primary,
+                ..
+            } = &event
+            {
+                if *primary && *state == ElementState::Pressed {
+                    self.context_menu_at(kurbo::Point::new(position.x / scale, position.y / scale));
+                }
+                return;
+            }
             if let WindowEvent::PointerButton {
                 button: ButtonSource::Mouse(MouseButton::Left),
                 state,
@@ -31741,13 +31807,34 @@ mod a_pick_in_the_app {
             picks.strikes(KeyCode::KeyV);
             picks.desk.app.modifiers = ModifiersState::empty();
         }
+        fn right(picks: &mut Picks, (x, y): (f64, f64)) {
+            picks.desk.event(WindowEvent::PointerButton {
+                device_id: None,
+                state: ElementState::Pressed,
+                position: (x, y).into(),
+                primary: true,
+                button: ButtonSource::Mouse(MouseButton::Right),
+            });
+        }
         let mut picks = Picks::new();
         let content = picks.desk.app.composited[0].content_rect();
         let middle = (content.center().x, content.y0 + 60.0);
+        // Everywhere in it listens for a right click.
+        let layer = &mut picks.desk.app.composited[0];
+        let html =
+            "<html><body style=\"margin:0\"><div style=\"height:2000px\">x</div></body></html>";
+        layer.doc = document_at(html, viewport_of(content, 1.0), 1.0);
+        layer.doc.inner_mut().resolve(0.0);
+        let root = layer.doc.inner().root_element().id;
+        let state = picks.desk.app.surfaces.entry(picks.window).or_default();
+        state.element_of.insert(root, 1);
+        state.listeners.insert(1, vec!["contextmenu".to_owned()]);
         // The app has the keyboard, and hears a press where the card will be.
         picks.left(ElementState::Pressed, middle);
         picks.left(ElementState::Released, middle);
         assert!(heard(&mut picks) > 0);
+        right(&mut picks, middle);
+        assert_eq!(heard(&mut picks), 1);
 
         picks.desk.app.typing.down.insert(KeyCode::Escape.into());
         picks.raise(1, ComputerPick::SaveInto, Some(three_of(3)));
@@ -31785,6 +31872,8 @@ mod a_pick_in_the_app {
         picks.left(ElementState::Pressed, middle);
         picks.left(ElementState::Released, middle);
         assert!(heard(&mut picks) > 0, "the card is gone");
+        right(&mut picks, middle);
+        assert_eq!(heard(&mut picks), 1);
     }
 
     /// **A question over the card takes its release**, and the card settles again after it.
@@ -32732,14 +32821,36 @@ mod prompt_in_the_app {
             .collect()
     }
 
-    fn left_button(desk: &mut Desk, state: ElementState, (x, y): (f64, f64)) {
+    fn left_button(desk: &mut Desk, state: ElementState, at: (f64, f64)) {
+        button(desk, winit::event::MouseButton::Left, state, at);
+    }
+
+    fn button(
+        desk: &mut Desk,
+        button: winit::event::MouseButton,
+        state: ElementState,
+        (x, y): (f64, f64),
+    ) {
         desk.event(WindowEvent::PointerButton {
             device_id: None,
             state,
             position: winit::dpi::PhysicalPosition::new(x, y),
             primary: true,
-            button: winit::event::ButtonSource::Mouse(winit::event::MouseButton::Left),
+            button: winit::event::ButtonSource::Mouse(button),
         });
+    }
+
+    fn right_click(desk: &mut Desk, at: (f64, f64)) {
+        for state in [ElementState::Pressed, ElementState::Released] {
+            button(desk, winit::event::MouseButton::Right, state, at);
+        }
+    }
+
+    /// Have the one element of `handle`'s document listen for `contextmenu` too.
+    fn listens_for_a_right_click(desk: &mut Desk, handle: SurfaceHandle) {
+        let state = desk.app.surfaces.get_mut(&handle).expect("a surface");
+        let listeners = state.listeners.get_mut(&1).expect("an element");
+        listeners.push("contextmenu".to_owned());
     }
 
     /// A pointer event as [`sent`] tells it.
@@ -32835,6 +32946,181 @@ mod prompt_in_the_app {
                 heard(dock, (600.0, 300.0), Up),
             ]
         );
+    }
+
+    /// **A right click reaches the window under the pointer as one `contextmenu`**, at its place
+    /// there, and no other surface: not the desk's panel over it, nor what is behind.
+    #[test]
+    fn a_right_click_is_a_context_menu_for_the_window_under_it_and_no_other() {
+        let (mut desk, window, dock) = a_window_under_a_dock();
+        for handle in [window, dock] {
+            listens_for_a_right_click(&mut desk, handle);
+        }
+        button(
+            &mut desk,
+            winit::event::MouseButton::Right,
+            ElementState::Pressed,
+            IN_THE_WINDOW,
+        );
+        let said = std::iter::from_fn(|| desk.said.try_recv().ok())
+            .find(|said| matches!(said, BackgroundMsg::Input { .. }));
+        let Some(BackgroundMsg::Input { handle, event }) = said else {
+            panic!("nothing was sent");
+        };
+        assert_eq!(handle, window);
+        assert!(!event.may_ask_for_a_transfer(), "it is not a click");
+        let InputEventPayload::Dom {
+            element_id: 1,
+            event_type,
+            x,
+            y,
+            value: None,
+        } = event
+        else {
+            panic!("{event:?} was sent");
+        };
+        assert_eq!(event_type, "contextmenu");
+        assert_eq!((x, y), (50.0, 200.0 - CHROME_H as f32));
+        button(
+            &mut desk,
+            winit::event::MouseButton::Right,
+            ElementState::Released,
+            IN_THE_WINDOW,
+        );
+        assert_eq!(sent(&mut desk), NOTHING, "one click is one event");
+
+        // Its title bar, a control there, the dock over it, and the desk past every layer.
+        let frame = desk.app.composited[0].rect;
+        let close = control_rect_of(frame, FrameControl::Close).center();
+        for at in [
+            (200.0, 18.0),
+            (close.x, close.y),
+            ON_THE_DOCK,
+            (700.0, 500.0),
+        ] {
+            right_click(&mut desk, at);
+            assert_eq!(sent(&mut desk), NOTHING, "at {at:?}");
+        }
+        assert_eq!(desk.app.composited.len(), 2, "nothing closed");
+    }
+
+    /// **A right click nothing listens for sends nothing.** The wire has no button to name, so a
+    /// press or a release sent for it would read as the left one, and that release would let the
+    /// app ask for a file dialog.
+    #[test]
+    fn a_right_click_that_nothing_listens_for_is_not_sent() {
+        let (mut desk, window, _) = a_window_under_a_dock();
+        right_click(&mut desk, IN_THE_WINDOW);
+        assert_eq!(sent(&mut desk), NOTHING);
+
+        // And one that something listens for leaves a left click what it was.
+        listens_for_a_right_click(&mut desk, window);
+        right_click(&mut desk, IN_THE_WINDOW);
+        assert_eq!(sent(&mut desk), [(window, "contextmenu".to_owned())]);
+        left_button(&mut desk, ElementState::Pressed, IN_THE_WINDOW);
+        left_button(&mut desk, ElementState::Released, IN_THE_WINDOW);
+        let at = (50.0, 200.0 - CHROME_H as f32);
+        assert_eq!(
+            sent(&mut desk),
+            [
+                heard(window, at, PointerAction::Down),
+                (window, "click".to_owned())
+            ]
+        );
+    }
+
+    /// **While the left button is down a right click is nothing's**, and the left button's release
+    /// is still for what had the press.
+    #[test]
+    fn a_right_click_does_not_come_between_a_press_and_its_release() {
+        let (mut desk, window, dock) = a_window_under_a_dock();
+        listens_for_a_right_click(&mut desk, window);
+        left_button(&mut desk, ElementState::Pressed, ON_THE_DOCK);
+        right_click(&mut desk, IN_THE_WINDOW);
+        left_button(&mut desk, ElementState::Released, ON_THE_DOCK);
+        assert_eq!(
+            sent(&mut desk),
+            [
+                heard(dock, (50.0, 20.0), PointerAction::Down),
+                (dock, "click".to_owned())
+            ]
+        );
+        // Nor while the frame is being dragged.
+        left_button(&mut desk, ElementState::Pressed, (200.0, 18.0));
+        right_click(&mut desk, IN_THE_WINDOW);
+        assert!(desk.app.drag.is_some());
+        assert_eq!(sent(&mut desk), NOTHING);
+    }
+
+    /// **A right click brings its window to the front and gives it the keyboard**, as a left click
+    /// does.
+    #[test]
+    fn a_right_click_raises_its_window_and_gives_it_the_keyboard() {
+        use winit::event::MouseButton::{Left, Right};
+        for with in [Left, Right] {
+            let mut desk = Desk::new();
+            let window = |rect, lit| {
+                super::chrome_tests::layer_at("w", SurfaceRole::Window, None, rect, lit)
+            };
+            let behind = window(kurbo::Rect::new(0.0, 0.0, 400.0, 300.0), false);
+            let front = window(kurbo::Rect::new(300.0, 0.0, 700.0, 300.0), true);
+            let handle = behind.handle;
+            desk.app.focused_layer = Some(front.handle);
+            desk.app.composited.extend([behind, front]);
+            button(&mut desk, with, ElementState::Pressed, IN_THE_WINDOW);
+            button(&mut desk, with, ElementState::Released, IN_THE_WINDOW);
+            let last = desk.app.composited.last().expect("a window");
+            assert_eq!((last.handle, last.focused), (handle, true), "{with:?}");
+            assert_eq!(desk.app.focused_layer, Some(handle), "{with:?}");
+            sent(&mut desk);
+            desk.key(KeyCode::KeyX, ElementState::Pressed, false);
+            let to: Vec<_> = sent(&mut desk).into_iter().map(|(to, _)| to).collect();
+            assert_eq!(to, [handle], "{with:?}");
+        }
+    }
+
+    /// **A right click is the prompt's while one is up**, and the window's again after it.
+    #[test]
+    fn a_right_click_under_a_prompt_reaches_no_app() {
+        let (mut desk, window, _) = a_window_under_a_dock();
+        listens_for_a_right_click(&mut desk, window);
+        desk.raise(3, unlock());
+        right_click(&mut desk, IN_THE_WINDOW);
+        assert_eq!(sent(&mut desk), NOTHING);
+        desk.app
+            .handle_kuid_event(KuidEvent::PromptWithdraw { id: 3 }, &desk.events);
+        right_click(&mut desk, IN_THE_WINDOW);
+        assert_eq!(sent(&mut desk), [(window, "contextmenu".to_owned())]);
+    }
+
+    /// **A right click reaches a window only while it is on the screen**: on kuid's own ground none
+    /// is, so nothing is sent, raised or given the keyboard until the desk is there.
+    #[test]
+    fn a_right_click_on_kuids_own_ground_reaches_no_window_behind_it() {
+        let (mut desk, window, _) = a_window_under_a_dock();
+        listens_for_a_right_click(&mut desk, window);
+        let rect = kurbo::Rect::new(300.0, 0.0, 700.0, 150.0);
+        let front = super::chrome_tests::layer_at("w", SurfaceRole::Window, None, rect, true);
+        let focused = Some(front.handle);
+        desk.app.composited.insert(1, front);
+        desk.app.focused_layer = focused;
+        let order = |desk: &Desk| -> Vec<_> {
+            let layers = desk.app.composited.iter();
+            layers.map(|l| (l.handle, l.focused)).collect()
+        };
+        let before = order(&desk);
+
+        desk.app.own_ground = desk.app.desktop;
+        right_click(&mut desk, IN_THE_WINDOW);
+        assert!(desk.says_nothing());
+        assert_eq!(order(&desk), before);
+        assert_eq!(desk.app.focused_layer, focused);
+
+        desk.app.own_ground = None;
+        right_click(&mut desk, IN_THE_WINDOW);
+        assert_eq!(sent(&mut desk), [(window, "contextmenu".to_owned())]);
+        assert_ne!(order(&desk), before);
+        assert_eq!(desk.app.focused_layer, Some(window));
     }
 
     /// The same for the desk's own surface, under a layer. Each half has a desk of its own: the

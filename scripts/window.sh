@@ -18,7 +18,8 @@
 # It asks too for a file to be opened in another program, with a script in place of `xdg-open`,
 # and holds that nothing starts at Continue nor before it, that one asked for then starts once, that
 # what starts is given none of kuid's descriptors and none of Kotton's variables, and that the
-# daemon is told how it went.
+# daemon is told how it went. And it right clicks on the app's window, and holds that the app is sent
+# one `contextmenu`, and nothing while a card is up.
 # No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
@@ -354,8 +355,30 @@ shows="$(xdotool search --name "kuid window check")"
 eval "$(xdotool getwindowgeometry --shell "$shows" | grep -E '^(WIDTH|HEIGHT)=[0-9]+$')"
 xdotool mousemove --window "$shows" "$((WIDTH / 2))" "$((HEIGHT / 2))" click 5
 draws note "$((drawn + 2))"
+# menus: how many right clicks an app was sent.
+menus() {
+    grep -aoF '"event_type":"contextmenu"' "$work/out" | wc -l
+}
+# The app listens for a right click all over its page, and hears none while the card is up.
+drawn="$(grep -c 'raster:.* guest' "$work/err")"
+page="$(printf '\x01<html><body style="height:400px">menu</body></html>' | base64 -w0)"
+ask "{\"SurfaceCommit\":{$app,\"patch\":\"$page\"}}"
+listen='{"mutations":[{"op":"new_event_listener","id":0,"name":"contextmenu"}]}'
+listen="$(printf '\x02%s' "$listen" | base64 -w0)"
+ask "{\"SurfaceCommit\":{$app,\"patch\":\"$listen\"}}"
+draws guest "$((drawn + 1))"
+xdotool click 3
 keys Escape
 said 5 '"shown":true,"paths":[],"dropped":0'
+[ "$(menus)" -eq 0 ] || fail "an app was sent a right click while a card was up"
+xdotool click 3
+for _ in $(seq "$tries"); do
+    [ "$(menus)" -eq 0 ] || break
+    sleep 0.1
+done
+sleep 0.5
+[ "$(menus)" -eq 1 ] || fail "a right click on an app's window was sent $(menus) times"
+grep -aF '"event_type":"contextmenu"' "$work/out" | grep -qaF "$app" || fail "a right click was sent to another surface"
 
 # outside <id> <name> [Choose]: asks for that file to be opened in another program, by the way
 # named or by the default, and waits for the card, which is the same for both.
@@ -445,5 +468,6 @@ leaves "with file dialogs opened and ended"
 ! grep -qF 'picked here' "$work/err" || fail "the log holds what was picked"
 ! grep -q 'zenity' "$work/err" || fail "the log holds a line of the dialogs' library"
 echo "window: a card named what is copied, scrolled, opened a dialog and cancelled one"
+echo "window: a right click reached the app under it as contextmenu, and none did under a card"
 echo "window: three file dialogs were answered with what was picked"
 echo "window: two files were handed to another program after Continue, with none of kuid's descriptors"
