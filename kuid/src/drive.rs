@@ -742,6 +742,98 @@ mod tests {
         }
     }
 
+    const SELECTED: &str = ".naming .typed.selected";
+
+    /// A card about a drive called Letters, with its title a field.
+    fn naming() -> Note {
+        let mut note = up(one("Letters", None));
+        click(&mut note, ".title");
+        note
+    }
+
+    /// The name is selected whether a click or Enter made the title a field, and Escape leaves it
+    /// as it was. The New drive card's field starts empty, with nothing selected.
+    #[test]
+    fn the_title_field_starts_with_the_whole_name_selected() {
+        let mut by_key = up(one("Letters", None));
+        key(&mut by_key, PromptKey::Tab { back: false });
+        key(&mut by_key, PromptKey::Enter);
+        for mut note in [naming(), by_key] {
+            assert_eq!(said(&note, SELECTED), ["Letters"]);
+            assert_eq!(said(&note, ".caret.hidden").len(), 1);
+            assert!(note.caret().is_some(), "an input method is told where");
+            key(&mut note, PromptKey::Escape);
+            assert_eq!(said(&note, ".title"), ["Letters"]);
+            assert_eq!(note.drive_said(), None);
+        }
+        let mut note = up(new_drive(None));
+        text(&mut note, "a");
+        assert_eq!(said(&note, ".typed"), ["a"]);
+        assert!(said(&note, ".selected").is_empty());
+    }
+
+    /// So does a paste, and text being composed. Backspace and Delete empty the field, and an
+    /// emptied field sends nothing.
+    #[test]
+    fn the_first_letter_typed_replaces_a_selected_name() {
+        let mut note = naming();
+        text(&mut note, "N");
+        text(&mut note, "o");
+        assert_eq!(said(&note, ".naming .typed"), ["No"]);
+        assert!(said(&note, SELECTED).is_empty());
+
+        let mut note = naming();
+        note.typed(&PromptKey::Paste, Some("Notes".into()), false, 9.0);
+        lay_out(&mut note, Theme::Light);
+        assert_eq!(said(&note, ".naming .typed"), ["Notes"]);
+
+        let mut note = naming();
+        // An input method that composes nothing yet, and one that does.
+        key(&mut note, PromptKey::Composing(Held::default(), None));
+        assert_eq!(said(&note, SELECTED), ["Letters"]);
+        key(&mut note, PromptKey::Composing("ni".into(), Some(2)));
+        assert_eq!(said(&note, ".composing"), ["ni"]);
+        assert!(said(&note, ".typed").is_empty());
+        text(&mut note, "你");
+        assert_eq!(said(&note, ".naming .typed"), ["你"]);
+
+        for empties in [PromptKey::Backspace, PromptKey::Delete] {
+            let mut note = naming();
+            key(&mut note, empties);
+            assert!(said(&note, ".typed").is_empty());
+            key(&mut note, PromptKey::Enter);
+            assert_eq!(said(&note, ".title"), ["Letters"]);
+            assert_eq!(note.drive_said(), None);
+        }
+    }
+
+    /// Left and Home leave the caret before it, Right and End after it, and a click where it is.
+    #[test]
+    fn an_arrow_key_drops_the_selection_and_keeps_the_name() {
+        for (moves, then) in [
+            (PromptKey::Left, "-Letters"),
+            (PromptKey::Home, "-Letters"),
+            (PromptKey::Right, "Letters-"),
+            (PromptKey::End, "Letters-"),
+        ] {
+            let mut note = naming();
+            key(&mut note, moves);
+            assert!(said(&note, SELECTED).is_empty());
+            assert_eq!(said(&note, ".naming .typed"), ["Letters"]);
+            text(&mut note, "-");
+            assert_eq!(said(&note, ".naming .typed").concat(), then);
+        }
+        let mut note = naming();
+        let typed = rect(&note, ".naming .line");
+        // Just inside its first letter.
+        let at = (typed.0 + 1.0, (typed.1 + typed.3) / 2.0);
+        note.press(at, 9.0);
+        lay_out(&mut note, Theme::Light);
+        assert!(said(&note, SELECTED).is_empty());
+        text(&mut note, "-");
+        assert_eq!(said(&note, ".naming .typed").concat(), "-Letters");
+    }
+
     /// **A name is text wherever it is drawn**: in the title, in its field and in a refusal.
     #[test]
     fn a_name_brings_no_markup_to_the_card() {
@@ -750,6 +842,7 @@ mod tests {
         assert_eq!(said(&note, ".title"), [odd]);
         click(&mut note, ".title");
         assert_eq!(said(&note, ".naming .typed"), [odd]);
+        key(&mut note, PromptKey::End);
         text(&mut note, "<i>");
         key(&mut note, PromptKey::Enter);
         note.drive_is_now(DriveCard::OneComputer {
@@ -781,6 +874,7 @@ mod tests {
             let mut note = up(card);
             if rename {
                 click(&mut note, ".title");
+                key(&mut note, PromptKey::End);
             }
             if note.takes_text() {
                 text(&mut note, &long);

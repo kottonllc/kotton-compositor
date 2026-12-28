@@ -15433,16 +15433,17 @@ struct PromptLayer {
 type PromptEnd = Option<Option<PromptAnswer>>;
 
 /// winit's key, as the prompt reads it. With Ctrl held (Cmd, on macOS) a character is a
-/// shortcut and types nothing: V is the paste chord and every other one is ignored. Ctrl with
-/// Alt is AltGr on Windows, and types.
+/// shortcut and types nothing: V is the paste chord, A selects all, and every other one is ignored.
+/// Ctrl with Alt is AltGr on Windows, and types.
 #[cfg(feature = "kuid-desktop")]
 fn prompt_key(key: &winit::keyboard::Key, mods: winit::keyboard::ModifiersState) -> PromptKey {
     use winit::keyboard::{Key, NamedKey};
     let shortcut = (mods.control_key() && !mods.alt_key()) || mods.meta_key();
-    let pastes =
+    let command =
         (mods.control_key() && !mods.alt_key()) || (cfg!(target_os = "macos") && mods.meta_key());
     match key {
-        Key::Character(s) if pastes && s.eq_ignore_ascii_case("v") => PromptKey::Paste,
+        Key::Character(s) if command && s.eq_ignore_ascii_case("v") => PromptKey::Paste,
+        Key::Character(s) if command && s.eq_ignore_ascii_case("a") => PromptKey::SelectAll,
         Key::Character(_) if shortcut => PromptKey::Other,
         Key::Character(s) => PromptKey::Text(s.as_str().into()),
         Key::Named(NamedKey::Enter) => PromptKey::Enter,
@@ -32726,6 +32727,7 @@ mod a_pick_in_the_app {
         picks.drive_card_goes(1);
         picks.has_a_drive_card(2, one("Letters", None, None));
         picks.clicks(".title");
+        picks.strikes(KeyCode::End);
         picks.types("!");
         picks.strikes(KeyCode::Enter);
         assert_eq!(picks.told(), named(2, "Letters!"));
@@ -32804,11 +32806,12 @@ mod a_pick_in_the_app {
             ["Letters"],
             "Enter is on nothing yet"
         );
-        // By the keyboard, and the caret is at the end.
+        // By the keyboard. The name is selected, and End leaves it with the caret after it.
         picks.strikes(KeyCode::Tab);
         picks.strikes(KeyCode::Enter);
         assert!(picks.reads(".title").is_empty());
         assert_eq!(picks.reads(".naming .typed"), ["Letters"]);
+        picks.strikes(KeyCode::End);
         picks.types("  two");
         picks.strikes(KeyCode::Enter);
         assert_eq!(picks.told(), named(1, "Letters  two"));
@@ -32821,6 +32824,7 @@ mod a_pick_in_the_app {
 
         // A click elsewhere on the card, and not one beside it.
         picks.clicks(".title");
+        picks.strikes(KeyCode::End);
         picks.types("!");
         let beside = (5.0, 300.0);
         picks.left(ElementState::Pressed, beside);
@@ -32840,9 +32844,7 @@ mod a_pick_in_the_app {
         picks.strikes(KeyCode::Enter);
         assert_eq!(picks.reads(".title"), ["Letters two!!"]);
         picks.clicks(".title");
-        for _ in 0.."Letters two!!".len() {
-            picks.strikes(KeyCode::Backspace);
-        }
+        picks.strikes(KeyCode::Backspace);
         assert!(picks.reads(".typed").is_empty());
         picks.strikes(KeyCode::Enter);
         assert_eq!(picks.reads(".title"), ["Letters two!!"]);
@@ -32850,6 +32852,7 @@ mod a_pick_in_the_app {
 
         // Done sends the name first, stays where it is refused, and closes where it is taken.
         picks.clicks(".title");
+        picks.strikes(KeyCode::End);
         picks.types("?");
         picks.clicks(".done");
         assert_eq!(picks.told(), named(1, "Letters two!!?"));
@@ -32871,6 +32874,7 @@ mod a_pick_in_the_app {
         picks.desk.app.clipboard = Box::new(Copied("pasted"));
         picks.has_a_drive_card(1, one("Letters", None, None));
         picks.clicks(".title");
+        picks.strikes(KeyCode::End);
         picks.types("!");
         picks.clicks(".done");
         assert_eq!(picks.told(), named(1, "Letters!"));
@@ -32902,11 +32906,13 @@ mod a_pick_in_the_app {
         let refused = || one("Letters", None, Some(Taken));
         picks.has_a_drive_card(1, one("Letters", None, None));
         picks.clicks(".title");
+        picks.strikes(KeyCode::End);
         picks.types("1");
         picks.strikes(KeyCode::Enter);
         assert_eq!(picks.told(), named(1, "Letters1"));
         picks.strikes(KeyCode::Escape);
         picks.clicks(".title");
+        picks.strikes(KeyCode::End);
         picks.types("2");
         picks.strikes(KeyCode::Enter);
         assert_eq!(picks.told(), named(1, "Letters2"), "it need not wait");
@@ -32929,6 +32935,7 @@ mod a_pick_in_the_app {
         let mut picks = Picks::new();
         picks.has_a_drive_card(1, one("Letters", None, None));
         picks.clicks(".title");
+        picks.strikes(KeyCode::End);
         picks.types("!");
         picks
             .desk
@@ -33332,6 +33339,7 @@ mod prompt_in_the_app {
                 KeyCode::Tab => Key::Named(NamedKey::Tab),
                 KeyCode::Escape => Key::Named(NamedKey::Escape),
                 KeyCode::Backspace => Key::Named(NamedKey::Backspace),
+                KeyCode::End => Key::Named(NamedKey::End),
                 KeyCode::Space => Key::Character(" ".into()),
                 KeyCode::KeyV => Key::Character("V".into()),
                 _ => Key::Character("x".into()),
@@ -34510,7 +34518,7 @@ mod prompt_layer {
         );
     }
 
-    /// **A shortcut types nothing**, V is the paste chord, and AltGr is not a shortcut.
+    /// **A shortcut types nothing**, V is the paste chord, A selects all, and AltGr is not a shortcut.
     #[test]
     fn a_character_with_control_held_is_a_shortcut_and_v_pastes() {
         use winit::keyboard::{Key, NamedKey};
@@ -34522,6 +34530,11 @@ mod prompt_layer {
         );
         assert_eq!(key("v", ctrl), PromptKey::Paste);
         assert_eq!(key("V", ctrl | ModifiersState::SHIFT), PromptKey::Paste);
+        assert_eq!(key("a", ctrl), PromptKey::SelectAll);
+        assert_eq!(
+            key("a", ModifiersState::empty()),
+            PromptKey::Text("a".into())
+        );
         assert_eq!(key("c", ctrl), PromptKey::Other);
         assert_eq!(key("x", meta), PromptKey::Other);
         let cmd_v = if cfg!(target_os = "macos") {
@@ -34530,6 +34543,12 @@ mod prompt_layer {
             PromptKey::Other
         };
         assert_eq!(key("v", meta), cmd_v);
+        let cmd_a = if cfg!(target_os = "macos") {
+            PromptKey::SelectAll
+        } else {
+            PromptKey::Other
+        };
+        assert_eq!(key("a", meta), cmd_a);
         assert_eq!(key("@", ctrl | alt), PromptKey::Text("@".into()));
         assert_eq!(
             key("v", ModifiersState::empty()),

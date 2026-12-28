@@ -25,6 +25,7 @@ const BYTES_PER_CHAR: usize = 32;
 pub(crate) const FIELD_STYLE: &str = "
 .line { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-all; }
 .composing { text-decoration: underline; }
+.selected { background: var(--door-quiet); }
 .show { margin-left: auto; padding-left: var(--space-3); font-family: var(--font-ui);
   font-size: var(--text-footnote); color: var(--color-text-secondary); }
 .hint { color: var(--color-text-tertiary); }
@@ -113,6 +114,8 @@ pub(crate) enum PromptKey {
     Composing(Held, Option<usize>),
     /// The paste chord. Whoever holds the clipboard reads it and calls [`Form::paste`].
     Paste,
+    /// The chord that selects all of a field.
+    SelectAll,
     Enter,
     Escape,
     Backspace,
@@ -134,8 +137,8 @@ struct Composing {
     caret: Option<usize>,
 }
 
-/// **One line of text a person types.** The caret moves by whole characters; there is no
-/// selection, and nothing is copied out.
+/// **One line of text a person types.** The caret moves by whole characters; the whole of
+/// the text is selected or none of it is, and nothing is copied out.
 pub(crate) struct Field {
     label: String,
     hint: String,
@@ -144,6 +147,9 @@ pub(crate) struct Field {
     value: Held,
     /// A byte offset into the value, always between two characters.
     caret: usize,
+    /// All of the value is selected: what is typed next goes in its place. Never with an empty
+    /// value, nor while text is being composed. The caret is at the end, and is not drawn.
+    selected: bool,
     composing: Option<Composing>,
 }
 
@@ -157,13 +163,15 @@ impl Field {
             max,
             value: Held(Zeroizing::new(String::with_capacity(max * BYTES_PER_CHAR))),
             caret: 0,
+            selected: false,
             composing: None,
         }
     }
 
-    /// The same with `text` in it, and the caret after it.
+    /// The same with `text` in it, all of it selected.
     pub(crate) fn holding(mut self, text: &str) -> Self {
         self.insert(text);
+        self.select_all();
         self
     }
 
@@ -210,11 +218,34 @@ impl Field {
         self.caret = self.stop_from(from);
     }
 
-    /// Put `text` at the caret, without its line breaks and control characters. Nothing at all
-    /// goes in when the whole of it does not fit: half a pasted passphrase would look like one.
+    fn select_all(&mut self) {
+        if self.composing.is_none() {
+            self.caret = self.value.as_str().len();
+            self.selected = self.caret > 0;
+        }
+    }
+
+    /// Take out what is selected, if anything is.
+    fn remove_selected(&mut self) {
+        if std::mem::take(&mut self.selected) {
+            self.remove(0, self.value.as_str().len());
+        }
+    }
+
+    /// Put `text` at the caret, or in place of what is selected, without its line breaks and
+    /// control characters. Nothing at all goes in, and what is selected stays, when the whole of
+    /// it does not fit: half a pasted passphrase would look like one.
     fn insert(&mut self, text: &str) {
         self.composing = None;
         let text = printable(text);
+        if self.selected {
+            let fits = text.as_str().len() <= self.max * BYTES_PER_CHAR
+                && text.as_str().graphemes(true).count() <= self.max;
+            if text.as_str().is_empty() || !fits {
+                return;
+            }
+            self.remove_selected();
+        }
         let (at, len) = (self.caret, text.as_str().len());
         if self.value.as_str().len() + len > self.max * BYTES_PER_CHAR {
             return;
@@ -229,6 +260,9 @@ impl Field {
 
     fn compose(&mut self, text: &str, caret: Option<usize>) {
         let kept = printable(text);
+        if !kept.as_str().is_empty() {
+            self.remove_selected();
+        }
         self.composing = (!kept.as_str().is_empty()).then(|| Composing {
             // The input method counts the characters that were dropped; the drawing does not.
             caret: caret.map(|at| {
@@ -239,18 +273,24 @@ impl Field {
         });
     }
 
+    /// With all of it selected, Left and Right go to its start and its end, and Backspace and
+    /// Delete empty it.
     fn key(&mut self, key: &PromptKey) {
         match key {
-            PromptKey::Text(text) => self.insert(text.as_str()),
-            PromptKey::Composing(text, caret) => self.compose(text.as_str(), *caret),
+            PromptKey::Text(text) => return self.insert(text.as_str()),
+            PromptKey::Composing(text, caret) => return self.compose(text.as_str(), *caret),
+            PromptKey::SelectAll => return self.select_all(),
+            PromptKey::Backspace | PromptKey::Delete if self.selected => self.remove_selected(),
+            PromptKey::Left if self.selected => self.caret = 0,
             PromptKey::Backspace => self.remove(self.before(self.caret), self.caret),
             PromptKey::Delete => self.remove(self.caret, self.after(self.caret)),
             PromptKey::Left => self.caret = self.before(self.caret),
             PromptKey::Right => self.caret = self.after(self.caret),
             PromptKey::Home => self.caret = 0,
             PromptKey::End => self.caret = self.value.as_str().len(),
-            _ => {}
+            _ => return,
         }
+        self.selected = false;
     }
 
     /// Put the caret at `drawn`, a byte offset into the line as it is drawn with the value
@@ -260,6 +300,7 @@ impl Field {
         if self.composing.is_some() {
             return;
         }
+        self.selected = false;
         self.caret = if self.masked && !shown {
             self.stops().nth(drawn / DOT.len())
         } else {
@@ -278,7 +319,7 @@ impl Field {
     }
 
     /// The field's markup: its label, and its well with the text and, when it has the focus,
-    /// the caret.
+    /// the caret, which is there and not drawn while the text is selected.
     fn html(&self, number: usize, focused: bool, shown: bool) -> String {
         let value = self.value.as_str();
         let (head, tail) = value.split_at_checked(self.caret).unwrap_or((value, ""));
@@ -287,7 +328,8 @@ impl Field {
             if face.is_empty() {
                 face
             } else {
-                format!("<span class=\"typed\">{face}</span>")
+                let selected = if self.selected { " selected" } else { "" };
+                format!("<span class=\"typed{selected}\">{face}</span>")
             }
         };
         let caret = |hidden: bool| {
@@ -311,7 +353,7 @@ impl Field {
                 };
                 format!("{}{}{}", part(a), caret(c.caret.is_none()), part(b))
             }
-            None if focused => caret(false),
+            None if focused => caret(self.selected),
             None => String::new(),
         };
         let hint = if value.is_empty() && self.composing.is_none() {
@@ -438,11 +480,13 @@ impl Form {
         }
     }
 
-    /// Text still being composed is dropped where the focus leaves it.
+    /// Text still being composed is dropped where the focus leaves it, and nothing there stays
+    /// selected.
     fn set_focus(&mut self, focus: Focus) {
         if focus != self.focus {
             if let Some(field) = self.focused_mut() {
                 field.composing = None;
+                field.selected = false;
             }
             self.focus = focus;
         }
@@ -492,7 +536,7 @@ impl Form {
         Said::Nothing
     }
 
-    /// Put the clipboard's text at the focused field's caret.
+    /// Put the clipboard's text at the focused field's caret, or in place of what is selected.
     pub(crate) fn paste(&mut self, text: &str) {
         self.revision += 1;
         if let Some(field) = self.focused_mut() {
@@ -631,6 +675,38 @@ mod tests {
         // An accent typed after its letter joins it, and the caret stands past both.
         keys(&mut form, &[Home, text("e"), text("\u{301}"), Backspace]);
         assert_eq!(value(&form, 0), format!("32{family}4"));
+    }
+
+    /// In a field that was typed in, plain or masked, and what does not fit in its place leaves it.
+    #[test]
+    fn select_all_selects_the_whole_field() {
+        use PromptKey::*;
+        let selected = |form: &Form| form.html().contains("typed selected");
+        for field in [name(4), Field::masked("Passphrase", 4)] {
+            let mut form = one(field, "abc");
+            assert!(!selected(&form));
+            keys(&mut form, &[Left, SelectAll]);
+            assert!(selected(&form));
+            form.paste("defgh");
+            form.paste("\n");
+            assert_eq!(value(&form, 0), "abc");
+            assert!(selected(&form));
+            form.paste("defg");
+            assert_eq!(value(&form, 0), "defg");
+            assert!(!selected(&form));
+            keys(&mut form, &[SelectAll, Tab { back: false }]);
+            assert!(!selected(&form), "the focus is elsewhere");
+            keys(&mut form, &[Tab { back: true }, SelectAll, Delete]);
+            assert_eq!(value(&form, 0), "");
+            keys(&mut form, &[SelectAll]);
+            assert!(!form.fields[0].selected, "there is nothing to select");
+            // Text being composed is the input method's.
+            keys(
+                &mut form,
+                &[text("a"), Composing("b".into(), None), SelectAll],
+            );
+            assert!(!selected(&form));
+        }
     }
 
     #[test]
