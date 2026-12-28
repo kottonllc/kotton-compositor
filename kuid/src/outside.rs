@@ -2,7 +2,7 @@
 //! **The computer's own way to open a file**: starting it, for a card the person chose Continue on
 //! ([`crate::pick::Note`], [`Chosen`]). On Linux and macOS it is the program the computer uses for the
 //! file's kind. On Windows it is the system's "Open with" picker, and the person picks there. Where
-//! that call fails it is the program the computer uses for the kind.
+//! that call fails it is the program the computer uses for the kind, for a kind Kotton opens outside.
 //!
 //! It takes two steps. The card is answered first, and nothing starts then. The daemon writes the
 //! copy once it is told so, asks for the start with where the copy is, and removes it later. This
@@ -161,21 +161,46 @@ pub(crate) enum Way {
     Default,
 }
 
+/// The system's code where the person cancelled what it showed them.
+#[cfg(any(windows, test))]
+const CANCELLED: u32 = 1223;
+
 /// Whether Windows took the file, by the picker or, only where that call fails, by the default
-/// program. `ask` makes the call for a way, and `failed` is told the system's code for each that
-/// fails.
+/// program. The person cancelling is no failure of the picker, so nothing is asked after it. Nor is
+/// anything where `default_may` is `false` ([`default_may_open`]). `ask` makes the call for a way, and
+/// `failed` is told the system's code for each that did not go through.
 #[cfg(any(windows, test))]
 fn picker_or_default(
+    default_may: bool,
     mut ask: impl FnMut(Way) -> Result<(), u32>,
     mut failed: impl FnMut(Way, u32),
 ) -> bool {
-    [Way::Picker, Way::Default]
-        .into_iter()
-        .any(|way| ask(way).map_err(|code| failed(way, code)).is_ok())
+    match ask(Way::Picker) {
+        Ok(()) => return true,
+        Err(code) => {
+            failed(Way::Picker, code);
+            if code == CANCELLED {
+                return true;
+            }
+        }
+    }
+    default_may
+        && ask(Way::Default)
+            .map_err(|code| failed(Way::Default, code))
+            .is_ok()
+}
+
+/// Whether the file at `path` is of a kind the default program may be asked for: one of
+/// `kotton_wire::runner::OUTSIDE_KINDS`, the list the daemon holds an ask to. In a name with a colon
+/// the end is not the file's own, so it is of none.
+#[cfg(any(windows, test))]
+fn default_may_open(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    !name.contains(':') && kotton_wire::runner::is_opened_outside(name)
 }
 
 /// Ask the system for its "Open with" picker for the file at `path`, or for the default program where
-/// that call fails, and `tell` whether it took either ask. No call names a program, asks for a handle
+/// that call fails ([`picker_or_default`]), and `tell` whether it took either ask. No call names a program, asks for a handle
 /// back or waits for what it starts, and each gives the path as the file and never as a line of
 /// parameters. The system asks that a thread have COM before it.
 #[cfg(windows)]
@@ -206,7 +231,11 @@ fn hand_over(path: &Path, tell: impl FnOnce(bool)) {
         };
         asked.map_err(|code| code.raw())
     };
-    tell(picker_or_default(ask, crate::log_failed_start));
+    tell(picker_or_default(
+        default_may_open(path),
+        ask,
+        crate::log_failed_start,
+    ));
 }
 
 /// `path` as the picker is asked with it. `None` for one that is not whole, or that has a NUL, where
@@ -256,7 +285,7 @@ mod tests {
     }
 
     /// **The picker is asked first, the default program only where that call fails, and the answer is
-    /// that there is no program only where both do.** The code of each that fails is told.
+    /// that there is no program only where both do.** The person cancelling the picker is not a failure of it. Each code is told.
     #[test]
     fn the_default_program_is_asked_only_where_the_picker_fails() {
         for (picker, default, asked, failed, taken) in [
@@ -276,6 +305,20 @@ mod tests {
                 &[(Way::Picker, 1155), (Way::Default, 5)],
                 false,
             ),
+            (
+                Err(CANCELLED),
+                Ok(()),
+                &[Way::Picker],
+                &[(Way::Picker, 1223)],
+                true,
+            ),
+            (
+                Err(5),
+                Ok(()),
+                &[Way::Picker, Way::Default],
+                &[(Way::Picker, 5)],
+                true,
+            ),
         ] {
             let (mut asks, mut failures) = (Vec::new(), Vec::new());
             let ask = |way| {
@@ -285,10 +328,50 @@ mod tests {
                     Way::Default => default,
                 }
             };
-            let told = picker_or_default(ask, |way, code| failures.push((way, code)));
+            let told = picker_or_default(true, ask, |way, code| failures.push((way, code)));
             assert_eq!(told, taken, "{picker:?}, {default:?}");
             assert_eq!(asks, asked);
             assert_eq!(failures, failed);
+        }
+    }
+
+    /// **The default program is not asked for a kind Kotton does not open outside**, and the answer is
+    /// then what became of the picker.
+    #[test]
+    fn the_default_program_is_not_asked_for_another_kind() {
+        for (picker, taken) in [(Ok(()), true), (Err(CANCELLED), true), (Err(1155), false)] {
+            let mut asks = Vec::new();
+            let ask = |way| {
+                asks.push(way);
+                picker
+            };
+            assert_eq!(picker_or_default(false, ask, |_, _| ()), taken);
+            assert_eq!(asks, [Way::Picker], "{picker:?}");
+        }
+    }
+
+    /// **The kind is the end of the file's own name, in either case.**
+    #[test]
+    fn the_kinds_the_default_program_may_be_asked_for() {
+        for kind in kotton_wire::runner::OUTSIDE_KINDS {
+            assert!(default_may_open(&format!("C:\\o\\5f\\a.{kind}")), "{kind}");
+        }
+        for path in ["C:\\o\\Letter to Zoe.DOCX", "C:/o/a.Pdf"] {
+            assert!(default_may_open(path), "{path}");
+        }
+        for path in [
+            "",
+            "C:\\o\\a",
+            "C:\\o\\pdf",
+            "C:\\o\\.pdf",
+            "C:\\o.pdf\\a",
+            "C:\\o.pdf\\",
+            "C:\\o\\a.pdf.exe",
+            "C:\\o\\a.pdf.",
+            "C:\\o\\a.pdf ",
+            "C:\\o\\a.exe:b.pdf",
+        ] {
+            assert!(!default_may_open(path), "{path}");
         }
     }
 
