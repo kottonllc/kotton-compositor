@@ -260,9 +260,7 @@ impl Field {
     }
 
     fn select_all(&mut self) {
-        if self.composing.is_none() {
-            (self.anchor, self.caret) = (0, self.value.as_str().len());
-        }
+        (self.anchor, self.caret) = (0, self.value.as_str().len());
     }
 
     /// Put `text` at the caret, or in place of what is selected, without its line breaks and
@@ -300,15 +298,20 @@ impl Field {
     }
 
     /// With something selected, Left and Right go to its start and its end, and Backspace and
-    /// Delete take it out.
+    /// Delete take it out. While text is being composed only the input method's own events do
+    /// anything: more of it, none of it, or text, which is it committed.
     fn key(&mut self, key: &PromptKey) {
+        if self.composing.is_some() && !matches!(key, PromptKey::Composing(..) | PromptKey::Text(_))
+        {
+            return;
+        }
         let selected = self.selected();
         let any = !selected.is_empty();
         match key {
             PromptKey::Text(text) => self.insert(text.as_str()),
             PromptKey::Composing(text, caret) => self.compose(text.as_str(), *caret),
             PromptKey::SelectAll => self.select_all(),
-            PromptKey::Select(to) if self.composing.is_none() => self.caret = self.step(*to),
+            PromptKey::Select(to) => self.caret = self.step(*to),
             PromptKey::Backspace | PromptKey::Delete if any => self.remove(selected),
             PromptKey::Left if any => self.put_caret(selected.start),
             PromptKey::Right if any => self.put_caret(selected.end),
@@ -323,12 +326,8 @@ impl Field {
     }
 
     /// Put the caret at `drawn`, a byte offset into the line as it is drawn with the value
-    /// hidden or not as `shown` says. While text is being composed the caret stays where the
-    /// input method has it.
+    /// hidden or not as `shown` says.
     fn click(&mut self, drawn: usize, shown: bool) {
-        if self.composing.is_some() {
-            return;
-        }
         let at = if self.masked && !shown {
             self.stops().nth(drawn / DOT.len())
         } else {
@@ -343,9 +342,6 @@ impl Field {
     fn select_word(&mut self, under: usize) {
         if self.masked {
             return self.select_all();
-        }
-        if self.composing.is_some() {
-            return;
         }
         let mut words = self.value.as_str().split_word_bound_indices().rev();
         if let Some((start, word)) = words.find(|(start, _)| *start <= under) {
@@ -566,6 +562,15 @@ impl Form {
         }
     }
 
+    /// Let go of text that is being composed: the field is as it stood before it. Every act that
+    /// answers with the fields, or ends the prompt, does this first.
+    pub(crate) fn cancel_composing(&mut self) {
+        self.revision += 1;
+        if let Some(field) = self.focused_mut() {
+            field.composing = None;
+        }
+    }
+
     fn step(&self, back: bool) -> Focus {
         let order: Vec<Focus> = (0..self.fields.len())
             .map(Focus::Field)
@@ -589,6 +594,9 @@ impl Form {
             return Said::Nothing;
         }
         self.revision += 1;
+        if matches!(key, PromptKey::Enter | PromptKey::Escape) {
+            self.cancel_composing();
+        }
         let pressed = match key {
             PromptKey::Enter => true,
             PromptKey::Text(text) => text.as_str() == " ",
@@ -610,10 +618,12 @@ impl Form {
         Said::Nothing
     }
 
-    /// Put the clipboard's text at the focused field's caret, or in place of what is selected.
+    /// Put the clipboard's text at the focused field's caret, or in place of what is selected. While
+    /// text is being composed there it does nothing, as any key.
     pub(crate) fn paste(&mut self, text: &str) {
         self.revision += 1;
-        if let Some(field) = self.focused_mut() {
+        let field = self.focused_mut();
+        if let Some(field) = field.filter(|field| field.composing.is_none()) {
             field.insert(text);
         }
     }
@@ -629,11 +639,15 @@ impl Form {
                 .attrs()
                 .and_then(|attrs| attrs.iter().find(|a| a.name.local.as_ref() == "id"))
                 .map_or("", |a| a.value.as_ref());
+            let fields = self.fields.len();
             let number = |prefix: &str| {
                 id.strip_prefix(prefix)
                     .and_then(|n| n.parse::<usize>().ok())
-                    .filter(|n| *n < self.fields.len())
+                    .filter(|n| *n < fields)
             };
+            if id == PROMPT_DECLINE_ID || id == PROMPT_ACT_ID {
+                self.cancel_composing();
+            }
             if id == PROMPT_DECLINE_ID {
                 return Said::Decline;
             } else if id == PROMPT_ACT_ID {
@@ -653,7 +667,9 @@ impl Form {
                 let double = first.is_some_and(|first| first.is_doubled_by(&click));
                 self.revision += 1;
                 self.set_focus(Focus::Field(n));
-                if double {
+                if self.fields[n].composing.is_some() {
+                    // The input method has the caret.
+                } else if double {
                     self.fields[n].select_word(character_at(doc, n, x, y));
                 } else {
                     let shown = self.shown == Some(n);
@@ -911,6 +927,64 @@ mod tests {
             .html()
             .contains("<span class=\"typed selected\">••</span>"));
         assert!(!form.html().contains("secr"));
+    }
+
+    /// **While text is being composed nothing but the input method changes the field**: no key, no paste
+    /// and no press. An act cancels it first, and committed it goes in the place of what was selected,
+    /// once.
+    #[test]
+    fn while_text_is_composed_the_field_takes_nothing_else() {
+        use PromptKey::*;
+        let composing = || {
+            let mut form = one(name(FIELD_MAX), "abcd");
+            keys(&mut form, &[Left, Select(Step::Left), Select(Step::Left)]);
+            keys(&mut form, &[Composing("に".into(), None)]);
+            form
+        };
+        let as_before = |form: &Form| (value(form, 0), chosen(form)) == ("abcd", "bc");
+        let mut form = composing();
+        for key in [
+            Backspace,
+            Delete,
+            Left,
+            Right,
+            Home,
+            End,
+            SelectAll,
+            Select(Step::Home),
+        ] {
+            keys(&mut form, std::slice::from_ref(&key));
+            assert!(as_before(&form), "{key:?}");
+            assert!(form.html().contains("composing"), "{key:?}");
+        }
+        form.paste("x");
+        let doc = laid_out(&form);
+        let (x, y, _, h) = rect(&doc.inner(), &format!("{LINE_ID}0"));
+        for now in [1.0, 1.1] {
+            form.press(&doc.inner(), x + 1.0, y + h / 2.0, now);
+        }
+        assert!(as_before(&form) && form.html().contains("composing"));
+        keys(&mut form, &[text("日")]);
+        assert_eq!((value(&form, 0), chosen(&form)), ("a日d", ""));
+        keys(&mut form, &[text("本")]);
+        assert_eq!(value(&form, 0), "a日本d");
+
+        for (key, said) in [(Enter, Said::Act), (Escape, Said::Escape)] {
+            let mut form = composing();
+            assert_eq!(form.key(&key), said);
+            assert!(as_before(&form) && !form.html().contains("composing"));
+        }
+        for (id, said) in [
+            (PROMPT_ACT_ID, Said::Act),
+            (PROMPT_DECLINE_ID, Said::Decline),
+        ] {
+            let mut form = composing();
+            let doc = laid_out(&form);
+            let (x, y, w, h) = rect(&doc.inner(), id);
+            let pressed = form.press(&doc.inner(), x + w / 2.0, y + h / 2.0, 0.0);
+            assert_eq!(pressed, said);
+            assert!(as_before(&form) && !form.html().contains("composing"));
+        }
     }
 
     /// **A double click selects the word that the character under it is in**, wherever on it, and all of

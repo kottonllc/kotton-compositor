@@ -134,9 +134,7 @@ impl Drive {
     /// Something is over the card: a press is let go of, and text being composed is dropped.
     pub(crate) fn covered(&mut self) {
         self.pressed = None;
-        if self.takes_text() {
-            self.form.key(&PromptKey::Composing(Held::default(), None));
-        }
+        self.form.cancel_composing();
     }
 
     /// **The daemon says what is on the card from now.** What is typed stays. Every field of the
@@ -249,6 +247,7 @@ impl Drive {
     /// Enter in the field, or Make drive. A new drive with no name is not made, a title that was
     /// emptied asks for one, and one left as it was is the name there was.
     fn send_name(&mut self) {
+        self.form.cancel_composing();
         if self.has_new_name() {
             self.send();
         } else if self.is_emptied() {
@@ -297,6 +296,7 @@ impl Drive {
 
     /// Cancel, or Done.
     fn close(&mut self) {
+        self.form.cancel_composing();
         match self.name() {
             Some(_) => self.done(),
             None => self.said = Some(DriveCardAnswer::Closed),
@@ -316,6 +316,7 @@ impl Drive {
         let presses = matches!(key, PromptKey::Enter)
             || matches!(key, PromptKey::Text(text) if text.as_str() == " ");
         if matches!(key, PromptKey::Escape) {
+            self.form.cancel_composing();
             match (repeat, self.renaming) {
                 (true, _) => {}
                 (false, true) => self.leave_the_name(),
@@ -974,25 +975,41 @@ mod tests {
         }
     }
 
-    /// **What is being composed takes nothing out of the name that is sent**, by a click elsewhere on
-    /// the card or by Done.
+    /// **What is being composed is no part of the name that is sent**, and takes nothing out of it, for
+    /// Enter, Make drive, Done and a click elsewhere on the card, also after a key that would change the
+    /// name.
     #[test]
     fn a_name_sent_while_text_is_composed_is_the_name_before_it() {
-        for sends in [".space", ".done"] {
-            for (typed, sent) in [("", None), ("!", Some("Letters!"))] {
-                let mut note = naming();
-                key(&mut note, PromptKey::End);
-                text(&mut note, typed);
-                key(&mut note, PromptKey::Select(Step::Left));
-                key(&mut note, PromptKey::Select(Step::Left));
-                key(&mut note, PromptKey::Composing("ni".into(), None));
-                assert_eq!(said(&note, ".composing"), ["ni"]);
-                click(&mut note, sends);
-                let named = match note.drive_said() {
-                    Some(DriveCardAnswer::Named(name)) => Some(name.expose().to_owned()),
-                    _ => None,
-                };
-                assert_eq!(named.as_deref(), sent, "{sends}");
+        let by_enter = |note: &mut Note| key(note, PromptKey::Enter);
+        let by_done = |note: &mut Note| click(note, ".done");
+        let elsewhere = |note: &mut Note| click(note, ".space");
+        let by_make = |note: &mut Note| click(note, ".choose");
+        let renaming = [by_enter, by_done, elsewhere] as [fn(&mut Note); 3];
+        let making = [by_enter, by_make] as [fn(&mut Note); 2];
+        let acts = renaming.map(|act| (true, act)).into_iter();
+        let acts = acts.chain(making.map(|act| (false, act)));
+        for (renames, sends) in acts {
+            for (typed, sent) in [("Letters", None), ("Letters!", Some("Letters!"))] {
+                for meanwhile in [PromptKey::Backspace, PromptKey::Delete, PromptKey::Left] {
+                    let (mut note, sent) = if renames {
+                        (naming(), sent)
+                    } else {
+                        (up(new_drive(None)), Some(typed))
+                    };
+                    text(&mut note, typed);
+                    key(&mut note, PromptKey::Select(Step::Left));
+                    key(&mut note, PromptKey::Select(Step::Left));
+                    key(&mut note, PromptKey::Composing("ni".into(), None));
+                    key(&mut note, meanwhile);
+                    assert_eq!(said(&note, ".composing"), ["ni"]);
+                    sends(&mut note);
+                    assert!(said(&note, ".composing").is_empty());
+                    let named = match note.drive_said() {
+                        Some(DriveCardAnswer::Named(name)) => Some(name.expose().to_owned()),
+                        _ => None,
+                    };
+                    assert_eq!(named.as_deref(), sent);
+                }
             }
         }
     }
