@@ -171,6 +171,8 @@ pub struct SurfaceState {
     /// ElementId → registered event names
     pub listeners: HashMap<u64, Vec<String>>,
     root_mapped: bool,
+    /// The fields in the page that ask for the focus as they come into it.
+    pub asked: std::collections::HashSet<NodeId>,
     /// A batch deferred for one retry when the body node was not yet available.
     pub pending_retry: Option<MutationBatch>,
 }

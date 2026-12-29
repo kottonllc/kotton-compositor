@@ -49,6 +49,30 @@ A window is drawn in the desk's theme, its title bar and its contents. A stylesh
 `prefers-color-scheme` answers with that theme, and when the desk's switch is clicked every open
 window is drawn again in the same frame. The app is not told which theme it is.
 
+## A text field in an app's page
+
+An `<input>` of one line in an app's page takes the keys when it is pressed. One that comes into the
+page with `autofocus` has them at once, with all of its value selected. What a person types, pastes
+or composes with an input method is then in the field in the next frame, and the app is not waited
+for. Only the window with the keyboard has such a field, and a card of Kotton's over it takes every
+key first.
+
+| Sent to the app, for the field | When |
+|---|---|
+| `input`, with the field's value | something typed, pasted, composed or deleted changed it |
+| `blur`, where the field listens for it | a press beside it, on the desk or in another window, or its window lost the keyboard |
+
+A field the app takes out of its page sends no `blur`. These reach the app as keys and leave the field
+as it is: Enter, Escape, Tab, Insert, the up and down arrows, Page Up, Page Down, the function keys,
+and Ctrl or Cmd with a character, but for paste and select all. The field takes the rest, Alt with a
+letter among them. While text is being composed every key is the input method's, Enter and Escape
+too. A composition that is open when the keys move to another field is ended, and its text reaches no
+other field. A field has to have an element id, which the renderer gives to one with a
+listener or a value that can change.
+
+The value an app sets is what the field shows. An app that sets it back to each value it is sent may
+undo a key that was typed since, so it sets `value` when it shows the field and reads `input` after.
+
 ## The right button
 
 A right click on the content of an app's window is sent to that app as the event `contextmenu`, to
@@ -283,7 +307,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   component that reaches no more of the contract than it draws with, the list of open windows
   and the ask to open an app.
 - `just desk-pictures <folder>` draws the desk in `kuid` on a virtual display and saves
-  `desk-light.png` and `desk-dark.png`, and `outside-card-light.png` and `outside-card-dark.png`,
+  `desk-light.png` and `desk-dark.png`, `app-field-light.png` and `app-field-dark.png`, an app's
+  field with its value selected, which it then types into, and `outside-card-light.png` and `outside-card-dark.png`,
   the card that asks before a file is opened in another program. It needs what `just window` needs, and ImageMagick.
 - `just door-pictures <folder>` draws the front door's questions the same way and saves seven
   pictures, two of them over the ground a dark desk leaves when it closes.
@@ -313,7 +338,10 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 - Nothing in the window reopens a closed desk.
 - CSS `light-dark()` in an app's stylesheet gives its light colour in both themes: the style
   engine blitz uses does not answer it. A `prefers-color-scheme` rule is what follows the theme.
-- A field has no selection, and nothing is copied out of one.
+- Nothing is copied out of a field, on a card or in an app's page.
+- In an app's page a selection is not made by dragging, and it is one light blue in both themes. A
+  field with light text in the dark theme needs dark text on it while it has the focus.
+- A text area and a password field in an app's page take no keys: they go to the app.
 - Nothing reduces motion. `kuid` follows what the desk's page says, and the desk has no setting
   for it and no call that tells it the person's. The operating system's is not read.
 - The computer's own chooser of programs on Linux and macOS, where the default program opens the file.
