@@ -38,7 +38,8 @@
 // unused to a default build and are load-bearing to a featured one.
 #[cfg(feature = "kuid-desktop")]
 use field::{
-    Field, Form, Held, PromptKey, Said, FIELD_MAX, FIELD_STYLE, PROMPT_ACT_ID, PROMPT_DECLINE_ID,
+    Field, Form, Held, PromptKey, Said, Step, FIELD_MAX, FIELD_STYLE, PROMPT_ACT_ID,
+    PROMPT_DECLINE_ID,
 };
 #[cfg(feature = "kuid-desktop")]
 use kotton_wire::kuid_ipc::MAX_KUID_FRAME_LEN;
@@ -15450,6 +15451,10 @@ fn prompt_key(key: &winit::keyboard::Key, mods: winit::keyboard::ModifiersState)
         Key::Named(NamedKey::Escape) => PromptKey::Escape,
         Key::Named(NamedKey::Backspace) => PromptKey::Backspace,
         Key::Named(NamedKey::Delete) => PromptKey::Delete,
+        Key::Named(NamedKey::ArrowLeft) if mods.shift_key() => PromptKey::Select(Step::Left),
+        Key::Named(NamedKey::ArrowRight) if mods.shift_key() => PromptKey::Select(Step::Right),
+        Key::Named(NamedKey::Home) if mods.shift_key() => PromptKey::Select(Step::Home),
+        Key::Named(NamedKey::End) if mods.shift_key() => PromptKey::Select(Step::End),
         Key::Named(NamedKey::ArrowLeft) => PromptKey::Left,
         Key::Named(NamedKey::ArrowRight) => PromptKey::Right,
         Key::Named(NamedKey::Home) => PromptKey::Home,
@@ -15691,8 +15696,8 @@ impl PromptLayer {
     /// **A press at `(x, y)`, in the layer's own logical coordinates** ([`Form::press`]).
     /// Hit-tested in the compositor's own document: a document no guest holds a handle to, so
     /// there is no listener table to consult and nothing a guest could have registered.
-    fn press(&mut self, x: f32, y: f32) -> PromptEnd {
-        let said = self.form.press(&self.doc.as_ref()?.inner(), x, y);
+    fn press(&mut self, x: f32, y: f32, now: f64) -> PromptEnd {
+        let said = self.form.press(&self.doc.as_ref()?.inner(), x, y, now);
         self.end(said)
     }
 
@@ -17435,10 +17440,11 @@ impl KuidApp {
                 let (desk_w, desk_h) = self.desktop_size();
                 let rect = prompt_rect_of(self.shown_layers(), desk_w, desk_h);
                 let (x, y) = (position.x / scale - rect.x0, position.y / scale - rect.y0);
+                let now = self.clock();
                 match self
                     .prompt
                     .as_mut()
-                    .and_then(|p| p.press(x as f32, y as f32))
+                    .and_then(|p| p.press(x as f32, y as f32, now))
                 {
                     Some(answer) => self.end_prompt(answer),
                     None => self.request_desktop_redraw(),
@@ -32792,7 +32798,7 @@ mod a_pick_in_the_app {
 
     /// **The title is the field a drive is renamed in.** Enter sends the name, and so do a click
     /// elsewhere on the card and Done, which closes the card once the name is taken. A name that is
-    /// empty or as it was is not sent.
+    /// empty or as it was is not sent, and an empty one is asked for.
     #[test]
     fn the_title_is_renamed_in_place() {
         use DriveNameRefusal::Taken;
@@ -32847,6 +32853,8 @@ mod a_pick_in_the_app {
         picks.strikes(KeyCode::Backspace);
         assert!(picks.reads(".typed").is_empty());
         picks.strikes(KeyCode::Enter);
+        assert_eq!(picks.reads(".refused"), ["A drive needs a name."]);
+        picks.strikes(KeyCode::Escape);
         assert_eq!(picks.reads(".title"), ["Letters two!!"]);
         assert_eq!(picks.told(), None);
 
@@ -34491,19 +34499,22 @@ mod prompt_layer {
         let act = find(&asking, PROMPT_ACT_ID);
         let decline = find(&asking, PROMPT_DECLINE_ID);
         assert_eq!(
-            asking.press(act.0, act.1),
+            asking.press(act.0, act.1, 0.0),
             None,
             "the act is shut until the name is whole"
         );
-        assert_eq!(asking.press(2.0, 2.0), None, "the dim is not a button");
-        assert_eq!(asking.press(decline.0, decline.1), Some(None));
+        assert_eq!(asking.press(2.0, 2.0, 0.0), None, "the dim is not a button");
+        assert_eq!(asking.press(decline.0, decline.1, 0.0), Some(None));
         for k in ["s", "a", "m"] {
             asking.key(PromptKey::Text(k.into()));
         }
         build(&mut asking);
-        assert_eq!(asking.press(act.0, act.1), Some(Some(typed_back("sam"))));
         assert_eq!(
-            asking.press(2.0, 2.0),
+            asking.press(act.0, act.1, 0.0),
+            Some(Some(typed_back("sam")))
+        );
+        assert_eq!(
+            asking.press(2.0, 2.0, 0.0),
             None,
             "a whole name is not an answer until it is given"
         );
@@ -34562,6 +34573,18 @@ mod prompt_layer {
                 prompt_key(&Key::Named(NamedKey::Tab), mods),
                 PromptKey::Tab { back }
             );
+        }
+        // Shift with a key that moves the caret selects.
+        for (named, moves, step) in [
+            (NamedKey::ArrowLeft, PromptKey::Left, Step::Left),
+            (NamedKey::ArrowRight, PromptKey::Right, Step::Right),
+            (NamedKey::Home, PromptKey::Home, Step::Home),
+            (NamedKey::End, PromptKey::End, Step::End),
+        ] {
+            let key = Key::Named(named);
+            assert_eq!(prompt_key(&key, ModifiersState::empty()), moves);
+            let selects = PromptKey::Select(step);
+            assert_eq!(prompt_key(&key, ModifiersState::SHIFT), selects);
         }
     }
 

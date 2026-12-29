@@ -18,6 +18,7 @@ use kotton_wire::ipc::SecretText;
 use kotton_wire::kuid_ipc::{
     CompositorEvent, ComputerPick, CopiesAsked, DriveCard, DriveCardAnswer,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::drive::Drive;
 use crate::field::{Held, PromptKey};
@@ -175,26 +176,37 @@ const DRAWN_CHARS: usize = 512;
 
 /// A name as the card draws it. A character that draws nothing or turns the text around it is
 /// `\u{fffd}`, so that a name reads as it is written and stays on its own line. The daemon marks
-/// these and more before a name is sent ([`kotton_wire::kuid_ipc::shown_name`]). One of more than `most` characters ends in `…` and its extension.
+/// these and more before a name is sent ([`kotton_wire::kuid_ipc::shown_name`]). One of more than
+/// `most` code points ends in `…` and its extension, and is cut between two characters.
 pub(crate) fn drawn_name(name: &str, most: usize) -> String {
     let turns = |c: char| {
         c.is_control()
             || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{2069}' | '\u{feff}')
     };
-    let mut drawn: Vec<char> = name
+    let drawn: String = name
         .chars()
         .map(|c| if turns(c) { '\u{fffd}' } else { c })
         .collect();
-    if drawn.len() > most {
-        let dot = drawn.iter().rposition(|c| *c == '.');
-        let end = dot.filter(|dot| drawn.len() - dot <= 16);
-        let end = drawn.split_off(end.unwrap_or(drawn.len()));
-        drawn.truncate(most - 1 - end.len());
-        drawn.push('…');
-        drawn.extend(end);
+    if drawn.chars().count() <= most {
+        return drawn;
     }
-    drawn.into_iter().collect()
+    let (start, end) = extension(&drawn);
+    let mut room = most - 1 - end.chars().count();
+    let kept = start.graphemes(true).take_while(|letter| {
+        let left = room.checked_sub(letter.chars().count());
+        room = left.unwrap_or(0);
+        left.is_some()
+    });
+    format!("{}…{end}", kept.collect::<String>())
+}
+
+/// `name` in two: what is cut where there is no room for it, and its last dot with what follows,
+/// which is empty where that is too long to be an extension.
+pub(crate) fn extension(name: &str) -> (&str, &str) {
+    let dot = name.rfind('.');
+    let dot = dot.filter(|dot| *dot > 0 && name[*dot..].chars().count() <= 16);
+    name.split_at(dot.unwrap_or(name.len()))
 }
 
 /// The most characters of an app's name that are drawn. It is in a title, which does not scroll,
@@ -429,9 +441,10 @@ impl Note {
             return;
         };
         let mut doc = doc.inner_mut();
-        // What shows of a card about a drive is in its document as it is built.
-        if matches!(self.about, About::Drive(_)) {
-            doc.resolve(now);
+        // What shows of a card about a drive is in its document as it is built, but for how much of
+        // its name there is room for.
+        if let About::Drive(drive) = &self.about {
+            drive.lay_out(&mut doc, now);
             return;
         }
         let mut class = "note".to_owned();
@@ -532,7 +545,7 @@ impl Note {
     pub(crate) fn press(&mut self, at: (f32, f32), now: f64) {
         let settled = self.settled(now);
         if let Some((drive, Some(doc))) = self.as_drive_mut() {
-            drive.press(&doc.inner(), at, settled);
+            drive.press(&doc.inner(), at, now, settled);
             return;
         }
         self.pressed = self.act_at(at).filter(|_| settled);
@@ -947,6 +960,9 @@ mod tests {
         let bare = drawn_name(&format!("a.{}", "é".repeat(5000)), DRAWN_CHARS);
         assert_eq!(bare.chars().count(), DRAWN_CHARS);
         assert!(bare.ends_with("é…"));
+        // A letter and its accent are cut together.
+        let accents = drawn_name(&format!("a{}", "e\u{301}".repeat(5)), 9);
+        assert_eq!(accents, format!("a{}…", "e\u{301}".repeat(3)));
         let real = CopiesAsked::of(&[format!("/{odd}")]).names.remove(0);
         assert_eq!(
             drawn_name(odd, DRAWN_CHARS),

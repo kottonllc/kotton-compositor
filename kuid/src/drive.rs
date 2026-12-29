@@ -9,15 +9,19 @@
 
 use blitz_dom::BaseDocument;
 use kotton_wire::kuid_ipc::{CopiesAsked, DriveCard, DriveCardAnswer, DriveNameRefusal};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::field::{Field, Focus, Form, Held, PromptKey, Said, FIELD_MAX, FIELD_STYLE};
-use crate::pick::{drawn_name, is_on, page, CARD_STYLE};
+use crate::pick::{drawn_name, extension, is_on, page, CARD_STYLE};
 use crate::settings::SETTINGS_STYLE;
 use crate::{escaped, Contrast, Theme, TOKENS_CSS};
 
 /// What one copy means, as the copies row says it once it is opened.
 const ONE_COPY: &str = "Everything in this drive is on this computer and nowhere else. If this \
                         computer is lost or breaks, these files are gone.";
+
+/// What is said of a title that was emptied.
+const NEEDS_A_NAME: &str = "A drive needs a name.";
 
 /// The field, and on the settings card the title it is drawn in. The form's two buttons are Cancel
 /// and Make drive on one card, and on the other the copies row and Done: that is the order Tab goes
@@ -45,6 +49,8 @@ pub(crate) struct Drive {
     form: Form,
     /// Whether the settings card's title is a field.
     renaming: bool,
+    /// The key that made the title a field may still be down. What it repeats is not typed.
+    opening: bool,
     /// Whether the copies row is open.
     open: bool,
     /// The name the daemon was sent and has not answered yet.
@@ -74,6 +80,7 @@ impl Drive {
             card: card.clone(),
             form,
             renaming: false,
+            opening: false,
             open: false,
             sent: None,
             left: 0,
@@ -127,9 +134,7 @@ impl Drive {
     /// Something is over the card: a press is let go of, and text being composed is dropped.
     pub(crate) fn covered(&mut self) {
         self.pressed = None;
-        if self.takes_text() {
-            self.form.key(&PromptKey::Composing(Held::default(), None));
-        }
+        self.form.cancel_composing();
     }
 
     /// **The daemon says what is on the card from now.** What is typed stays. Every field of the
@@ -202,6 +207,29 @@ impl Drive {
         }
     }
 
+    /// The form, for what a person types in it. A refusal is of the name that was there, and goes
+    /// when the name changes.
+    fn typing<T>(&mut self, types: impl FnOnce(&mut Form) -> T) -> T {
+        let was = self.typed().clone();
+        let said = types(&mut self.form);
+        if was != *self.typed() {
+            self.refused = None;
+        }
+        said
+    }
+
+    /// Whether the title is a field with no name in it.
+    fn is_emptied(&self) -> bool {
+        self.renaming && self.typed().as_str().trim().is_empty()
+    }
+
+    /// Say that a drive needs a name, and keep the field for one.
+    fn ask_for_a_name(&mut self) {
+        self.forget_what_was_sent();
+        self.refused = Some(NEEDS_A_NAME.to_owned());
+        self.form.focus_on(NAME);
+    }
+
     /// Whether the field holds a name to send: one is there, and it is not the drive's already.
     fn has_new_name(&self) -> bool {
         let typed = self.typed().as_str().trim();
@@ -216,11 +244,14 @@ impl Drive {
         }
     }
 
-    /// Enter in the field, or Make drive. A new drive with no name is not made, and a title left
-    /// empty or as it was is the name there was.
+    /// Enter in the field, or Make drive. A new drive with no name is not made, a title that was
+    /// emptied asks for one, and one left as it was is the name there was.
     fn send_name(&mut self) {
+        self.form.cancel_composing();
         if self.has_new_name() {
             self.send();
+        } else if self.is_emptied() {
+            self.ask_for_a_name();
         } else if self.renaming {
             self.leave_the_name();
         }
@@ -245,7 +276,8 @@ impl Drive {
         (self.renaming, self.refused, self.closing) = (false, None, false);
     }
 
-    /// Done. A name in the title is sent first, and the card closes once it is taken.
+    /// Done. A name in the title is sent first, and the card closes once it is taken. It stays for a
+    /// title that was emptied.
     fn done(&mut self) {
         if self.renaming && self.has_new_name() {
             // One that was changed since Enter is another name.
@@ -255,6 +287,8 @@ impl Drive {
             self.send();
             self.closing = true;
             self.form.focus_on(Focus::Nowhere);
+        } else if self.is_emptied() {
+            self.ask_for_a_name();
         } else {
             self.said = Some(DriveCardAnswer::Closed);
         }
@@ -262,14 +296,15 @@ impl Drive {
 
     /// Cancel, or Done.
     fn close(&mut self) {
+        self.form.cancel_composing();
         match self.name() {
             Some(_) => self.done(),
             None => self.said = Some(DriveCardAnswer::Closed),
         }
     }
 
-    /// Whether Cancel or Done only closes the card, which waits for nothing.
-    fn only_closes(&self) -> bool {
+    /// Whether Cancel or Done sends no name, and so waits for nothing.
+    fn sends_nothing(&self) -> bool {
         !(self.renaming && self.has_new_name())
     }
 
@@ -281,6 +316,7 @@ impl Drive {
         let presses = matches!(key, PromptKey::Enter)
             || matches!(key, PromptKey::Text(text) if text.as_str() == " ");
         if matches!(key, PromptKey::Escape) {
+            self.form.cancel_composing();
             match (repeat, self.renaming) {
                 (true, _) => {}
                 (false, true) => self.leave_the_name(),
@@ -288,24 +324,29 @@ impl Drive {
             }
             return;
         }
-        if self.closing {
+        // An input method that begins says that nothing is composed, and no key is let go of by it.
+        if !repeat && !matches!(key, PromptKey::Composing(..)) {
+            self.opening = false;
+        }
+        if self.closing || (repeat && self.opening) {
             return;
         }
         if !self.has_field() && self.form.focus() == NAME && !matches!(key, PromptKey::Tab { .. }) {
             if presses && settled && !repeat {
                 self.rename();
+                self.opening = true;
             }
             return;
         }
         let on = self.form.focus();
-        let said = self.form.key(key);
+        let said = self.typing(|form| form.key(key));
         if repeat {
             return;
         }
         match (said, on) {
             (Said::Act, NAME) if settled => self.send_name(),
             (Said::Act, Focus::Act) if self.name().is_some() => {
-                if settled || self.only_closes() {
+                if settled || self.sends_nothing() {
                     self.close();
                 }
             }
@@ -319,7 +360,7 @@ impl Drive {
     /// Put the clipboard's text in the field.
     pub(crate) fn paste(&mut self, text: &str) {
         if self.takes_text() {
-            self.form.paste(text);
+            self.typing(|form| form.paste(text));
         }
     }
 
@@ -336,16 +377,17 @@ impl Drive {
         .find_map(|(selector, part)| is_on(doc, selector, at).then_some(part))
     }
 
-    /// **The left button goes down.** In the field it puts the caret there.
-    pub(crate) fn press(&mut self, doc: &BaseDocument, at: (f32, f32), settled: bool) {
+    /// **The left button goes down.** In the field it puts the caret there, or
+    /// selects the word there where it is the second of a double click.
+    pub(crate) fn press(&mut self, doc: &BaseDocument, at: (f32, f32), now: f64, settled: bool) {
         if self.closing {
             return;
         }
         let part = self.part_at(doc, at);
         if part == Some(Part::Field) {
-            self.form.press(doc, at.0, at.1);
+            self.form.press(doc, at.0, at.1, now);
         }
-        let waits = part != Some(Part::Close) || !self.only_closes();
+        let waits = part != Some(Part::Close) || !self.sends_nothing();
         self.pressed = part.filter(|_| settled || !waits);
     }
 
@@ -371,6 +413,43 @@ impl Drive {
             Part::Copies => self.open = !self.open,
             Part::Title => self.rename(),
             Part::Field | Part::Card => {}
+        }
+    }
+
+    /// Lay out `doc`, which was built from [`Self::html`], with as much of the name in the title as
+    /// there is room for: all of it, or its start, "…" and its extension.
+    pub(crate) fn lay_out(&self, doc: &mut BaseDocument, now: f64) {
+        let find = |selector| doc.query_selector(selector).ok().flatten();
+        let (title, pencil) = (find(".title"), find(".title .pencil"));
+        let words = find(".title span").and_then(|span| doc.get_node(span)?.children.first());
+        let (Some(name), Some(title), Some(pencil), Some(&words)) =
+            (self.name(), title, pencil, words)
+        else {
+            doc.resolve(now);
+            return;
+        };
+        let mut fits = |name: &str| {
+            doc.mutate().set_node_text(words, name);
+            doc.resolve(now);
+            let layout = |id| doc.get_node(id).map(|node| *node.final_layout());
+            layout(title)
+                .zip(layout(pencil))
+                .is_none_or(|(title, last)| last.location.x + last.size.width <= title.size.width)
+        };
+        let name = drawn_name(name, CopiesAsked::NAME_CHARS);
+        if fits(&name) {
+            return;
+        }
+        // An extension there is no room for beside one letter is cut like the rest.
+        for (start, end) in [extension(&name), (name.as_str(), "")] {
+            let letters = start.grapheme_indices(true);
+            let ends: Vec<usize> = letters.map(|(at, letter)| at + letter.len()).collect();
+            let cut = |at: usize| format!("{}…{end}", &start[..at]);
+            let fit = ends.partition_point(|at| fits(&cut(*at)));
+            if let Some(last) = fit.checked_sub(1) {
+                fits(&cut(ends[last]));
+                return;
+            }
         }
     }
 
@@ -523,6 +602,7 @@ fn size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::field::Step;
     use crate::pick::Note;
     use kotton_wire::ipc::SecretText;
 
@@ -772,8 +852,8 @@ mod tests {
         assert!(said(&note, ".selected").is_empty());
     }
 
-    /// So does a paste, and text being composed. Backspace and Delete empty the field, and an
-    /// emptied field sends nothing.
+    /// So does a paste, and text being composed, which leaves the name as it was where it is cancelled.
+    /// Backspace and Delete empty the field.
     #[test]
     fn the_first_letter_typed_replaces_a_selected_name() {
         let mut note = naming();
@@ -796,15 +876,171 @@ mod tests {
         assert!(said(&note, ".typed").is_empty());
         text(&mut note, "你");
         assert_eq!(said(&note, ".naming .typed"), ["你"]);
+        key(&mut note, PromptKey::SelectAll);
+        key(&mut note, PromptKey::Composing("ni".into(), Some(2)));
+        key(&mut note, PromptKey::Composing(Held::default(), None));
+        assert_eq!(said(&note, SELECTED), ["你"]);
+        assert!(said(&note, ".composing").is_empty());
 
         for empties in [PromptKey::Backspace, PromptKey::Delete] {
             let mut note = naming();
             key(&mut note, empties);
             assert!(said(&note, ".typed").is_empty());
-            key(&mut note, PromptKey::Enter);
-            assert_eq!(said(&note, ".title"), ["Letters"]);
-            assert_eq!(note.drive_said(), None);
         }
+    }
+
+    /// **An emptied title is not sent, and says that a drive needs a name**, for Enter, for Done and
+    /// for a click elsewhere on the card. The field stays, and Escape puts the old name back.
+    #[test]
+    fn an_empty_name_says_a_drive_needs_one() {
+        let by_enter = |note: &mut Note| key(note, PromptKey::Enter);
+        let by_done = |note: &mut Note| click(note, ".done");
+        let elsewhere = |note: &mut Note| click(note, ".space");
+        for asks in [by_enter, by_done, elsewhere] as [fn(&mut Note); 3] {
+            for typed in ["", "  "] {
+                let mut note = naming();
+                key(&mut note, PromptKey::Backspace);
+                text(&mut note, typed);
+                for _ in ["at first", "and again"] {
+                    asks(&mut note);
+                    assert_eq!(said(&note, ".refused"), ["A drive needs a name."]);
+                    assert!(note.takes_text(), "the field is there and has the focus");
+                    assert_eq!(note.drive_said(), None);
+                }
+                key(&mut note, PromptKey::Escape);
+                assert_eq!(said(&note, ".title"), ["Letters"]);
+                assert!(said(&note, ".refused").is_empty());
+                assert_eq!(note.drive_said(), None);
+            }
+        }
+        // The answer to a name that was sent before is not one to the empty field.
+        let mut note = naming();
+        text(&mut note, "Notes");
+        key(&mut note, PromptKey::Enter);
+        assert!(note.drive_said().is_some());
+        key(&mut note, PromptKey::SelectAll);
+        key(&mut note, PromptKey::Delete);
+        click(&mut note, ".done");
+        note.drive_is_now(one("Notes", None));
+        lay_out(&mut note, Theme::Light);
+        assert_eq!(said(&note, ".refused"), ["A drive needs a name."]);
+        assert_eq!(note.drive_said(), None);
+        key(&mut note, PromptKey::Escape);
+        assert_eq!(said(&note, ".title"), ["Notes"]);
+    }
+
+    /// **What was said of a name goes when the name changes**, on either card, and not when the caret
+    /// moves or something is selected.
+    #[test]
+    fn a_refusal_goes_when_the_name_is_typed_again() {
+        let changes = [
+            (PromptKey::Text("s".into()), None),
+            (PromptKey::Paste, Some("s")),
+            (PromptKey::Backspace, None),
+        ];
+        for (change, pasted) in changes {
+            for renames in [true, false] {
+                let mut note = if renames {
+                    naming()
+                } else {
+                    up(new_drive(None))
+                };
+                text(&mut note, "Notes");
+                key(&mut note, PromptKey::Enter);
+                assert!(note.drive_said().is_some());
+                let refused = Some(DriveNameRefusal::Taken);
+                note.drive_is_now(if renames {
+                    DriveCard::OneComputer {
+                        name: SecretText::new("Letters"),
+                        space_used: None,
+                        refused,
+                    }
+                } else {
+                    new_drive(refused)
+                });
+                for stays in [
+                    PromptKey::Left,
+                    PromptKey::Select(Step::Home),
+                    PromptKey::Composing("ni".into(), None),
+                    PromptKey::Composing(Held::default(), None),
+                ] {
+                    key(&mut note, stays);
+                    assert_eq!(said(&note, ".refused").len(), 1);
+                }
+                note.typed(&change, pasted.map(Held::from), false, 9.0);
+                lay_out(&mut note, Theme::Light);
+                assert!(said(&note, ".refused").is_empty(), "{change:?}");
+                assert_eq!(note.drive_said(), None);
+            }
+        }
+    }
+
+    /// **What is being composed is no part of the name that is sent**, and takes nothing out of it, for
+    /// Enter, Make drive, Done and a click elsewhere on the card, also after a key that would change the
+    /// name.
+    #[test]
+    fn a_name_sent_while_text_is_composed_is_the_name_before_it() {
+        let by_enter = |note: &mut Note| key(note, PromptKey::Enter);
+        let by_done = |note: &mut Note| click(note, ".done");
+        let elsewhere = |note: &mut Note| click(note, ".space");
+        let by_make = |note: &mut Note| click(note, ".choose");
+        let renaming = [by_enter, by_done, elsewhere] as [fn(&mut Note); 3];
+        let making = [by_enter, by_make] as [fn(&mut Note); 2];
+        let acts = renaming.map(|act| (true, act)).into_iter();
+        let acts = acts.chain(making.map(|act| (false, act)));
+        for (renames, sends) in acts {
+            for (typed, sent) in [("Letters", None), ("Letters!", Some("Letters!"))] {
+                for meanwhile in [PromptKey::Backspace, PromptKey::Delete, PromptKey::Left] {
+                    let (mut note, sent) = if renames {
+                        (naming(), sent)
+                    } else {
+                        (up(new_drive(None)), Some(typed))
+                    };
+                    text(&mut note, typed);
+                    key(&mut note, PromptKey::Select(Step::Left));
+                    key(&mut note, PromptKey::Select(Step::Left));
+                    key(&mut note, PromptKey::Composing("ni".into(), None));
+                    key(&mut note, meanwhile);
+                    assert_eq!(said(&note, ".composing"), ["ni"]);
+                    sends(&mut note);
+                    assert!(said(&note, ".composing").is_empty());
+                    let named = match note.drive_said() {
+                        Some(DriveCardAnswer::Named(name)) => Some(name.expose().to_owned()),
+                        _ => None,
+                    };
+                    assert_eq!(named.as_deref(), sent);
+                }
+            }
+        }
+    }
+
+    /// **A key held on the title opens the field and types nothing in it**, also where an input
+    /// method says that it begins. Once it is let go of, it types.
+    #[test]
+    fn a_space_held_on_the_title_keeps_the_name_selected() {
+        let mut note = up(one("Letters", None));
+        key(&mut note, PromptKey::Tab { back: false });
+        text(&mut note, " ");
+        for begins in [false, true] {
+            if begins {
+                key(&mut note, PromptKey::Composing(Held::default(), None));
+            }
+            for _ in 0..3 {
+                note.typed(&PromptKey::Text(" ".into()), None, true, 9.0);
+                lay_out(&mut note, Theme::Light);
+                assert_eq!(said(&note, SELECTED), ["Letters"]);
+            }
+        }
+        text(&mut note, "a");
+        note.typed(&PromptKey::Text("a".into()), None, true, 9.0);
+        lay_out(&mut note, Theme::Light);
+        assert_eq!(said(&note, ".typed"), ["aa"]);
+        // Text an input method composes is not the held key's.
+        let mut note = up(one("Letters", None));
+        key(&mut note, PromptKey::Tab { back: false });
+        text(&mut note, " ");
+        key(&mut note, PromptKey::Composing("ni".into(), None));
+        assert_eq!(said(&note, ".composing"), ["ni"]);
     }
 
     /// Left and Home leave the caret before it, Right and End after it, and a click where it is.
@@ -830,6 +1066,13 @@ mod tests {
         note.press(at, 9.0);
         lay_out(&mut note, Theme::Light);
         assert!(said(&note, SELECTED).is_empty());
+        // The second press of a double click, and what is typed in the place of the word.
+        note.press(at, 9.2);
+        assert_eq!(note.release_at(at), None);
+        lay_out(&mut note, Theme::Light);
+        assert_eq!(said(&note, SELECTED), ["Letters"]);
+        assert_eq!(note.drive_said(), None);
+        key(&mut note, PromptKey::Left);
         text(&mut note, "-");
         assert_eq!(said(&note, ".naming .typed").concat(), "-Letters");
     }
@@ -837,7 +1080,7 @@ mod tests {
     /// **A name is text wherever it is drawn**: in the title, in its field and in a refusal.
     #[test]
     fn a_name_brings_no_markup_to_the_card() {
-        let odd = "<b class=\"act\">a</b> &amp; \" onclick";
+        let odd = "<b class=\"act\">a</b> &amp; \"";
         let mut note = up(one(odd, None));
         assert_eq!(said(&note, ".title"), [odd]);
         click(&mut note, ".title");
@@ -900,10 +1143,59 @@ mod tests {
         }
     }
 
+    /// **A name too long for the title ends in "…"**, cut between two characters, with what follows
+    /// its last dot kept. The title is one line, whole where there is room, and "Done" stays beside it.
+    #[test]
+    fn a_long_name_in_the_title_ends_in_an_ellipsis() {
+        let line = |note: &Note| {
+            let title = rect(note, ".title");
+            title.3 - title.1
+        };
+        let one_line = line(&up(one("My PC", None)));
+        let cut = |name: &str| {
+            let note = up(one(name, None));
+            assert_eq!(line(&note), one_line, "{name}");
+            let (title, pencil) = (rect(&note, ".title"), rect(&note, ".pencil"));
+            let (words, done) = (rect(&note, ".title span"), rect(&note, ".done"));
+            assert!(words.2 <= pencil.0 && pencil.2 <= title.2 && title.2 < done.0);
+            assert!(done.2 <= rect(&note, ".top").2);
+            said(&note, ".title").concat()
+        };
+        assert_eq!(cut("Letters"), "Letters");
+        for letter in ["W", "i", "é", "e\u{301}", "🇫🇷"] {
+            for name in [letter.repeat(100), format!("{}.old", letter.repeat(100))] {
+                let drawn = cut(&name);
+                let (head, end) = drawn.split_once('…').expect("it is cut");
+                assert_eq!(end, if name.ends_with(".old") { ".old" } else { "" });
+                let kept = head.len() / letter.len();
+                assert!(kept > 1 && letter.repeat(kept) == head, "{drawn}");
+            }
+        }
+
+        // A smaller window cuts it shorter, and a larger one gives it back.
+        let at = |note: &mut Note, width| {
+            let size = (width, SIZE.1);
+            note.lay_out(size, 1.0, Theme::Light, Contrast::Standard, 0.0);
+            said(note, ".title").concat()
+        };
+        let name = "Letters to my sister";
+        let mut note = up(one(name, None));
+        let short = at(&mut note, 260);
+        assert!(short.starts_with("Let") && short.ends_with('…'), "{short}");
+        assert_eq!(at(&mut note, SIZE.0), name);
+        // What follows the dot is not kept where there is no room for it.
+        let mut note = up(one(&format!("W.{}", "W".repeat(15)), None));
+        let short = at(&mut note, 300);
+        assert!(
+            short.starts_with("W.WW") && short.ends_with("W…"),
+            "{short}"
+        );
+    }
+
     /// No word a person reads on either card is one of ours.
     #[test]
     fn the_cards_say_nothing_in_our_own_words() {
-        let mut said = String::new();
+        let mut said = NEEDS_A_NAME.to_owned();
         for why in [
             DriveNameRefusal::Taken,
             DriveNameRefusal::TooLong,
