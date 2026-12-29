@@ -459,9 +459,9 @@ mod tests {
         for (prompt, id, answer) in presses {
             let mut p = laid_out(prompt.clone(), SIZE);
             let (x0, y0, x1, y1) = rect(&p, &format!("#{id}"));
-            let pressed = p.press((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            let pressed = p.press((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0);
             assert_eq!(pressed, Some(Some(answer.clone())));
-            assert_eq!(p.press(2.0, 2.0), None, "the dim is not a button");
+            assert_eq!(p.press(2.0, 2.0, 0.0), None, "the dim is not a button");
 
             assert_eq!(p.key(PromptKey::Enter), None, "nothing has the focus");
             p.key(if id == PROMPT_ACT_ID { BACK } else { TAB });
@@ -638,7 +638,7 @@ mod tests {
         let (x0, y0, x1, y1) = rect(&offer, &format!("#{PROMPT_ACT_ID}"));
         let mut shown = laid_out(words(WORDS), SIZE);
         for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
-            assert_eq!(shown.press(x, y), None);
+            assert_eq!(shown.press(x, y, 0.0), None);
         }
     }
 

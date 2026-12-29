@@ -6,7 +6,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [features]
-kuid-desktop = ["dep:blitz-shell", "dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:anyrender_vello_cpu", "dep:anyrender", "dep:blitz-paint", "dep:kurbo", "dep:peniko", "dep:winit", "dep:serde", "dep:serde_json", "dep:arboard", "dep:unicode-segmentation", "dep:zeroize", "dep:rfd", "dep:winsafe", "dep:nix", "vello-multithreading"]
+kuid-desktop = ["dep:blitz-shell", "dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:anyrender_vello_cpu", "dep:anyrender", "dep:blitz-paint", "dep:kurbo", "dep:peniko", "dep:winit", "dep:serde", "dep:serde_json", "dep:arboard", "dep:unicode-segmentation", "dep:parley", "dep:zeroize", "dep:rfd", "dep:winsafe", "dep:nix", "vello-multithreading"]
 
 # The renderer, as a toggle — the seam IDEA-blitz-03-gpu-windows called "remaining".
 #
@@ -110,6 +110,9 @@ arboard = { version = "3", optional = true }
 # it is dropped, for what they typed. Both are already in the tree, so these add two names.
 unicode-segmentation = { version = "1.13", optional = true }
 zeroize = { version = "1.9", optional = true }
+# What Blitz lays text out with, for the character under a press: Blitz says only which place
+# between two characters is nearest. It must be the version Blitz has.
+parley = { version = "0.11.1", optional = true, default-features = false, features = ["std"] }
 # The computer's own file dialogs (`src/pick.rs`). On Linux its defaults ask the desktop's portal
 # for one, or `zenity` where there is no portal, and the build needs no GTK.
 rfd = { version = "0.17", optional = true }

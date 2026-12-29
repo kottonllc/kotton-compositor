@@ -21,7 +21,7 @@ pub(crate) const SETTINGS_STYLE: &str = "
   margin-left: calc(-1 * var(--space-1)); padding: 0 var(--space-1);
   border-radius: var(--radius-sm); font-size: var(--settings-title);
   font-weight: var(--weight-semibold); line-height: var(--leading-heading); }
-.title span { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.title span { flex: none; white-space: pre; }
 .pencil { flex: none; width: 14px; height: 14px; opacity: 0.6; }
 .done { flex: none; margin-left: auto; padding: var(--space-1) var(--space-2);
   margin-right: calc(-1 * var(--space-2)); border-radius: var(--radius-sm);

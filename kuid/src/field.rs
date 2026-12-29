@@ -7,8 +7,11 @@
 //!
 //! A *character* is what a person sees as one: an extended grapheme cluster.
 
-use blitz_dom::BaseDocument;
+use std::ops::Range;
+
+use blitz_dom::{BaseDocument, Node};
 use kotton_wire::ipc::SecretText;
+use parley::Cluster;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
 
@@ -116,6 +119,8 @@ pub(crate) enum PromptKey {
     Paste,
     /// The chord that selects all of a field.
     SelectAll,
+    /// Shift with a key that moves the caret: what it moves over is selected.
+    Select(Step),
     Enter,
     Escape,
     Backspace,
@@ -130,6 +135,19 @@ pub(crate) enum PromptKey {
     Other,
 }
 
+/// Where a key takes the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Left,
+    Right,
+    Home,
+    End,
+}
+
+/// How long after a press a second one in its place makes a double click, in seconds, and how far
+/// from it that may be, each way. They are Blitz's own.
+const DOUBLE_CLICK: (f64, f32) = (0.5, 2.0);
+
 /// Text being composed at a field's caret. It is drawn and is not part of the value.
 struct Composing {
     text: Held,
@@ -137,8 +155,8 @@ struct Composing {
     caret: Option<usize>,
 }
 
-/// **One line of text a person types.** The caret moves by whole characters; the whole of
-/// the text is selected or none of it is, and nothing is copied out.
+/// **One line of text a person types.** The caret moves by whole characters; what is
+/// between it and the anchor is selected, and nothing is copied out.
 pub(crate) struct Field {
     label: String,
     hint: String,
@@ -147,9 +165,10 @@ pub(crate) struct Field {
     value: Held,
     /// A byte offset into the value, always between two characters.
     caret: usize,
-    /// All of the value is selected: what is typed next goes in its place. Never with an empty
-    /// value, nor while text is being composed. The caret is at the end, and is not drawn.
-    selected: bool,
+    /// The other end of what is selected, as the caret is one; the caret's own place while nothing
+    /// is, and while text is being composed. What is typed next goes in the place of what is
+    /// selected, and the caret is not drawn while anything is.
+    anchor: usize,
     composing: Option<Composing>,
 }
 
@@ -163,7 +182,7 @@ impl Field {
             max,
             value: Held(Zeroizing::new(String::with_capacity(max * BYTES_PER_CHAR))),
             caret: 0,
-            selected: false,
+            anchor: 0,
             composing: None,
         }
     }
@@ -213,22 +232,35 @@ impl Field {
             .unwrap_or(self.value.as_str().len())
     }
 
-    fn remove(&mut self, from: usize, to: usize) {
-        self.value.0.replace_range(from..to, "");
-        self.caret = self.stop_from(from);
+    /// Where the caret goes from where it is.
+    fn step(&self, to: Step) -> usize {
+        match to {
+            Step::Left => self.before(self.caret),
+            Step::Right => self.after(self.caret),
+            Step::Home => 0,
+            Step::End => self.value.as_str().len(),
+        }
+    }
+
+    /// Put the caret at `at`, with nothing selected.
+    fn put_caret(&mut self, at: usize) {
+        (self.anchor, self.caret) = (at, at);
+    }
+
+    /// What is selected, in bytes of the value: empty where nothing is.
+    fn selected(&self) -> Range<usize> {
+        self.anchor.min(self.caret)..self.anchor.max(self.caret)
+    }
+
+    fn remove(&mut self, out: Range<usize>) {
+        let at = out.start;
+        self.value.0.replace_range(out, "");
+        self.put_caret(self.stop_from(at));
     }
 
     fn select_all(&mut self) {
         if self.composing.is_none() {
-            self.caret = self.value.as_str().len();
-            self.selected = self.caret > 0;
-        }
-    }
-
-    /// Take out what is selected, if anything is.
-    fn remove_selected(&mut self) {
-        if std::mem::take(&mut self.selected) {
-            self.remove(0, self.value.as_str().len());
+            (self.anchor, self.caret) = (0, self.value.as_str().len());
         }
     }
 
@@ -238,30 +270,27 @@ impl Field {
     fn insert(&mut self, text: &str) {
         self.composing = None;
         let text = printable(text);
-        if self.selected {
-            let fits = text.as_str().len() <= self.max * BYTES_PER_CHAR
-                && text.as_str().graphemes(true).count() <= self.max;
-            if text.as_str().is_empty() || !fits {
-                return;
-            }
-            self.remove_selected();
-        }
-        let (at, len) = (self.caret, text.as_str().len());
-        if self.value.as_str().len() + len > self.max * BYTES_PER_CHAR {
+        let (value, out) = (self.value.as_str(), self.selected());
+        let room = self.max * BYTES_PER_CHAR;
+        if text.as_str().is_empty() || value.len() - out.len() + text.as_str().len() > room {
             return;
         }
-        self.value.0.insert_str(at, text.as_str());
-        if self.value.as_str().graphemes(true).count() > self.max {
-            self.value.0.replace_range(at..at + len, "");
+        let mut whole = Zeroizing::new(String::with_capacity(room));
+        for part in [&value[..out.start], text.as_str(), &value[out.end..]] {
+            whole.push_str(part);
+        }
+        if whole.graphemes(true).count() > self.max {
             return;
         }
-        self.caret = self.stop_from(at + len);
+        self.value = Held(whole);
+        self.put_caret(self.stop_from(out.start + text.as_str().len()));
     }
 
     fn compose(&mut self, text: &str, caret: Option<usize>) {
         let kept = printable(text);
-        if !kept.as_str().is_empty() {
-            self.remove_selected();
+        let selected = self.selected();
+        if !kept.as_str().is_empty() && !selected.is_empty() {
+            self.remove(selected);
         }
         self.composing = (!kept.as_str().is_empty()).then(|| Composing {
             // The input method counts the characters that were dropped; the drawing does not.
@@ -273,24 +302,27 @@ impl Field {
         });
     }
 
-    /// With all of it selected, Left and Right go to its start and its end, and Backspace and
-    /// Delete empty it.
+    /// With something selected, Left and Right go to its start and its end, and Backspace and
+    /// Delete take it out.
     fn key(&mut self, key: &PromptKey) {
+        let selected = self.selected();
+        let any = !selected.is_empty();
         match key {
-            PromptKey::Text(text) => return self.insert(text.as_str()),
-            PromptKey::Composing(text, caret) => return self.compose(text.as_str(), *caret),
-            PromptKey::SelectAll => return self.select_all(),
-            PromptKey::Backspace | PromptKey::Delete if self.selected => self.remove_selected(),
-            PromptKey::Left if self.selected => self.caret = 0,
-            PromptKey::Backspace => self.remove(self.before(self.caret), self.caret),
-            PromptKey::Delete => self.remove(self.caret, self.after(self.caret)),
-            PromptKey::Left => self.caret = self.before(self.caret),
-            PromptKey::Right => self.caret = self.after(self.caret),
-            PromptKey::Home => self.caret = 0,
-            PromptKey::End => self.caret = self.value.as_str().len(),
-            _ => return,
+            PromptKey::Text(text) => self.insert(text.as_str()),
+            PromptKey::Composing(text, caret) => self.compose(text.as_str(), *caret),
+            PromptKey::SelectAll => self.select_all(),
+            PromptKey::Select(to) if self.composing.is_none() => self.caret = self.step(*to),
+            PromptKey::Backspace | PromptKey::Delete if any => self.remove(selected),
+            PromptKey::Left if any => self.put_caret(selected.start),
+            PromptKey::Right if any => self.put_caret(selected.end),
+            PromptKey::Backspace => self.remove(self.before(self.caret)..self.caret),
+            PromptKey::Delete => self.remove(self.caret..self.after(self.caret)),
+            PromptKey::Left => self.put_caret(self.step(Step::Left)),
+            PromptKey::Right => self.put_caret(self.step(Step::Right)),
+            PromptKey::Home => self.put_caret(self.step(Step::Home)),
+            PromptKey::End => self.put_caret(self.step(Step::End)),
+            _ => {}
         }
-        self.selected = false;
     }
 
     /// Put the caret at `drawn`, a byte offset into the line as it is drawn with the value
@@ -300,13 +332,28 @@ impl Field {
         if self.composing.is_some() {
             return;
         }
-        self.selected = false;
-        self.caret = if self.masked && !shown {
+        let at = if self.masked && !shown {
             self.stops().nth(drawn / DOT.len())
         } else {
             self.stops().rev().find(|s| *s <= drawn)
+        };
+        self.put_caret(at.unwrap_or(self.value.as_str().len()));
+    }
+
+    /// Select the word that the character at `under` is in, with the caret at its end. `under` is a
+    /// byte offset into the line as it is drawn. Spaces beside each other are a word too. Of a masked
+    /// field it is all of it: where a word ends is not to be seen.
+    fn select_word(&mut self, under: usize) {
+        if self.masked {
+            return self.select_all();
         }
-        .unwrap_or(self.value.as_str().len());
+        if self.composing.is_some() {
+            return;
+        }
+        let mut words = self.value.as_str().split_word_bound_indices().rev();
+        if let Some((start, word)) = words.find(|(start, _)| *start <= under) {
+            (self.anchor, self.caret) = (start, self.stop_from(start + word.len()));
+        }
     }
 
     /// `text` as it is drawn: itself, or a dot for each character.
@@ -319,17 +366,16 @@ impl Field {
     }
 
     /// The field's markup: its label, and its well with the text and, when it has the focus,
-    /// the caret, which is there and not drawn while the text is selected.
+    /// the caret, which is there and not drawn while any of the text is selected.
     fn html(&self, number: usize, focused: bool, shown: bool) -> String {
         let value = self.value.as_str();
-        let (head, tail) = value.split_at_checked(self.caret).unwrap_or((value, ""));
-        let typed = |text: &str| {
+        let selected = self.selected();
+        let typed = |text: &str, class: &str| {
             let face = self.face(text, shown);
             if face.is_empty() {
                 face
             } else {
-                let selected = if self.selected { " selected" } else { "" };
-                format!("<span class=\"typed{selected}\">{face}</span>")
+                format!("<span class=\"{class}\">{face}</span>")
             }
         };
         let caret = |hidden: bool| {
@@ -353,8 +399,14 @@ impl Field {
                 };
                 format!("{}{}{}", part(a), caret(c.caret.is_none()), part(b))
             }
-            None if focused => caret(self.selected),
+            None if focused => caret(!selected.is_empty()),
             None => String::new(),
+        };
+        let middle = typed(&value[selected.clone()], "typed selected");
+        let (left, right) = if self.caret == selected.start {
+            (at_caret, middle)
+        } else {
+            (middle, at_caret)
         };
         let hint = if value.is_empty() && self.composing.is_none() {
             // A line with nothing in it is laid out with no width, and the control beside it
@@ -376,12 +428,12 @@ impl Field {
         format!(
             "<div class=\"field\"><p class=\"label\">{label}</p>\
              <div class=\"well{on}\" id=\"{FIELD_ID}{number}\">\
-             <div class=\"line\" id=\"{LINE_ID}{number}\">{head}{at_caret}{tail}{hint}</div>\
+             <div class=\"line\" id=\"{LINE_ID}{number}\">{head}{left}{right}{tail}{hint}</div>\
              {show}</div></div>",
             on = if focused { " on" } else { "" },
             label = crate::escaped(&self.label),
-            head = typed(head),
-            tail = typed(tail),
+            head = typed(&value[..selected.start], "typed"),
+            tail = typed(&value[selected.end..], "typed"),
         )
     }
 }
@@ -408,6 +460,24 @@ pub(crate) enum Said {
     Act,
 }
 
+/// A press in a field: which one, where in the document, and when.
+struct Click {
+    field: usize,
+    at: (f32, f32),
+    when: f64,
+}
+
+impl Click {
+    /// Whether `next` is the second press of a double click that began with this one.
+    fn is_doubled_by(&self, next: &Self) -> bool {
+        let (within, apart) = DOUBLE_CLICK;
+        self.field == next.field
+            && next.when - self.when < within
+            && (self.at.0 - next.at.0).abs() <= apart
+            && (self.at.1 - next.at.1).abs() <= apart
+    }
+}
+
 /// **The fields of one prompt, in order, and its buttons.** It holds which of them has the
 /// focus, and whether a masked field is being shown.
 pub(crate) struct Form {
@@ -417,6 +487,8 @@ pub(crate) struct Form {
     declines: bool,
     /// The masked field whose control is held down.
     shown: Option<usize>,
+    /// The last press that put a caret in a field, until another makes it a double click.
+    clicked: Option<Click>,
     revision: u64,
 }
 
@@ -433,6 +505,7 @@ impl Form {
             fields,
             declines: true,
             shown: None,
+            clicked: None,
             revision: 0,
         }
     }
@@ -486,7 +559,7 @@ impl Form {
         if focus != self.focus {
             if let Some(field) = self.focused_mut() {
                 field.composing = None;
-                field.selected = false;
+                field.put_caret(field.caret);
             }
             self.focus = focus;
         }
@@ -544,10 +617,11 @@ impl Form {
         }
     }
 
-    /// **A press at `(x, y)`** in `doc`, which was built from [`Self::html`]. A button is
-    /// pressed; a field takes the focus with its caret at the press; a masked field's control
-    /// shows what was typed until [`Self::released`].
-    pub(crate) fn press(&mut self, doc: &BaseDocument, x: f32, y: f32) -> Said {
+    /// **A press at `(x, y)`** in `doc`, which was built from [`Self::html`], at `now`, in seconds. A
+    /// button is pressed; a field takes the focus with its caret at the press, and the second press
+    /// of a double click selects the word there; a masked field's control shows what was typed until
+    /// [`Self::released`].
+    pub(crate) fn press(&mut self, doc: &BaseDocument, x: f32, y: f32, now: f64) -> Said {
         let mut at = doc.hit(x, y).map(|hit| hit.node_id);
         while let Some(node) = at.and_then(|id| doc.get_node(id)) {
             let id = node
@@ -569,11 +643,22 @@ impl Form {
                 self.shown = Some(n);
                 return Said::Nothing;
             } else if let Some(n) = number(FIELD_ID) {
-                let drawn = offset_at(doc, n, x, y);
+                let click = Click {
+                    field: n,
+                    at: (x, y),
+                    when: now,
+                };
+                let first = self.clicked.take();
+                let double = first.is_some_and(|first| first.is_doubled_by(&click));
                 self.revision += 1;
                 self.set_focus(Focus::Field(n));
-                let shown = self.shown == Some(n);
-                self.fields[n].click(drawn, shown);
+                if double {
+                    self.fields[n].select_word(character_at(doc, n, x, y));
+                } else {
+                    let shown = self.shown == Some(n);
+                    self.fields[n].click(offset_at(doc, n, x, y), shown);
+                    self.clicked = Some(click);
+                }
                 return Said::Nothing;
             }
             at = node.parent;
@@ -615,15 +700,30 @@ impl Form {
 
 /// The byte offset, in field `n`'s line as it is drawn, nearest to `(x, y)`.
 fn offset_at(doc: &BaseDocument, n: usize, x: f32, y: f32) -> usize {
-    doc.query_selector(&format!("#{LINE_ID}{n}"))
-        .ok()
-        .flatten()
-        .and_then(|id| doc.get_node(id))
-        .and_then(|line| {
-            let at = line.absolute_position(0.0, 0.0);
-            line.text_offset_at_point(x - at.x, y - at.y)
+    line_at(doc, n, x, y)
+        .and_then(|(line, x, y)| line.text_offset_at_point(x, y))
+        .unwrap_or(0)
+}
+
+/// The byte offset, in field `n`'s line as it is drawn, of the character under `(x, y)`, or of the
+/// one nearest to it.
+fn character_at(doc: &BaseDocument, n: usize, x: f32, y: f32) -> usize {
+    line_at(doc, n, x, y)
+        .and_then(|(line, x, y)| {
+            let layout = &line.element_data()?.inline_layout_data.as_ref()?.layout;
+            let scale = layout.scale();
+            let (character, _) = Cluster::from_point(layout, x * scale, y * scale)?;
+            Some(character.text_range().start)
         })
         .unwrap_or(0)
+}
+
+/// Field `n`'s line, and where `(x, y)` is in it.
+fn line_at(doc: &BaseDocument, n: usize, x: f32, y: f32) -> Option<(&Node, f32, f32)> {
+    let line = doc.query_selector(&format!("#{LINE_ID}{n}")).ok()??;
+    let line = doc.get_node(line)?;
+    let at = line.absolute_position(0.0, 0.0);
+    Some((line, x - at.x, y - at.y))
 }
 
 #[cfg(test)]
@@ -699,7 +799,10 @@ mod tests {
             keys(&mut form, &[Tab { back: true }, SelectAll, Delete]);
             assert_eq!(value(&form, 0), "");
             keys(&mut form, &[SelectAll]);
-            assert!(!form.fields[0].selected, "there is nothing to select");
+            assert!(
+                form.fields[0].selected().is_empty(),
+                "there is nothing to select"
+            );
             // Text being composed is the input method's.
             keys(
                 &mut form,
@@ -707,6 +810,151 @@ mod tests {
             );
             assert!(!selected(&form));
         }
+    }
+
+    /// What is drawn as selected in the field that has the focus.
+    fn chosen(form: &Form) -> &str {
+        let (n, _) = form.focused().unwrap();
+        let field = &form.fields[n];
+        &field.value.as_str()[field.selected()]
+    }
+
+    /// **Shift with an arrow, Home or End selects from where the caret was**, by whole characters,
+    /// either way. What is typed, pasted or composed goes in its place, Backspace and Delete take it
+    /// out, and a key that moves the caret drops it.
+    #[test]
+    fn shift_and_an_arrow_select_from_the_caret() {
+        use PromptKey::*;
+        let family = "👩‍👩‍👧";
+        let whole = format!("ab{family}cd");
+        // The caret is after the family.
+        let at_the_middle = || {
+            let mut form = one(name(FIELD_MAX), &whole);
+            keys(&mut form, &[Left, Left]);
+            form
+        };
+        for (steps, selects) in [
+            (&[Step::Left][..], family),
+            (&[Step::Left, Step::Left], &format!("b{family}")),
+            (&[Step::Left, Step::Right], ""),
+            (&[Step::Left, Step::Right, Step::Right], "c"),
+            (&[Step::Home], &format!("ab{family}")),
+            (&[Step::End], "cd"),
+            (&[Step::Home, Step::End, Step::End, Step::Right], "cd"),
+        ] {
+            let mut form = at_the_middle();
+            keys(
+                &mut form,
+                &steps.iter().copied().map(Select).collect::<Vec<_>>(),
+            );
+            assert_eq!(chosen(&form), selects, "{steps:?}");
+            let drawn = format!("<span class=\"typed selected\">{selects}</span>");
+            assert_eq!(form.html().contains(&drawn), !selects.is_empty());
+            assert_eq!(form.html().contains("caret hidden"), !selects.is_empty());
+        }
+        let back = [Select(Step::Left), Select(Step::Left)];
+        for (key, then) in [
+            (text("1"), "a1cd".to_owned()),
+            (Backspace, "acd".to_owned()),
+            (Delete, "acd".to_owned()),
+            (Composing("に".into(), None), "acd".to_owned()),
+            (Left, whole.clone()),
+            (Right, whole.clone()),
+            (Home, whole.clone()),
+            (End, whole.clone()),
+        ] {
+            let mut form = at_the_middle();
+            keys(&mut form, &back);
+            keys(&mut form, &[key]);
+            assert_eq!((value(&form, 0), chosen(&form)), (&then[..], ""));
+        }
+        // Left goes to the start of what was selected, and Right to its end.
+        for (key, then) in [
+            (Left, format!("a.b{family}cd")),
+            (Right, format!("ab{family}.cd")),
+        ] {
+            let mut form = at_the_middle();
+            keys(&mut form, &back);
+            keys(&mut form, &[key, text(".")]);
+            assert_eq!(value(&form, 0), then);
+        }
+        // What does not fit in its place leaves it, and the rest counts.
+        let mut form = one(name(4), "abcd");
+        keys(&mut form, &back);
+        form.paste("123");
+        assert_eq!((value(&form, 0), chosen(&form)), ("abcd", "cd"));
+        form.paste("12");
+        assert_eq!(value(&form, 0), "ab12");
+        assert_eq!(form.fields[0].value.0.capacity(), 4 * BYTES_PER_CHAR);
+        // Text being composed is the input method's.
+        keys(
+            &mut form,
+            &[Composing("b".into(), None), Select(Step::Home)],
+        );
+        assert_eq!(chosen(&form), "");
+        // A masked field draws dots for it, and tells nothing of them.
+        let mut form = one(Field::masked("Passphrase", FIELD_MAX), "secret");
+        keys(&mut form, &back);
+        assert!(form
+            .html()
+            .contains("<span class=\"typed selected\">••</span>"));
+        assert!(!form.html().contains("secr"));
+    }
+
+    /// **A double click selects the word that the character under it is in**, wherever on it, and all of
+    /// a masked field. Two presses that are apart, or not soon after each other, are two.
+    #[test]
+    fn a_double_click_selects_the_word() {
+        let step = advance();
+        let typed = "My old, 日本 e\u{301}t";
+        let press = |form: &mut Form, x: f32, now: f64| {
+            let doc = laid_out(form);
+            let (left, y, _, h) = rect(&doc.inner(), &format!("{LINE_ID}0"));
+            let said = form.press(&doc.inner(), left + x, y + h / 2.0, now);
+            assert_eq!(said, Said::Nothing);
+        };
+        // Each letter from its left edge to its right.
+        for (letter, selects) in [
+            (0.1, "My"),
+            (1.9, "My"),
+            (2.1, " "),
+            (2.9, " "),
+            (3.1, "old"),
+            (5.9, "old"),
+            (6.1, ","),
+        ] {
+            let mut form = one(name(FIELD_MAX), typed);
+            for now in [1.0, 1.4] {
+                assert_eq!(chosen(&form), "");
+                press(&mut form, letter * step, now);
+            }
+            assert_eq!(chosen(&form), selects, "a press at {letter}");
+            // A third is a click again.
+            press(&mut form, letter * step, 1.5);
+            assert_eq!(chosen(&form), "");
+        }
+        // Past the end it is the last one, whose accent is a part of it.
+        let mut form = one(name(FIELD_MAX), typed);
+        press(&mut form, 30.0 * step, 1.0);
+        press(&mut form, 30.0 * step, 1.1);
+        assert_eq!(chosen(&form), "e\u{301}t");
+        form.key(&text("x"));
+        assert_eq!(value(&form, 0), "My old, 日本 x");
+
+        for (x, now) in [(0.5 * step, 1.6), (0.5 * step + 3.0, 1.1)] {
+            let mut form = one(name(FIELD_MAX), typed);
+            press(&mut form, 0.5 * step, 1.0);
+            press(&mut form, x, now);
+            assert_eq!(chosen(&form), "");
+        }
+        let mut masked = one(Field::masked("Passphrase", FIELD_MAX), "two words");
+        press(&mut masked, 0.5 * step, 1.0);
+        press(&mut masked, 0.5 * step, 1.1);
+        assert_eq!(chosen(&masked), "two words");
+        let mut empty = one(name(FIELD_MAX), "");
+        press(&mut empty, 0.5 * step, 1.0);
+        press(&mut empty, 0.5 * step, 1.1);
+        assert_eq!(chosen(&empty), "");
     }
 
     #[test]
@@ -896,18 +1144,18 @@ mod tests {
             let (x, y, _, h) = rect(&inner, &format!("{LINE_ID}{n}"));
             let mid = y + h / 2.0;
             for (press, at) in [(x + 3.2 * step, 4), (x + 2.8 * step, 4), (x - 6.0, 0)] {
-                assert_eq!(form.press(&inner, press, mid), Said::Nothing);
+                assert_eq!(form.press(&inner, press, mid, 0.0), Said::Nothing);
                 assert_eq!(form.focus(), Focus::Field(n));
                 assert_eq!(form.fields[n].caret, at, "field {n}, a press at {press}");
             }
-            form.press(&inner, x + 20.0 * step, mid);
+            form.press(&inner, x + 20.0 * step, mid, 0.0);
             assert_eq!(form.fields[n].caret, 6);
         }
         // An empty field's hint is not text to stand in.
         let mut empty = two();
         let doc = laid_out(&empty);
         let (x, y, _, h) = rect(&doc.inner(), &format!("{LINE_ID}0"));
-        empty.press(&doc.inner(), x + 2.8 * step, y + h / 2.0);
+        empty.press(&doc.inner(), x + 2.8 * step, y + h / 2.0, 0.0);
         assert_eq!(empty.fields[0].caret, 0);
         // The two buttons, and the ground.
         for (id, said) in [
@@ -915,9 +1163,12 @@ mod tests {
             (PROMPT_ACT_ID, Said::Act),
         ] {
             let (x, y, w, h) = rect(&doc.inner(), id);
-            assert_eq!(empty.press(&doc.inner(), x + w / 2.0, y + h / 2.0), said);
+            assert_eq!(
+                empty.press(&doc.inner(), x + w / 2.0, y + h / 2.0, 0.0),
+                said
+            );
         }
-        assert_eq!(empty.press(&doc.inner(), 1.0, 1.0), Said::Nothing);
+        assert_eq!(empty.press(&doc.inner(), 1.0, 1.0, 0.0), Said::Nothing);
     }
 
     /// A masked field shows what was typed while its control is held, and not after.
@@ -929,7 +1180,7 @@ mod tests {
         let (x, y, w, h) = rect(&doc.inner(), &format!("{SHOW_ID}0"));
         let before = form.revision();
         assert_eq!(
-            form.press(&doc.inner(), x + w / 2.0, y + h / 2.0),
+            form.press(&doc.inner(), x + w / 2.0, y + h / 2.0, 0.0),
             Said::Nothing
         );
         assert!(form.html().contains(">wéi<"));
