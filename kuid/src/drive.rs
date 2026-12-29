@@ -851,7 +851,7 @@ mod tests {
         assert!(said(&note, ".selected").is_empty());
     }
 
-    /// So does a paste, and text being composed, which leaves the field empty where it is cancelled.
+    /// So does a paste, and text being composed, which leaves the name as it was where it is cancelled.
     /// Backspace and Delete empty the field.
     #[test]
     fn the_first_letter_typed_replaces_a_selected_name() {
@@ -878,7 +878,8 @@ mod tests {
         key(&mut note, PromptKey::SelectAll);
         key(&mut note, PromptKey::Composing("ni".into(), Some(2)));
         key(&mut note, PromptKey::Composing(Held::default(), None));
-        assert!(said(&note, ".typed, .composing").is_empty());
+        assert_eq!(said(&note, SELECTED), ["你"]);
+        assert!(said(&note, ".composing").is_empty());
 
         for empties in [PromptKey::Backspace, PromptKey::Delete] {
             let mut note = naming();
@@ -935,7 +936,6 @@ mod tests {
             (PromptKey::Text("s".into()), None),
             (PromptKey::Paste, Some("s")),
             (PromptKey::Backspace, None),
-            (PromptKey::Composing("ni".into(), None), None),
         ];
         for (change, pasted) in changes {
             for renames in [true, false] {
@@ -957,7 +957,12 @@ mod tests {
                 } else {
                     new_drive(refused)
                 });
-                for stays in [PromptKey::Left, PromptKey::Select(Step::Home)] {
+                for stays in [
+                    PromptKey::Left,
+                    PromptKey::Select(Step::Home),
+                    PromptKey::Composing("ni".into(), None),
+                    PromptKey::Composing(Held::default(), None),
+                ] {
                     key(&mut note, stays);
                     assert_eq!(said(&note, ".refused").len(), 1);
                 }
@@ -965,6 +970,29 @@ mod tests {
                 lay_out(&mut note, Theme::Light);
                 assert!(said(&note, ".refused").is_empty(), "{change:?}");
                 assert_eq!(note.drive_said(), None);
+            }
+        }
+    }
+
+    /// **What is being composed takes nothing out of the name that is sent**, by a click elsewhere on
+    /// the card or by Done.
+    #[test]
+    fn a_name_sent_while_text_is_composed_is_the_name_before_it() {
+        for sends in [".space", ".done"] {
+            for (typed, sent) in [("", None), ("!", Some("Letters!"))] {
+                let mut note = naming();
+                key(&mut note, PromptKey::End);
+                text(&mut note, typed);
+                key(&mut note, PromptKey::Select(Step::Left));
+                key(&mut note, PromptKey::Select(Step::Left));
+                key(&mut note, PromptKey::Composing("ni".into(), None));
+                assert_eq!(said(&note, ".composing"), ["ni"]);
+                click(&mut note, sends);
+                let named = match note.drive_said() {
+                    Some(DriveCardAnswer::Named(name)) => Some(name.expose().to_owned()),
+                    _ => None,
+                };
+                assert_eq!(named.as_deref(), sent, "{sends}");
             }
         }
     }

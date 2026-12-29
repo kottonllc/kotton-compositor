@@ -166,8 +166,9 @@ pub(crate) struct Field {
     /// A byte offset into the value, always between two characters.
     caret: usize,
     /// The other end of what is selected, as the caret is one; the caret's own place while nothing
-    /// is, and while text is being composed. What is typed next goes in the place of what is
-    /// selected, and the caret is not drawn while anything is.
+    /// is. What is typed next goes in the place of what is selected, and the caret is not drawn while
+    /// anything is. Text being composed is drawn there, and what is selected is in the value until it
+    /// is committed.
     anchor: usize,
     composing: Option<Composing>,
 }
@@ -288,10 +289,6 @@ impl Field {
 
     fn compose(&mut self, text: &str, caret: Option<usize>) {
         let kept = printable(text);
-        let selected = self.selected();
-        if !kept.as_str().is_empty() && !selected.is_empty() {
-            self.remove(selected);
-        }
         self.composing = (!kept.as_str().is_empty()).then(|| Composing {
             // The input method counts the characters that were dropped; the drawing does not.
             caret: caret.map(|at| {
@@ -352,7 +349,8 @@ impl Field {
         }
         let mut words = self.value.as_str().split_word_bound_indices().rev();
         if let Some((start, word)) = words.find(|(start, _)| *start <= under) {
-            (self.anchor, self.caret) = (start, self.stop_from(start + word.len()));
+            let end = start + word.len();
+            (self.anchor, self.caret) = (self.stop_from(start), self.stop_from(end));
         }
     }
 
@@ -402,7 +400,10 @@ impl Field {
             None if focused => caret(!selected.is_empty()),
             None => String::new(),
         };
-        let middle = typed(&value[selected.clone()], "typed selected");
+        let middle = match &self.composing {
+            Some(_) => String::new(),
+            None => typed(&value[selected.clone()], "typed selected"),
+        };
         let (left, right) = if self.caret == selected.start {
             (at_caret, middle)
         } else {
@@ -857,7 +858,6 @@ mod tests {
             (text("1"), "a1cd".to_owned()),
             (Backspace, "acd".to_owned()),
             (Delete, "acd".to_owned()),
-            (Composing("に".into(), None), "acd".to_owned()),
             (Left, whole.clone()),
             (Right, whole.clone()),
             (Home, whole.clone()),
@@ -868,6 +868,18 @@ mod tests {
             keys(&mut form, &[key]);
             assert_eq!((value(&form, 0), chosen(&form)), (&then[..], ""));
         }
+        // Composed text is drawn in its place, and takes it once it is committed. One that is cancelled
+        // leaves it.
+        let mut form = at_the_middle();
+        keys(&mut form, &back);
+        keys(&mut form, &[Composing("に".into(), None)]);
+        assert!(!form.html().contains(family) && form.html().contains(">に<"));
+        assert_eq!(value(&form, 0), whole);
+        keys(&mut form, &[Composing("".into(), None)]);
+        assert_eq!(chosen(&form), format!("b{family}"));
+        assert!(form.html().contains("typed selected"));
+        keys(&mut form, &[Composing("に".into(), None), text("日")]);
+        assert_eq!(value(&form, 0), "a日cd");
         // Left goes to the start of what was selected, and Right to its end.
         for (key, then) in [
             (Left, format!("a.b{family}cd")),
@@ -951,6 +963,10 @@ mod tests {
         press(&mut masked, 0.5 * step, 1.0);
         press(&mut masked, 0.5 * step, 1.1);
         assert_eq!(chosen(&masked), "two words");
+        // A word can start inside a character: this sign is one with the letter after it.
+        let mut form = one(name(FIELD_MAX), "x \u{600}アイ");
+        form.fields[0].select_word(4);
+        assert_eq!(chosen(&form), "イ");
         let mut empty = one(name(FIELD_MAX), "");
         press(&mut empty, 0.5 * step, 1.0);
         press(&mut empty, 0.5 * step, 1.1);
