@@ -194,8 +194,8 @@ names an app. What is typed on one goes to the daemon and is in no log.
 
 "New drive" has a field for the name, with the keyboard, "Cancel" and "Make drive". The other card
 has the drive's name, "Done", a row that says there is one copy and opens to say what that means,
-and a row with the space the drive uses on this computer, which has no number until the daemon says
-one. A click on the name, or Enter on it, makes it a field. Enter, or a click elsewhere on the card,
+and a "Files and Trash" row with the size of the files in the drive, Trash included, which has no
+number until the daemon says one. A click on the name, or Enter on it, makes it a field. Enter, or a click elsewhere on the card,
 sends the name. Escape leaves it as it was, and closes the card where no name is being changed. A name
 that is empty or as it was is not sent.
 
