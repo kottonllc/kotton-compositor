@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Draws the desk in kuid on a virtual X display, in each theme, and saves a picture of each:
-# desk-light.png and desk-dark.png. Then the card that asks before a file is opened in another
+# desk-light.png and desk-dark.png. Then an app's page over that desk whose field has just asked for
+# the focus: app-field-light.png and app-field-dark.png. Then the card that asks before a file is opened in another
 # program, over an app's window on that desk: outside-card-light.png and outside-card-dark.png.
 # The CPU build of kuid is sent the frames the daemon would send it, with the pages the desk
 # itself draws, for a person called Marisol. No daemon and no graphics card. It needs what `scripts/window.sh` needs, and ImageMagick's `import` and
@@ -50,6 +51,40 @@ ask() {
     printf "\\x$(printf %02x $((n & 255)))\\x$(printf %02x $((n >> 8)))\\x00\\x00%s" "$json" >&3
 }
 
+# field <theme>: opens a window whose page has a field with `autofocus` in it, and takes its picture
+# with the value selected, before anything is pressed. Then it types over the value, and kuid sends
+# the app the new one.
+field() {
+    local theme="$1" app='"handle":"00000000-0000-4000-8000-000000000004"' page
+    ask "{\"SurfaceOpen\":{$app,\"role\":\"Window\",\"title\":\"Files\",\"edge\":null,\"width\":600,\"height\":300}}"
+    page='{"templates":[{"id":1,"roots":[{"t":"el","tag":"div","attrs":[
+        {"t":"static","name":"style","value":"padding:24px;font:16px sans-serif"}],"children":[
+        {"t":"el","tag":"style","children":[{"t":"text","s":"body{margin:0;background:#fbfaf6;color:#1b1b18}
+            input{width:260px;height:32px;border:1px solid #1f4a3f;border-radius:6px;padding:0 8px;font-size:16px}
+            @media (prefers-color-scheme:dark){body{background:#16201d;color:#e8e6df}
+            input{border-color:#7fb3a3;background:#0e1513;color:#e8e6df}}"}]},
+        {"t":"el","tag":"input","attrs":[{"t":"static","name":"value","value":"Letter to Zoe.docx"},
+            {"t":"static","name":"autofocus","value":"true"}]}]}]}],
+        "mutations":[{"op":"load_template","tpl":1,"index":0,"id":1},
+        {"op":"assign_node_id","path":[1],"id":2},{"op":"append_children","id":0,"m":1}]}'
+    page="$(tr '\n' ' ' <<< "$page")"
+    ask "{\"SurfaceCommit\":{$app,\"patch\":\"$({ printf '\x02'; printf '%s' "$page"; } | base64 -w0)\"}}"
+    sleep 2
+    look || fail "the $theme desk went away under a field"
+    cp "$work/seen.png" "$pictures/app-field-$theme.png"
+    echo "desk: $pictures/app-field-$theme.png"
+    xdotool search --name '^Kotton$' windowfocus --sync type --delay 20 Zoe
+    for _ in $(seq 20); do
+        if grep -aq '"value":"Zoe"' "$work/out"; then
+            ask "{\"SurfaceClose\":{$app}}"
+            sleep 1
+            return
+        fi
+        sleep 0.5
+    done
+    fail "what was typed in the $theme field was not sent to its app"
+}
+
 # card <theme> <ground>: opens a window over the desk that is drawn, raises the card for it, and
 # takes its picture once the desk is dimmed.
 card() {
@@ -95,6 +130,7 @@ picture() {
             look || fail "the $theme desk went away"
             cp "$work/seen.png" "$pictures/desk-$theme.png"
             echo "desk: $pictures/desk-$theme.png, $(identify -format '%wx%h' "$work/seen.png")"
+            field "$theme"
             card "$theme" "$ground"
             exec 3>&-
             wait "$pid" || true

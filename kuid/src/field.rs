@@ -98,7 +98,7 @@ impl From<&str> for Held {
 }
 
 /// `text` without its line breaks and control characters.
-fn printable(text: &str) -> Held {
+pub(crate) fn printable(text: &str) -> Held {
     let mut kept = Zeroizing::new(String::with_capacity(text.len()));
     kept.extend(
         text.chars()

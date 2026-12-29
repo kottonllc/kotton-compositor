@@ -51,6 +51,8 @@ use kotton_wire::{SurfaceHandle, SurfaceRole};
 use std::io;
 use tracing_subscriber::{fmt, EnvFilter};
 
+#[cfg(feature = "kuid-desktop")]
+mod app_field;
 #[cfg(all(test, feature = "kuid-desktop"))]
 mod desk;
 #[cfg(feature = "kuid-desktop")]
@@ -900,6 +902,8 @@ struct KuidApp {
     prompt_ime: Option<PromptIme>,
     /// The keys that are down, and what is still to be consumed after a prompt ended.
     typing: Typing,
+    /// The text field in an app's page that has the keys.
+    app_field: app_field::AppField,
     /// The OS clipboard bridge (RFC-0032). The compositor owns the clipboard.
     clipboard: Box<dyn ClipboardBridge>,
     /// The surface that is the desktop. Composited guests render INTO its window
@@ -16721,6 +16725,7 @@ impl KuidApp {
             last_move_at: std::time::Instant::now(),
             why,
             prompt_ime: None,
+            app_field: Default::default(),
             typing: Typing::default(),
             clipboard: Box::new(ArboardBridge),
             // Nobody has opened a `Background` yet. Whichever one does is
@@ -17843,7 +17848,7 @@ impl KuidApp {
                     // errors (body not laid out yet) — queue it for retry on the next
                     // tick instead of dropping it, or the layer stays blank.
                     if let mutation::ApplyResult::Error(_, retry) =
-                        mutation::apply_batch(&mut layer.doc.inner_mut(), state, batch)
+                        app_field::apply(layer.doc.as_mut(), state, batch)
                     {
                         state.pending_retry = Some(retry);
                     }
@@ -18090,6 +18095,8 @@ impl KuidApp {
         let content = layer.content_rect();
         let (x, y) = ((point.x - content.x0) as f32, (point.y - content.y0) as f32);
         button_up_in(layer, x, y, how);
+        self.field_keeps_the_focus(handle);
+        let layer = &mut self.composited[idx];
         let target = match how {
             ButtonUp::Over => self
                 .surfaces
@@ -18709,6 +18716,7 @@ impl KuidApp {
             self.end_a_card_with_no_window();
         }
         self.drain_pending_retries();
+        self.settle_field();
     }
 
     /// Attempt one retry for each surface whose last `apply_batch` call returned
@@ -18735,7 +18743,7 @@ impl KuidApp {
                         .iter_mut()
                         .find(|l| l.handle == handle)
                         .expect("layer present");
-                    mutation::apply_batch(&mut layer.doc.inner_mut(), state, batch)
+                    app_field::apply(layer.doc.as_mut(), state, batch)
                 };
                 match result {
                     mutation::ApplyResult::Changed | mutation::ApplyResult::NoOp => {
@@ -20411,6 +20419,8 @@ impl winit::application::ApplicationHandler for KuidApp {
             return;
         }
 
+        self.settle_field();
+
         // What was typed at a prompt that has ended goes nowhere else, and a key held as one
         // came is not typed into it.
         if Some(window_id) == self.desktop_window() && self.typing.consumes(&event) {
@@ -20434,6 +20444,11 @@ impl winit::application::ApplicationHandler for KuidApp {
         }
 
         if Some(window_id) == self.desktop_window() && self.note_takes(&event) {
+            return;
+        }
+
+        // Then a text field's in an app's page, if one has the keys.
+        if Some(window_id) == self.desktop_window() && self.field_takes(&event) {
             return;
         }
 
@@ -20502,9 +20517,9 @@ impl winit::application::ApplicationHandler for KuidApp {
             // has taken their hand off it, still has to be able to reach the foot of a
             // pane.
             //
-            // **It does not consume the key.** A layer's document is not natively edited by
-            // blitz — `BlitzApplication::window_event` drives the OS window's document and a
-            // layer has none — so these four keys reach the guest as `InputEventPayload::Key`
+            // **It does not consume the key.** A text field in the layer that has the keys took
+            // Home and End above, and the four that come here reach the guest as
+            // `InputEventPayload::Key`
             // and a guest may mean something of its own by them. The host scroll is a
             // *default action* beside that, the way a browser's is, and `key_scroll_into_layer`
             // reports whether there was anything to scroll at all.
@@ -20531,7 +20546,9 @@ impl winit::application::ApplicationHandler for KuidApp {
             } = &event
             {
                 if *primary && *state == ElementState::Pressed {
-                    self.context_menu_at(kurbo::Point::new(position.x / scale, position.y / scale));
+                    let point = kurbo::Point::new(position.x / scale, position.y / scale);
+                    self.press_beside_field(point);
+                    self.context_menu_at(point);
                 }
                 return;
             }
@@ -20545,6 +20562,7 @@ impl winit::application::ApplicationHandler for KuidApp {
             {
                 let point = kurbo::Point::new(position.x / scale, position.y / scale);
                 if *state == ElementState::Pressed {
+                    self.press_beside_field(point);
                     if !self.shown_layers().is_empty() {
                         if self.press_on_layer(point.x, point.y) {
                             return; // handled by a layer — don't let the shell process it too
@@ -33268,7 +33286,7 @@ mod prompt_in_the_app {
 
     impl Desk {
         /// The app with a desktop open, bound to a window that is not there.
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             struct NoDialogs;
             impl pick::Dialogs for NoDialogs {
                 fn open(
