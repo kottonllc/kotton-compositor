@@ -62,9 +62,12 @@ key first.
 | `input`, with the field's value | something typed, pasted, composed or deleted changed it |
 | `blur`, where the field listens for it | a press beside it, on the desk or in another window, or its window lost the keyboard |
 
-A field the app takes out of its page sends no `blur`. Enter, Escape, Tab, the up and down arrows and
-every shortcut but paste and select all reach the app as keys, and leave the field as it is. The other
-keys do not reach it. A field has to have an element id, which the renderer gives to one with a
+A field the app takes out of its page sends no `blur`. These reach the app as keys and leave the field
+as it is: Enter, Escape, Tab, Insert, the up and down arrows, Page Up, Page Down, the function keys,
+and Ctrl or Cmd with a character, but for paste and select all. The field takes the rest, Alt with a
+letter among them. While text is being composed every key is the input method's, Enter and Escape
+too. A composition that is open when the keys move to another field is ended, and its text reaches no
+other field. A field has to have an element id, which the renderer gives to one with a
 listener or a value that can change.
 
 The value an app sets is what the field shows. An app that sets it back to each value it is sent may

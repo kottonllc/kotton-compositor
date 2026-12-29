@@ -178,10 +178,11 @@ impl KuidApp {
         self.ask_field_ime();
     }
 
-    /// The field `node` has lost the keys. What was being composed in it is dropped, and its app
-    /// is sent `blur` if the field is still in the page and listens for it.
+    /// The field `node` has lost the keys. What was being composed in it is dropped, and what the
+    /// input method still sends of it goes nowhere ([`crate::Typing`]). Its app is sent `blur` if
+    /// the field is still in the page and listens for it.
     fn leave_field(&mut self, handle: SurfaceHandle, node: NodeId) {
-        self.drop_composing(handle, node);
+        self.typing.swallow_ime |= self.drop_composing(handle, node);
         let Some(layer) = self.composited.iter_mut().find(|l| l.handle == handle) else {
             return;
         };
@@ -221,17 +222,20 @@ impl KuidApp {
         });
     }
 
-    fn drop_composing(&mut self, handle: SurfaceHandle, node: NodeId) {
+    /// Whether anything was being composed in the field.
+    fn drop_composing(&mut self, handle: SurfaceHandle, node: NodeId) -> bool {
         let Some(layer) = self.composited.iter_mut().find(|l| l.handle == handle) else {
-            return;
+            return false;
         };
-        if is_composing(&layer.doc.inner(), node) {
+        let composing = is_composing(&layer.doc.inner(), node);
+        if composing {
             let mut doc = layer.doc.inner_mut();
             doc.with_text_input(node, |mut driver| driver.clear_compose());
             drop(doc);
             layer.guest_raster.invalidate();
             self.request_desktop_redraw();
         }
+        composing
     }
 
     /// **A press at `point` that is not on the field takes the focus from it.** One on the frame of
@@ -770,6 +774,35 @@ mod tests {
         page.heard();
         page.types("w");
         assert_eq!(page.heard(), ["input 5 w"]);
+    }
+
+    /// **Text composed in one field reaches no other.** A press into another app's field ends the
+    /// composition, and that field has composed text of its own once the input method starts again.
+    #[test]
+    fn text_composed_in_one_field_reaches_no_other() {
+        let mut page = Page::rename("ab");
+        let first = page.app;
+        page.opens();
+        page.shows(&[("value", "cd")]);
+        // Side by side, and the first has the keys.
+        for layer in &mut page.desk.app.composited {
+            let x = if layer.handle == first { 0.0 } else { 620.0 };
+            layer.rect = layer.rect.with_origin((x, 0.0));
+        }
+        let second = std::mem::replace(&mut page.app, first);
+        page.clicks(page.place(FIELD));
+        page.ime(Ime::Preedit("か".into(), None));
+        assert!(page.field().unwrap().0.contains('か'));
+        page.app = second;
+        page.clicks(page.place(FIELD));
+        page.heard();
+        page.ime(Ime::Commit("家".into()));
+        page.reads("cd", "");
+        assert_eq!(page.heard(), NONE);
+        page.ime(Ime::Enabled);
+        page.strikes(NamedKey::End);
+        page.ime(Ime::Commit("家".into()));
+        assert_eq!(page.heard(), ["input 5 cd家"]);
     }
 
     /// **A key belongs to where it went down.** One held as the field came types nothing into it,
