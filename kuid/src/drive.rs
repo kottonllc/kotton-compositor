@@ -438,7 +438,7 @@ impl Drive {
              <div class=\"line-of{copies}\"><div class=\"what\">1 copy, on this computer</div>\
              <div class=\"chevron\"></div></div>{more}</div>\
              <div class=\"row\"><div class=\"line-of\">\
-             <div class=\"what\">Space used on this computer</div>\
+             <div class=\"what\">Files and Trash</div>\
              <div class=\"value space\">{space}</div></div></div>\
              </div></div>",
             done = ring(Focus::Act, " ring"),
@@ -613,7 +613,7 @@ mod tests {
         let all = said(&note, "[role=dialog]").concat();
         assert_eq!(
             all,
-            "My PCDone1 copy, on this computerSpace used on this computer1.2 GB"
+            "My PCDone1 copy, on this computerFiles and Trash1.2 GB"
         );
         assert_eq!(with(&note, ".box", |_| ()).len(), 1);
         assert_eq!(with(&note, ".row", |_| ()).len(), 2);
