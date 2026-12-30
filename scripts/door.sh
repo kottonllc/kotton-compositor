@@ -78,8 +78,24 @@ picture() {
 key="$(printf 'c4%.0s' $(seq 30))9f3a"
 line="$key@01020007011e1ecb007109"
 mapfile -t typing < <(printf '%s' "${line/@/ }" | fold -w 1 | sed 's/^ $/at/')
+words="amber basket candle dolphin ember forest garden harbor island jacket kettle ladder"
+words="$words marble needle orange pencil quiver ribbon saddle timber umbrella velvet window yellow"
+mapfile -t nine < <(printf '%s' "${words%%ket kettle*}" | fold -w 1 | sed 's/^ $/space/')
+
+# recover <words> <refused>: the question that asks for the words.
+recover() {
+    echo "{\"RecoverWords\":{\"words\":\"$1\",\"refused\":$2}}"
+}
 
 for theme in light dark; do
+    picture 01-welcome "$theme" '{"Welcome":{"refused":null}}'
+    picture 03-unlock "$theme" '{"Unlock":{"name":"Sam","refused":null}}'
+    picture 04-words-empty "$theme" "$(recover "" null)"
+    picture 05-words-typing "$theme" "$(recover "" null)" "${nine[@]}"
+    picture 06-words-full "$theme" "$(recover "$words" null)"
+    picture 11-wrong-words "$theme" \
+        "$(recover "${words/harbor/harbour}" '{"NotAWord":{"number":8}}')"
+    picture 11-words-do-not-fit "$theme" "$(recover "$words" '"DoNotFit"')"
     picture 07-host "$theme" '{"HostLine":{"refused":null}}' "${typing[@]:0:${#typing[@]}-1}"
     picture 07-host-empty "$theme" '{"HostLine":{"refused":null}}'
     picture 07-host-whole "$theme" '{"HostLine":{"refused":null}}' "${typing[@]}"
@@ -102,8 +118,6 @@ for theme in light dark; do
     picture unlock "$theme" \
         '{"Unlock":{"name":"Marisol","refused":{"Wrong":{"attempts_remaining":3}}}}' h o r s e
 done
-words="amber basket candle dolphin ember forest garden harbor island jacket kettle ladder"
-words="$words marble needle orange pencil quiver ribbon saddle timber umbrella velvet window yellow"
 picture recovery-offer light '"RecoveryOffer"'
 picture recovery-words light "{\"RecoveryWords\":{\"words\":\"$words\"}}"
 picture no-desk light '"NoDesk"'

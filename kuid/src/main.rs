@@ -723,19 +723,6 @@ async fn serve_surface_channel(
             KuidRequest::SurfaceSetTitle { handle, title } => KuidEvent::SetTitle { handle, title },
             KuidRequest::SurfaceRaise { handle } => KuidEvent::Raise { handle },
             KuidRequest::SurfaceRestore { handle } => KuidEvent::Restore { handle },
-            // Answered as a request this build does not know.
-            KuidRequest::PromptRaise { id, prompt } if !door::draws(&prompt) => {
-                tracing::warn!(
-                    id,
-                    "kuid: no card for this question; answered that it could not"
-                );
-                let message = "could not read the request".to_owned();
-                let answer = FromCompositor::Response(KuidResponse::Error { message });
-                if out_tx.send(answer).is_err() {
-                    break Leaving::ChannelEnded;
-                }
-                continue;
-            }
             KuidRequest::PromptRaise { id, prompt } => KuidEvent::Prompt { id, prompt },
             KuidRequest::PromptWithdraw { id } => KuidEvent::PromptWithdraw { id },
             KuidRequest::PickRaise {
@@ -1059,6 +1046,9 @@ struct KuidApp {
     /// leads to it, the landlord's drop, reaches it only as the daemon's own question about a
     /// vault the person runs and a pool that vault keeps (`dropped_once_typed_back`).
     prompt: Option<PromptLayer>,
+    /// Where and when a press answered the last prompt. The second of a double click there is not
+    /// a press on the prompt that comes next.
+    answered_at: Option<((f32, f32), f64)>,
     /// The computer's file dialogs and programs, and the dialog that is open or the card that is
     /// up, if one is.
     picker: pick::Picker,
@@ -15420,9 +15410,9 @@ fn draw_note(
 const OWN_WINDOW: (u32, u32) = (1280, 800);
 
 /// The smallest the window can be made, in logical pixels: it holds the tallest card whole,
-/// which is the recovery words' (`door.rs`).
+/// which is the welcome's when it says why an answer was not taken (`door.rs`).
 #[cfg(feature = "kuid-desktop")]
-const MIN_WINDOW: (u32, u32) = (520, 660);
+const MIN_WINDOW: (u32, u32) = (520, 692);
 
 /// A size for the window, no smaller than [`MIN_WINDOW`].
 #[cfg(feature = "kuid-desktop")]
@@ -15702,7 +15692,7 @@ impl PromptLayer {
             return door::answer(&self.prompt, &self.form, said).map(Some);
         }
         match said {
-            Said::Nothing | Said::File => None,
+            Said::Nothing | Said::File | Said::Way => None,
             Said::Decline | Said::Escape => Some(None),
             Said::Act => prompt_whole(&self.prompt, &self.form).then(|| {
                 self.form
@@ -16801,6 +16791,7 @@ impl KuidApp {
             attribution_name: String::new(),
             attribution_raster: SurfaceBuffer::new(),
             prompt: None,
+            answered_at: None,
             picker,
             picking: None,
             line_dialog: false,
@@ -17497,13 +17488,17 @@ impl KuidApp {
                 let (desk_w, desk_h) = self.desktop_size();
                 let rect = prompt_rect_of(self.shown_layers(), desk_w, desk_h);
                 let (x, y) = (position.x / scale - rect.x0, position.y / scale - rect.y0);
-                let now = self.clock();
-                match self
-                    .prompt
-                    .as_mut()
-                    .and_then(|p| p.press(x as f32, y as f32, now))
-                {
-                    Some(answer) => self.end_prompt(answer),
+                let (x, y, now) = (x as f32, y as f32, self.clock());
+                let press = ((x, y), now);
+                let last = self.answered_at.take();
+                if last.is_some_and(|last| field::doubles(last, press)) {
+                    return true;
+                }
+                match self.prompt.as_mut().and_then(|p| p.press(x, y, now)) {
+                    Some(answer) => {
+                        self.answered_at = Some(press);
+                        self.end_prompt(answer);
+                    }
                     None => {
                         self.open_line_file();
                         self.request_desktop_redraw();
@@ -33712,32 +33707,33 @@ mod prompt_in_the_app {
         assert_eq!(refused, Some(host_line::Refused::NoDialog));
     }
 
-    /// **A question there is no card for** is answered as a request that could not be read, draws
-    /// nothing, and the next one is taken.
+    /// **A double click on a way in is one press.** The second of it lands on the words' card, where
+    /// "Back" is, and does nothing there; a press after it is taken.
     #[test]
-    fn a_question_with_no_card_is_answered_that_it_could_not() {
-        let words = SecretText::new("amber basket");
-        let unknown = PlatformPrompt::RecoverWords {
-            words,
+    fn a_double_click_on_a_way_in_does_not_press_the_next_card() {
+        use winit::event::MouseButton::Left;
+        let mut desk = Desk::new();
+        desk.raise(1, PlatformPrompt::Welcome { refused: None });
+        // Near its start: its middle is between the two buttons of the next card.
+        let on = {
+            let doc = desk.app.prompt.as_ref().unwrap().doc.as_ref().unwrap();
+            let doc = doc.inner();
+            let way = format!("#{}", field::PROMPT_WAY_ID);
+            let way = doc.get_node(doc.query_selector(&way).unwrap().unwrap());
+            let at = way.unwrap().absolute_position(0.0, 0.0);
+            (f64::from(at.x + 12.0), f64::from(at.y + 12.0))
+        };
+        button(&mut desk, Left, ElementState::Pressed, on);
+        assert_eq!(desk.answered(), Some((1, Some(PromptAnswer::AnotherWay))));
+        let words = PlatformPrompt::RecoverWords {
+            words: SecretText::new(""),
             refused: None,
         };
-        let mut sent = Vec::new();
-        for (id, prompt) in [(1, unknown), (2, PlatformPrompt::NoDesk)] {
-            let frame = serde_json::to_vec(&KuidRequest::PromptRaise { id, prompt }).unwrap();
-            sent.extend((frame.len() as u32).to_le_bytes());
-            sent.extend(frame);
-        }
-        let queue = std::sync::Arc::new(std::sync::Mutex::default());
-        let (out_tx, mut said) = tokio::sync::mpsc::unbounded_channel();
-        let serving = serve_surface_channel(&sent[..], queue.clone(), || {}, out_tx);
-        tokio::runtime::Runtime::new().unwrap().block_on(serving);
-        let queue: std::collections::VecDeque<KuidEvent> =
-            std::mem::take(&mut queue.lock().unwrap());
-        assert!(matches!(queue[0], KuidEvent::Prompt { id: 2, .. }));
-        assert!(matches!(
-            said.try_recv(),
-            Ok(FromCompositor::Response(KuidResponse::Error { .. }))
-        ));
+        desk.raise(2, words);
+        button(&mut desk, Left, ElementState::Pressed, on);
+        assert!(desk.says_nothing());
+        button(&mut desk, Left, ElementState::Pressed, on);
+        assert_eq!(desk.answered(), Some((2, Some(PromptAnswer::Back))));
     }
 
     /// **The prompt that says the window will close closes it**, once it is answered: the answer

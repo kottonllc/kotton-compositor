@@ -18,6 +18,9 @@ use zeroize::Zeroizing;
 use crate::host_line::{self, Refused, LINE_MAX};
 use kotton_wire::LineRefusal;
 
+mod words;
+pub(crate) use words::{Wrong, WORDS};
+
 /// How many characters a field takes when its prompt does not say.
 pub(crate) const FIELD_MAX: usize = 256;
 
@@ -48,6 +51,8 @@ const DOT: &str = "\u{2022}";
 pub(crate) const PROMPT_DECLINE_ID: &str = "prompt-decline";
 /// The id of the button that acts.
 pub(crate) const PROMPT_ACT_ID: &str = "prompt-act";
+/// The id of the text button under them.
+pub(crate) const PROMPT_WAY_ID: &str = "prompt-way";
 /// The id of the caret, which is in the document only while a field has the focus.
 const CARET_ID: &str = "prompt-caret";
 /// A field's well is this and its number.
@@ -61,6 +66,10 @@ const ASIDE_ID: &str = "prompt-aside-";
 
 /// The most characters of a host's line that are drawn while it is typed, which one row holds.
 const LINE_DRAWN: usize = 22;
+/// The length of the longest recovery word, which its tile holds. Of a longer one this many are
+/// drawn, so that there is room to say that there is more.
+const WORD_LONGEST: usize = 8;
+const WORD_DRAWN: usize = 6;
 /// Drawn where there is more of it.
 const MORE: &str = "\u{2026}";
 
@@ -192,6 +201,8 @@ pub(crate) struct Field {
     anchor: usize,
     composing: Option<Composing>,
     line: Option<Line>,
+    /// It is one of the recovery words ([`Form::words`]).
+    word: bool,
 }
 
 impl Field {
@@ -207,6 +218,7 @@ impl Field {
             anchor: 0,
             composing: None,
             line: None,
+            word: false,
         }
     }
 
@@ -412,17 +424,22 @@ impl Field {
         self.line.as_ref()?.refused
     }
 
-    /// What of the value is drawn: all of it, or of a long line the part the caret is in.
+    /// What of the value is drawn: all of it, or of a long line or word the part with the caret.
     fn view(&self) -> Range<usize> {
         let stops: Vec<usize> = self.stops().collect();
         let count = stops.len() - 1;
-        if self.line.is_none() || count <= LINE_DRAWN {
+        let drawn = match self.line {
+            Some(_) => LINE_DRAWN,
+            None if self.word && count > WORD_LONGEST => WORD_DRAWN,
+            None => count,
+        };
+        if count <= drawn {
             return 0..self.value.as_str().len();
         }
         let caret = stops.iter().position(|s| *s >= self.caret);
-        let first = caret.map_or(0, |at| at.saturating_sub(LINE_DRAWN / 2));
-        let first = first.min(count - LINE_DRAWN);
-        stops[first]..stops[first + LINE_DRAWN]
+        let first = caret.map_or(0, |at| at.saturating_sub(drawn / 2));
+        let first = first.min(count - drawn);
+        stops[first]..stops[first + drawn]
     }
 
     /// The byte offset in the value, or in the dots that hide it, of `drawn` in the line as it is
@@ -529,8 +546,9 @@ impl Field {
     }
 
     /// The field's markup: its label, and its well with the text and, when it has the focus,
-    /// the caret, which is there and not drawn while any of the text is selected.
-    fn html(&self, number: usize, focus: Focus, shown: bool) -> String {
+    /// the caret, which is there and not drawn while any of the text is selected. A recovery word's
+    /// is its number and its tile, marked where the word is `bad`.
+    fn html(&self, number: usize, focus: Focus, shown: bool, bad: bool) -> String {
         let focused = focus == Focus::Field(number);
         let whole = self.line.as_ref().and_then(|line| line.shown.as_deref());
         let value = self.value.as_str();
@@ -620,6 +638,16 @@ impl Field {
                 after = more(view.end < value.len()),
             ),
         };
+        if self.word {
+            return format!(
+                "<div class=\"word{on}{bad}\" id=\"{FIELD_ID}{number}\">\
+                 <span class=\"number\">{n}</span>\
+                 <div class=\"line\" id=\"{LINE_ID}{number}\">{line}</div></div>",
+                on = if focused { " at" } else { "" },
+                bad = if bad { " bad" } else { "" },
+                n = number + 1,
+            );
+        }
         format!(
             "<div class=\"field\"><p class=\"label\">{label}</p>\
              <div class=\"well{on}\" id=\"{FIELD_ID}{number}\">\
@@ -641,6 +669,8 @@ pub(crate) enum Focus {
     Aside(usize),
     Decline,
     Act,
+    /// The text button under them.
+    Way,
 }
 
 /// What a key or a press asked of the prompt.
@@ -653,6 +683,8 @@ pub(crate) enum Said {
     Escape,
     /// Pick the file that holds the host's line.
     File,
+    /// The text button under the others.
+    Way,
     /// Answer with what the fields hold. Whether they hold an answer is the prompt's to say.
     Act,
 }
@@ -664,14 +696,19 @@ struct Click {
     when: f64,
 }
 
+/// Whether a press at `next` is the second of a double click that began with one at `first`, each
+/// where it was and when.
+pub(crate) fn doubles(first: ((f32, f32), f64), next: ((f32, f32), f64)) -> bool {
+    let (within, apart) = DOUBLE_CLICK;
+    next.1 - first.1 < within
+        && (first.0 .0 - next.0 .0).abs() <= apart
+        && (first.0 .1 - next.0 .1).abs() <= apart
+}
+
 impl Click {
     /// Whether `next` is the second press of a double click that began with this one.
     fn is_doubled_by(&self, next: &Self) -> bool {
-        let (within, apart) = DOUBLE_CLICK;
-        self.field == next.field
-            && next.when - self.when < within
-            && (self.at.0 - next.at.0).abs() <= apart
-            && (self.at.1 - next.at.1).abs() <= apart
+        self.field == next.field && doubles((self.at, self.when), (next.at, next.when))
     }
 }
 
@@ -682,6 +719,10 @@ pub(crate) struct Form {
     focus: Focus,
     /// Whether there is a button that declines beside the one that acts.
     declines: bool,
+    /// Whether there is a text button under it.
+    way: bool,
+    /// The fields are the recovery words.
+    words: Option<words::Words>,
     /// The masked field whose control is held down.
     shown: Option<usize>,
     /// The last press that put a caret in a field, until another makes it a double click.
@@ -701,6 +742,8 @@ impl Form {
             },
             fields,
             declines: true,
+            way: false,
+            words: None,
             shown: None,
             clicked: None,
             revision: 0,
@@ -713,6 +756,11 @@ impl Form {
             declines: false,
             ..self
         }
+    }
+
+    /// The same with a text button under the others.
+    pub(crate) fn with_a_way(self) -> Self {
+        Self { way: true, ..self }
     }
 
     pub(crate) fn field(&self, number: usize) -> Option<&Field> {
@@ -730,13 +778,13 @@ impl Form {
     }
 
     /// The field that has the focus: its number, and whether it is typed with no input method, as a
-    /// masked one is and a host's line, which is letters and digits.
+    /// masked one is, a host's line, which is letters and digits, and a recovery word.
     pub(crate) fn focused(&self) -> Option<(usize, bool)> {
         match self.focus {
             Focus::Field(n) => self
                 .fields
                 .get(n)
-                .map(|f| (n, f.masked || f.line.is_some())),
+                .map(|f| (n, f.masked || f.word || f.line.is_some())),
             _ => None,
         }
     }
@@ -836,6 +884,7 @@ impl Form {
             .flat_map(stops)
             .chain(self.declines.then_some(Focus::Decline))
             .chain([Focus::Act])
+            .chain(self.way.then_some(Focus::Way))
             .collect();
         let at = order.iter().position(|f| *f == self.focus);
         order[match (at, back) {
@@ -857,6 +906,12 @@ impl Form {
         if matches!(key, PromptKey::Enter | PromptKey::Escape) {
             self.cancel_composing();
         }
+        self.paste_was_read();
+        if let (Some(_), Focus::Field(n)) = (&self.words, self.focus) {
+            if self.word_key(n, key) {
+                return Said::Nothing;
+            }
+        }
         let pressed = match key {
             PromptKey::Enter => true,
             PromptKey::Text(text) => text.as_str() == " ",
@@ -867,6 +922,7 @@ impl Form {
             (PromptKey::Tab { back }, _) => self.set_focus(self.step(*back)),
             (_, Focus::Decline) if pressed => return Said::Decline,
             (_, Focus::Act) if pressed => return self.act(),
+            (_, Focus::Way) if pressed => return Said::Way,
             (_, Focus::Aside(n)) if pressed => return self.aside(n),
             (PromptKey::Enter, Focus::Field(n)) if n + 1 == self.fields.len() => {
                 return self.act();
@@ -885,6 +941,9 @@ impl Form {
     /// text is being composed there it does nothing, as any key.
     pub(crate) fn paste(&mut self, text: &str) {
         self.revision += 1;
+        if self.words.is_some() {
+            return self.paste_words(text);
+        }
         let field = self.focused_mut();
         if let Some(field) = field.filter(|field| field.composing.is_none()) {
             field.paste(text);
@@ -908,13 +967,15 @@ impl Form {
                     .and_then(|n| n.parse::<usize>().ok())
                     .filter(|n| *n < fields)
             };
-            if id == PROMPT_DECLINE_ID || id == PROMPT_ACT_ID {
+            if [PROMPT_DECLINE_ID, PROMPT_ACT_ID, PROMPT_WAY_ID].contains(&id) {
                 self.cancel_composing();
             }
             if id == PROMPT_DECLINE_ID {
                 return Said::Decline;
             } else if id == PROMPT_ACT_ID {
                 return self.act();
+            } else if id == PROMPT_WAY_ID {
+                return Said::Way;
             } else if let Some(n) = number(ASIDE_ID) {
                 return self.aside(n);
             } else if let Some(n) = number(SHOW_ID) {
@@ -960,11 +1021,15 @@ impl Form {
 
     /// Every field's markup, in order.
     pub(crate) fn html(&self) -> String {
-        self.fields
-            .iter()
-            .enumerate()
-            .map(|(n, field)| field.html(n, self.focus, self.shown == Some(n)))
-            .collect()
+        let bad = self.words.as_ref().and_then(words::Words::bad);
+        let fields = self.fields.iter().enumerate();
+        let fields: String = fields
+            .map(|(n, field)| field.html(n, self.focus, self.shown == Some(n), bad == Some(n)))
+            .collect();
+        match self.words {
+            Some(_) => format!("<div class=\"words\">{fields}</div>"),
+            None => fields,
+        }
     }
 
     /// Where the caret is drawn in `doc`, as `(x, y, width, height)`. `None` when no field has

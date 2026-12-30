@@ -7,13 +7,16 @@
 //!
 //! None is declined. A person answers one with its buttons, and Escape does nothing.
 
+use std::borrow::Cow;
+
 use kotton_wire::{
     Doing, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal,
-    WelcomeRefusal, WhyPassphrase,
+    WelcomeRefusal, WhyPassphrase, WordsRefusal,
 };
 
 use crate::field::{
-    Field, Focus, Form, Said, FIELD_MAX, FIELD_STYLE, PROMPT_ACT_ID, PROMPT_DECLINE_ID,
+    Field, Focus, Form, Said, Wrong, FIELD_MAX, FIELD_STYLE, PROMPT_ACT_ID, PROMPT_DECLINE_ID,
+    PROMPT_WAY_ID, WORDS,
 };
 use crate::host_line::Refused;
 use crate::{escaped, Contrast, Motion, Theme, TOKENS_CSS};
@@ -26,12 +29,6 @@ const AGAIN: usize = 2;
 /// The fields of [`PlatformPrompt::NewPassphrase`], in the order they are drawn.
 const NEW: usize = 0;
 const NEW_AGAIN: usize = 1;
-
-/// Whether there is a card for `prompt`. The daemon is told of one there is none for that it could
-/// not be read, and nothing is drawn.
-pub(crate) fn draws(prompt: &PlatformPrompt) -> bool {
-    !matches!(prompt, PlatformPrompt::RecoverWords { .. })
-}
 
 /// Whether `prompt` is one of the front door's.
 pub(crate) fn asks(prompt: &PlatformPrompt) -> bool {
@@ -59,10 +56,12 @@ pub(crate) fn form(prompt: &PlatformPrompt) -> Form {
             Field::masked("Passphrase", FIELD_MAX),
             Field::masked("Passphrase again", FIELD_MAX),
         ])
-        .only_acts(),
-        PlatformPrompt::Unlock { .. } => {
-            Form::new(vec![Field::masked("Passphrase", FIELD_MAX)]).only_acts()
-        }
+        .only_acts()
+        .with_a_way(),
+        PlatformPrompt::Unlock { .. } => Form::new(vec![Field::masked("Passphrase", FIELD_MAX)])
+            .only_acts()
+            .with_a_way(),
+        PlatformPrompt::RecoverWords { words, refused } => Form::words(words, *refused),
         PlatformPrompt::HostLine { refused } => Form::new(vec![Field::host_line(
             "The line under your words",
             refused.map(Refused::Line),
@@ -91,6 +90,7 @@ fn ready(prompt: &PlatformPrompt, form: &Form) -> bool {
                 && typed(form, PASSPHRASE) == typed(form, AGAIN)
         }
         PlatformPrompt::Unlock { .. } => !typed(form, 0).is_empty(),
+        PlatformPrompt::RecoverWords { .. } => form.whole_words().is_some(),
         PlatformPrompt::HostLine { .. } => form.field(0).is_some_and(|f| f.whole_line().is_some()),
         PlatformPrompt::NewPassphrase { .. } => {
             !typed(form, NEW).is_empty() && typed(form, NEW) == typed(form, NEW_AGAIN)
@@ -104,7 +104,9 @@ fn ready(prompt: &PlatformPrompt, form: &Form) -> bool {
 fn beside(prompt: &PlatformPrompt) -> Option<&'static str> {
     Some(match prompt {
         PlatformPrompt::RecoveryOffer => "Later",
-        PlatformPrompt::HostLine { .. } | PlatformPrompt::NewPassphrase { .. } => "Back",
+        PlatformPrompt::RecoverWords { .. }
+        | PlatformPrompt::HostLine { .. }
+        | PlatformPrompt::NewPassphrase { .. } => "Back",
         PlatformPrompt::RecoverStopped {
             why: RecoverStop::NothingForTheseWords,
         } => "Try another host",
@@ -113,12 +115,23 @@ fn beside(prompt: &PlatformPrompt) -> Option<&'static str> {
     })
 }
 
+/// What the text button under the others says: the way in for somebody whom the card's own question
+/// does not let in.
+fn way(prompt: &PlatformPrompt) -> Option<&'static str> {
+    match prompt {
+        PlatformPrompt::Welcome { .. } => Some("I already have an identity"),
+        PlatformPrompt::Unlock { .. } => Some("Forgot your passphrase?"),
+        _ => None,
+    }
+}
+
 /// What a key or a press answers `prompt` with, if it answers it.
 pub(crate) fn answer(prompt: &PlatformPrompt, form: &Form, said: Said) -> Option<PromptAnswer> {
     let secret = |n: usize| form.field(n).map(|f| f.value().secret());
     match (prompt, said) {
         (PlatformPrompt::RecoveryOffer, Said::Decline) => Some(PromptAnswer::Later),
         (_, Said::Decline) if beside(prompt).is_some() => Some(PromptAnswer::Back),
+        (_, Said::Way) if way(prompt).is_some() => Some(PromptAnswer::AnotherWay),
         (_, Said::Act) if ready(prompt, form) => match prompt {
             PlatformPrompt::Welcome { .. } => Some(PromptAnswer::NewIdentity {
                 name: typed(form, NAME).trim().to_owned(),
@@ -126,6 +139,7 @@ pub(crate) fn answer(prompt: &PlatformPrompt, form: &Form, said: Said) -> Option
             }),
             PlatformPrompt::Unlock { .. } => secret(0).map(PromptAnswer::Typed),
             PlatformPrompt::NewPassphrase { .. } => secret(NEW).map(PromptAnswer::Typed),
+            PlatformPrompt::RecoverWords { .. } => form.whole_words().map(PromptAnswer::Words),
             PlatformPrompt::HostLine { .. } => {
                 let line = form.field(0)?.whole_line()?;
                 Some(PromptAnswer::Line(line.to_string()))
@@ -188,6 +202,19 @@ fn refusal(prompt: &PlatformPrompt, form: &Form) -> Option<String> {
         PlatformPrompt::NewPassphrase { refused, .. } => refused.map(|why| match why {
             PassphraseRefusal::Weak => WEAK.to_owned(),
         }),
+        PlatformPrompt::RecoverWords { .. } => form.words_wrong().map(|why| match why {
+            Wrong::Refused(WordsRefusal::NotAWord { number }) => {
+                format!("Word {number} is not one of the words. Check it against your paper.")
+            }
+            Wrong::Refused(WordsRefusal::DoNotFit) => {
+                "These words do not go together. Check them, and their order, against your paper."
+                    .to_owned()
+            }
+            Wrong::TooMany { pasted, room } => {
+                format!("You pasted {pasted} words, and there is room for {room}.")
+            }
+            Wrong::NotWords => "What you pasted is not a set of recovery words.".to_owned(),
+        }),
         PlatformPrompt::HostLine { .. } => {
             let refused = form.field(0).and_then(Field::refused);
             refused.map(|why| why.words().to_owned())
@@ -202,7 +229,7 @@ struct Card {
     /// A paragraph each.
     lede: Vec<String>,
     /// Drawn under the fields.
-    note: &'static str,
+    note: Cow<'static, str>,
     /// Drawn between the text and the buttons. What is zeroed of it is said where it is built.
     words: String,
     act: &'static str,
@@ -214,13 +241,13 @@ fn unless_they_differ(
     form: &Form,
     (first, again): (usize, usize),
     note: &'static str,
-) -> &'static str {
+) -> Cow<'static, str> {
     let chars = |n| typed(form, n).chars().count();
     let differ = typed(form, again) != typed(form, first);
     if differ && chars(again) > 0 && chars(again) >= chars(first) {
-        "The two passphrases are not the same."
+        "The two passphrases are not the same.".into()
     } else {
-        note
+        note.into()
     }
 }
 
@@ -236,7 +263,7 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
     let plain = |title: &str, lede: &[&str], act| Card {
         title: title.to_owned(),
         lede: lede.iter().map(|p| (*p).to_owned()).collect(),
-        note: "",
+        note: "".into(),
         words: String::new(),
         act,
     };
@@ -254,6 +281,14 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
             )
         },
         PlatformPrompt::Unlock { name, .. } => plain(&welcome_back(name), &[], "Unlock"),
+        PlatformPrompt::RecoverWords { .. } => Card {
+            note: match form.words_in() {
+                _ if form.words_wrong().is_some() => "".into(),
+                0 => "Type them in order, or paste all twenty-four.".into(),
+                n => format!("{n} of {WORDS}").into(),
+            },
+            ..plain("Your recovery words", &[], "Continue")
+        },
         PlatformPrompt::HostLine { .. } => plain("Your host", &[], "Continue"),
         PlatformPrompt::NewPassphrase { why_asked, .. } => match why_asked {
             WhyPassphrase::GetItBack => Card {
@@ -269,7 +304,8 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
             note: match doing {
                 Doing::AskingYourHost => "Asking your host",
                 Doing::BringingThingsBack => "Bringing your things back",
-            },
+            }
+            .into(),
             ..plain("Getting your identity back", &[], "")
         },
         PlatformPrompt::RecoverStopped { why } => match why {
@@ -427,6 +463,12 @@ pub(crate) fn html(
         );
         (String::new(), acts)
     };
+    let way = way(prompt).map_or(String::new(), |says| {
+        format!(
+            "<div class=\"way{}\" id=\"{PROMPT_WAY_ID}\" role=\"button\">{says}</div>",
+            ring(Focus::Way)
+        )
+    });
     format!(
         "<html data-theme=\"{theme}\" data-contrast=\"{contrast}\"><head><style>{TOKENS_CSS}\n\
          html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; }}\n\
@@ -458,9 +500,14 @@ pub(crate) fn html(
          .on {{ border-color: var(--door-primary); }}\n\
          {FIELD_STYLE}\
          .words {{ display: grid; grid-template-columns: 1fr 1fr 1fr; gap: var(--space-2); }}\n\
-         .word {{ display: flex; gap: var(--space-2); padding: var(--space-2);\n\
+         .word {{ display: flex; min-width: 0; gap: var(--space-2); padding: var(--space-2);\n\
            border-radius: var(--radius-sm); background: var(--door-tile);\n\
            font-size: var(--text-callout); }}\n\
+         .word .line {{ overflow: hidden; white-space: pre; }}\n\
+         .at {{ background: var(--door-field);\n\
+           box-shadow: 0 0 0 var(--border-hairline) var(--door-primary); }}\n\
+         .bad {{ background: var(--door-field); color: var(--door-danger);\n\
+           box-shadow: 0 0 0 var(--border-hairline) var(--door-danger); }}\n\
          .number {{ width: var(--space-5); text-align: right; color: var(--door-text-quiet); }}\n\
          .acts {{ display: flex; gap: var(--space-3); }}\n\
          .act {{ flex: 1; display: flex; align-items: center; justify-content: center;\n\
@@ -469,6 +516,10 @@ pub(crate) fn html(
          .go {{ background: var(--door-primary); color: var(--door-primary-text); }}\n\
          .later {{ background: var(--door-quiet); color: var(--door-quiet-text); }}\n\
          .shut {{ background: var(--door-shut); color: var(--door-shut-text); }}\n\
+         .way {{ align-self: center; margin-top: calc(-1 * var(--space-1));\n\
+           padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm);\n\
+           font-size: var(--text-callout); font-weight: var(--weight-medium);\n\
+           color: var(--door-primary); }}\n\
          .focused {{ box-shadow: var(--door-focus); }}\n\
          .show.focused {{ border-radius: var(--radius-sm); }}\n\
          .track {{ height: var(--space-1); border-radius: var(--radius-full);\n\
@@ -480,14 +531,14 @@ pub(crate) fn html(
          </style></head><body>\n\
          <div class=\"card\" role=\"dialog\" aria-label=\"{title}\">\
          <div><div class=\"title\" role=\"heading\">{title}</div>{lede}</div>\
-         {refused}{fields}{track}{note}{words}{acts}</div>\n\
+         {refused}{fields}{track}{note}{words}{acts}{way}</div>\n\
          </body></html>",
         theme = theme.attr(),
         contrast = contrast.attr(),
         lede = lede.iter().map(|p| part("lede", p)).collect::<String>(),
         refused = part("refused", &refusal(prompt, form).unwrap_or_default()),
         fields = form.html(),
-        note = part("note", note),
+        note = part("note", &note),
         words = part("words", &words),
     )
 }
@@ -520,6 +571,15 @@ mod tests {
             words: SecretText::new(words),
         }
     }
+
+    fn recover(words: &str, refused: Option<WordsRefusal>) -> PlatformPrompt {
+        PlatformPrompt::RecoverWords {
+            words: SecretText::new(words),
+            refused,
+        }
+    }
+
+    const NOT_A_WORD: Option<WordsRefusal> = Some(WordsRefusal::NotAWord { number: 8 });
 
     const WELCOME: PlatformPrompt = PlatformPrompt::Welcome { refused: None };
 
@@ -561,6 +621,10 @@ mod tests {
             working(Doing::BringingThingsBack),
             recovered(214, 2, false),
             recovered(0, 0, true),
+            recover("", None),
+            recover(WORDS, None),
+            recover(WORDS, NOT_A_WORD),
+            recover(WORDS, Some(WordsRefusal::DoNotFit)),
         ];
         all.extend(STOPS.map(|why| PlatformPrompt::RecoverStopped { why }));
         all
@@ -610,6 +674,15 @@ mod tests {
             p.form.take_line(Err(why));
             pages.push(drawn(&p));
             assert!(pages.last().unwrap().contains(why.words()));
+        }
+        for paste in [
+            [WORDS, "extra"].join(" "),
+            format!("amber {}", "x".repeat(33)),
+        ] {
+            let mut p = PromptLayer::new(1, recover("", None));
+            p.form.paste(&paste);
+            pages.push(drawn(&p));
+            assert!(pages.last().unwrap().contains(">You pasted 25 words") != paste.contains("xx"));
         }
         for page in pages.iter().map(|page| read(page)) {
             for word in ["vault", "mailbox", "storage", "keeper"] {
@@ -949,6 +1022,8 @@ mod tests {
         p.key(BACK);
         p.key(text("Ana "));
         p.key(BACK);
+        assert_eq!(p.form.focus(), Focus::Way);
+        p.key(BACK);
         assert_eq!(p.form.focus(), Focus::Act);
         let made = Some(Some(PromptAnswer::NewIdentity {
             name: "Ana".into(),
@@ -962,6 +1037,8 @@ mod tests {
         let mut empty = PromptLayer::new(1, WELCOME);
         empty.key(text("Ana"));
         empty.key(BACK);
+        empty.key(BACK);
+        assert_eq!(empty.form.focus(), Focus::Act);
         assert_eq!(empty.key(PromptKey::Enter), None, "no passphrase");
     }
 
@@ -974,6 +1051,249 @@ mod tests {
             p.key(PromptKey::Enter),
             Some(Some(PromptAnswer::Typed(SecretText::new(" pass "))))
         );
+    }
+
+    /// **The welcome and the unlock have another way in**, whatever refused them and whatever is
+    /// typed: a press on it, or Tab to it and Enter or a space. No other card has one.
+    #[test]
+    fn a_welcome_and_an_unlock_have_another_way_in() {
+        let waits = PlatformPrompt::Unlock {
+            name: "Ana".into(),
+            refused: Some(UnlockRefusal::Wait { seconds: 60 }),
+        };
+        let another = Some(Some(PromptAnswer::AnotherWay));
+        for (prompt, says) in [
+            (WELCOME, ">I already have an identity<"),
+            (unlock("Ana"), ">Forgot your passphrase?<"),
+            (waits, ">Forgot your passphrase?<"),
+        ] {
+            assert!(page(&prompt).contains(says) && prompt.takes(&PromptAnswer::AnotherWay));
+            let mut p = PromptLayer::new(1, prompt);
+            p.key(text("half"));
+            p.lay_out(SIZE, 1.0, Theme::Light, Contrast::Standard, 0.0);
+            let (x0, y0, x1, y1) = rect(&p, &format!("#{PROMPT_WAY_ID}"));
+            assert!(y0 > rect(&p, &format!("#{PROMPT_ACT_ID}")).3);
+            assert_eq!(
+                p.press((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0),
+                another.clone()
+            );
+            p.key(BACK);
+            assert_eq!(p.form.focus(), Focus::Way);
+            for key in [PromptKey::Enter, text(" ")] {
+                assert_eq!(p.key(key), another.clone());
+            }
+        }
+        let ways = all()
+            .iter()
+            .filter(|p| page(p).contains(PROMPT_WAY_ID))
+            .count();
+        assert_eq!(ways, 2);
+    }
+
+    /// The words, answered.
+    fn sent() -> crate::PromptEnd {
+        Some(Some(PromptAnswer::Words(SecretText::new(WORDS))))
+    }
+
+    /// **The words are typed one after another**, with a space or Enter between, and are answered
+    /// by Enter after the last. How many are in is said, and nothing is answered before all are.
+    #[test]
+    fn the_words_are_typed_and_answered() {
+        let mut p = PromptLayer::new(1, recover("", None));
+        assert!(drawn(&p).contains(">Type them in order, or paste all twenty-four.<"));
+        for (n, word) in WORDS.split(' ').enumerate() {
+            assert_eq!(p.form.focus(), Focus::Field(n));
+            for letter in word.to_uppercase().chars() {
+                p.key(text(&letter.to_string()));
+            }
+            let page = drawn(&p);
+            assert_eq!(page.matches(" at\"").count(), 1);
+            let says = match n {
+                0 => ">Type them".to_owned(),
+                23 => ">24 of 24<".to_owned(),
+                n => format!(">{n} of 24<"),
+            };
+            assert!(
+                page.contains(&says) && page.contains(&format!(">{word}<")),
+                "{n}"
+            );
+            assert_eq!(page.contains("aria-disabled=\"true\""), n < 23);
+            if n < 23 {
+                assert_eq!(answer(&p.prompt, &p.form, Said::Act), None);
+                let on = [text(" "), PromptKey::Enter][n % 2].clone();
+                assert_eq!(p.key(on), None);
+                // A second one passes over no word.
+                assert_eq!(p.key(text(" ")), None);
+                assert_eq!(p.key(PromptKey::Enter), None);
+            }
+        }
+        assert_eq!(p.key(text(" ")), None);
+        assert_eq!(p.key(PromptKey::Enter), sent());
+        assert_eq!(
+            answer(&p.prompt, &p.form, Said::Decline),
+            Some(PromptAnswer::Back)
+        );
+    }
+
+    /// **A paste of all the words fills every tile**, wherever the caret is, whatever is between
+    /// them and in capitals or not, and Enter goes on with them.
+    #[test]
+    fn a_paste_of_twenty_four_fills_every_tile() {
+        let lines = WORDS.replace(' ', "\r\n");
+        let columns = format!(
+            "\n\t {} \n",
+            WORDS.to_uppercase().replace(' ', " \u{a0}\n  ")
+        );
+        for paste in [WORDS, &lines, &columns] {
+            for before in ["", WORDS, "amber basket"] {
+                let mut p = PromptLayer::new(1, recover(before, None));
+                p.key(TAB);
+                p.key(text("half"));
+                p.form.paste(paste);
+                assert!(drawn(&p).contains(">24 of 24<"));
+                assert_eq!(p.key(PromptKey::Enter), sent());
+            }
+        }
+    }
+
+    /// Fewer fill the tiles from the caret on, and one goes in at the caret. More than there is
+    /// room for are refused in words, and what was there stays.
+    #[test]
+    fn a_paste_of_another_number_is_shown_or_refused() {
+        let (short, last) = WORDS.rsplit_once(' ').unwrap();
+        let mut p = PromptLayer::new(1, recover("", None));
+        p.form.paste(short);
+        assert!(drawn(&p).contains(">23 of 24<"));
+        assert_eq!(p.form.focus(), Focus::Field(23));
+        assert_eq!(answer(&p.prompt, &p.form, Said::Act), None);
+        p.form.paste("two words");
+        assert!(drawn(&p).contains(">You pasted 2 words, and there is room for 1.<"));
+        p.form.paste(&format!("{WORDS} extra"));
+        assert!(drawn(&p).contains(">You pasted 25 words, and there is room for 24.<"));
+        p.form.paste(&"x".repeat(33));
+        assert!(drawn(&p).contains(">What you pasted is not a set of recovery words.<"));
+        p.form.paste(" \n");
+        assert!(drawn(&p).contains(">23 of 24<"));
+        p.key(text("yel"));
+        p.form.paste(&format!(" {}\n", &last[3..]));
+        assert_eq!(p.key(PromptKey::Enter), sent());
+    }
+
+    /// Tab and Shift+Tab go from tile to tile, and Backspace goes from an empty one to the end of
+    /// the one before.
+    #[test]
+    fn tab_and_backspace_go_across_the_tiles() {
+        let mut p = PromptLayer::new(1, recover("", None));
+        p.key(PromptKey::Backspace);
+        assert_eq!(p.form.focus(), Focus::Field(0));
+        for key in [text("ambe"), TAB, TAB, text("x"), PromptKey::Backspace] {
+            p.key(key);
+        }
+        assert_eq!(p.form.focus(), Focus::Field(2));
+        p.key(PromptKey::Backspace);
+        assert_eq!(p.form.focus(), Focus::Field(1));
+        p.key(PromptKey::Backspace);
+        assert_eq!(
+            (p.form.focus(), typed(&p.form, 0)),
+            (Focus::Field(0), "ambe")
+        );
+        p.key(PromptKey::Home);
+        p.key(TAB);
+        p.key(PromptKey::Backspace);
+        p.key(text("r"));
+        assert_eq!(typed(&p.form, 0), "amber");
+        for focus in [Focus::Act, Focus::Decline, Focus::Field(23)] {
+            p.key(BACK);
+            assert_eq!(p.form.focus(), focus);
+        }
+        assert_eq!(
+            p.key(PromptKey::Enter),
+            None,
+            "an empty last tile answers nothing"
+        );
+    }
+
+    /// **A word that is not one is marked, and stays so until it is changed.** What was typed is
+    /// there, and is not sent again as it was.
+    #[test]
+    fn a_word_that_is_not_one_is_marked_until_it_is_changed() {
+        let typed_in = WORDS.replace("harbor", "harbour");
+        let mut p = PromptLayer::new(1, recover(&typed_in, NOT_A_WORD));
+        let marked = |p: &PromptLayer| {
+            let page = read(&drawn(p));
+            let marks = page.contains("class=\"word at bad\" id=\"prompt-field-7\"")
+                || page.contains("class=\"word bad\" id=\"prompt-field-7\"");
+            assert_eq!(page.matches(" bad\"").count(), usize::from(marks));
+            assert_eq!(
+                marks,
+                page.contains(">word 8 is not one of the words. check")
+            );
+            assert_eq!(marks, page.contains("aria-disabled=\"true\""));
+            assert_ne!(marks, page.contains(">24 of 24<"));
+            marks
+        };
+        assert!(marked(&p) && p.form.focus() == Focus::Field(7));
+        assert_eq!(answer(&p.prompt, &p.form, Said::Act), None);
+        for key in [TAB, PromptKey::Backspace, text("d"), BACK, PromptKey::End] {
+            p.key(key);
+        }
+        p.key(PromptKey::Left);
+        assert!(marked(&p));
+        p.key(PromptKey::Backspace);
+        assert!(!marked(&p));
+        assert_eq!(answer(&p.prompt, &p.form, Said::Act), sent().unwrap());
+        // A number that names no tile marks none and shuts nothing for good.
+        for number in [0, 25, u32::MAX] {
+            let refused = Some(WordsRefusal::NotAWord { number });
+            let mut p = PromptLayer::new(1, recover(WORDS, refused));
+            assert!(!drawn(&p).contains(" bad\""));
+            p.form.paste(WORDS);
+            assert_eq!(p.key(PromptKey::Enter), sent());
+        }
+    }
+
+    /// Words that do not go together are said to, and none is marked. A question that comes back
+    /// with no words says nothing of them.
+    #[test]
+    fn words_that_do_not_fit_are_refused_in_words() {
+        let refused = Some(WordsRefusal::DoNotFit);
+        let mut p = PromptLayer::new(1, recover(WORDS, refused));
+        let page = drawn(&p);
+        assert!(page.contains(">These words do not go together.") && !page.contains(" bad\""));
+        assert!(page.contains("aria-disabled=\"true\""));
+        p.key(TAB);
+        p.key(text("x"));
+        assert!(!drawn(&p).contains("class=\"refused\""));
+        assert!(!self::page(&recover("", refused)).contains("class=\"refused\""));
+        // Words that come back with nothing wrong are ready, and the key that answered the
+        // question before does not answer this one.
+        let mut p = PromptLayer::new(1, recover(WORDS, None));
+        assert!(drawn(&p).contains("aria-disabled=\"false\""));
+        assert_eq!(p.key(PromptKey::Enter), None);
+        p.key(BACK);
+        assert_eq!(p.key(PromptKey::Enter), sent());
+    }
+
+    /// A press puts the caret in a tile, and the words are typed with no input method. The tiles
+    /// stand where they did, whichever has the caret and however long a word is.
+    #[test]
+    fn the_tiles_stand_still_and_take_no_input_method() {
+        let mut p = laid_out(recover(WORDS, None), SIZE);
+        let place = |p: &PromptLayer, n: usize| rect(p, &format!("#prompt-field-{n}"));
+        let before = [place(&p, 0), place(&p, 12), place(&p, 23)];
+        let (x0, y0, x1, y1) = before[1];
+        assert_eq!(p.press(x1 - 4.0, (y0 + y1) / 2.0, 0.0), None);
+        assert_eq!(p.form.focus(), Focus::Field(12));
+        p.key(text(&"n".repeat(26)));
+        p.lay_out(SIZE, 1.0, Theme::Light, Contrast::Standard, 0.0);
+        assert_eq!([place(&p, 0), place(&p, 12), place(&p, 23)], before);
+        assert_eq!(p.ime(kurbo::Point::ZERO), PromptIme::Off);
+        let (caret, ..) = p.form.caret(&p.doc.as_ref().unwrap().inner()).unwrap();
+        assert!(
+            caret as f32 > x0 && (caret as f32) < x1,
+            "{caret} {x0} {x1}"
+        );
+        assert_eq!(typed(&p.form, 12), format!("marble{}", "n".repeat(26)));
     }
 
     /// The prompts with no field are answered by a press on a button, or by Tab and Enter.
@@ -1099,6 +1419,29 @@ mod tests {
         assert!(!format!("{event:?}").contains("amber"));
     }
 
+    /// The words a person types print nowhere: not the key, not what the channel queues, not what
+    /// is wrong with them, and not the answer.
+    #[test]
+    fn the_words_a_person_types_are_not_printed() {
+        let asked = crate::KuidEvent::Prompt {
+            id: 1,
+            prompt: recover(WORDS, NOT_A_WORD),
+        };
+        let mut p = PromptLayer::new(1, recover("", None));
+        let key = text("amber");
+        let mut printed = format!("{asked:?} {key:?}");
+        p.key(key);
+        p.form.paste(&format!("amber {WORDS}"));
+        printed += &format!("{:?}", p.form.words_wrong());
+        p.form.paste(WORDS);
+        printed += &format!("{:?}", p.key(PromptKey::Enter));
+        assert!(printed.contains("TooMany") && printed.contains("Words("));
+        assert!(
+            !WORDS.split(' ').any(|word| printed.contains(word)),
+            "{printed}"
+        );
+    }
+
     /// Every card is whole and centred in the window the front door opens, with the longest
     /// refusal and with a long name.
     #[test]
@@ -1131,7 +1474,8 @@ mod tests {
             refused: Some(WelcomeRefusal::Failed),
         };
         let long = words(&["mushroom"; 24].join(" "));
-        for prompt in all().into_iter().chain([refused, long]) {
+        let typed = recover(&["mushroom"; 24].join(" "), NOT_A_WORD);
+        for prompt in all().into_iter().chain([refused, long, typed]) {
             let layer = laid_out(prompt.clone(), crate::MIN_WINDOW);
             let (x0, y0, x1, y1) = rect(&layer, ".card");
             let (w, h) = (crate::MIN_WINDOW.0 as f32, crate::MIN_WINDOW.1 as f32);
@@ -1233,6 +1577,8 @@ mod tests {
                 ("text-quiet", "field"),
                 ("text", "tile"),
                 ("text-quiet", "tile"),
+                ("danger", "field"),
+                ("primary", "card"),
                 ("primary-text", "primary"),
                 ("quiet-text", "quiet"),
                 ("shut-text", "shut"),

@@ -94,10 +94,11 @@ asked there on a plain ground of `kuid`'s own. The app windows the desk left are
 
 | Question | What is on the card | What answers it |
 |---|---|---|
-| Welcome | a name, and a passphrase twice | "Continue", once there is a name and the two are the same |
-| Unlock | the person's name, and their passphrase | "Unlock" |
+| Welcome | a name, and a passphrase twice | "Continue", once there is a name and the two are the same, or "I already have an identity", which asks for the recovery words |
+| Unlock | the person's name, and their passphrase | "Unlock", or "Forgot your passphrase?", which asks for the recovery words |
 | The recovery offer | what the words are for, that they work with a host that keeps a sealed copy, and that they are shown once and can be made later | "Show them now" or "Later" |
 | The recovery words | the words, numbered | "I have written them down" |
+| Your recovery words | the twenty-four words, typed in numbered tiles or pasted, and how many are in | "Continue", once all are in, or "Back" |
 | Your host | the line of the host that keeps a sealed copy, typed, pasted or from a file | "Continue", once the line is whole, or "Back" |
 | A new passphrase | a passphrase twice, for this computer | "Get it back", once the two are the same, or "Back" |
 | Getting your identity back | what Kotton is doing, and a track that moves, or is still where less motion is asked for | nothing: the daemon takes it down |
@@ -110,8 +111,13 @@ many tries are left before a wait, or how long the wait is. Escape answers none 
 is drawn as dots and is typed with no input method. The words are in no log line, and `kuid` lets
 go of them when they are answered.
 
-The daemon can also ask for the recovery words, and `kuid` has no card for that yet: it draws
-nothing, and answers that it could not read the request.
+The recovery words a person gives are drawn as they are typed, with no input method. A space or
+Enter goes on to the next, and Backspace in an empty tile goes back to the one before. A paste of
+all twenty-four fills every tile, with spaces or line breaks between them. A paste of fewer goes in
+from the tile the caret is in, and one there is no room for is refused on the card and changes
+nothing. Where the daemon says that one is no recovery word, its tile is marked until it is
+changed; where they do not go together, the card says so. "Continue" does not send again what was
+refused.
 
 The line of a host is read whole before it is taken. Its opening part, which says what kind of line
 it is, is never drawn whole: typed, it goes with the last letter of the kind, and pasted, at once.
@@ -310,7 +316,7 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   prompt and reads the answer, and holds the status `kuid` leaves with when its input closes,
   with a window open and with none, when an answer cannot be written, and when it is sent a
   frame longer than any it reads. It sends a request `kuid` does not know, and holds that it is
-  answered and that `kuid` stays. It asks five of the front door's questions, holds that each is drawn, and
+  answered and that `kuid` stays. It asks seven of the front door's questions, holds that each is drawn, and
   answers them from the keyboard. It closes the desk under a question, and asks one after, and
   holds that both are drawn and answered. It opens the computer's file dialogs with a script in
   their place, and holds that the card comes before the one to save copies, scrolls and cancels.
@@ -349,10 +355,10 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 
 ## Not built yet
 
-- Nothing on the unlock card leads to a recovery sheet or to a new identity.
-- A question's card does not scroll. The window asks to be no smaller than 520 by 660, which holds the
-  tallest card, the recovery words. A display or a window manager that gives it less cuts a card
-  off.
+- Nothing on the unlock card leads to a new identity.
+- A question's card does not scroll. The window asks to be no smaller than 520 by 692, which holds
+  the tallest card, a welcome that says why an answer was not taken. A display or a window manager
+  that gives it less cuts a card off.
 - The dock opens Files and no other app: the contract has no call that says what is installed.
 - Nothing in the window reopens a closed desk.
 - CSS `light-dark()` in an app's stylesheet gives its light colour in both themes: the style

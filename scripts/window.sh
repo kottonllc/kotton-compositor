@@ -8,7 +8,7 @@
 # ever opened. A third run holds the same when one answer cannot be written, with its input
 # still open, and a fourth that it answers a request it does not know and stays, and leaves with
 # exit 2 when it is sent a frame longer than any it reads.
-# A fifth raises five questions of the front door with no surface open, and holds that kuid
+# A fifth raises seven questions of the front door with no surface open, and holds that kuid
 # opens a window, draws each one, writes the answer it is given by the keyboard, and leaves with
 # exit 0 once the last one, which says that the window closes, is answered. A sixth closes the
 # desk under a question and asks another after, and holds that both are drawn and answered, and
@@ -206,14 +206,19 @@ door 1 '{"Welcome":{"refused":null}}' '{"NewIdentity":{"name":"Ana","passphrase"
     A n a Tab h o r s e Tab h o r s e Return
 door 2 '{"Unlock":{"name":"Ana","refused":{"Wrong":{"attempts_remaining":3}}}}' '{"Typed":"horse"}' \
     h o r s e Return
-door 3 '"RecoveryOffer"' '"Now"' Tab Tab Return
-door 4 '{"RecoveryWords":{"words":"amber basket candle dolphin"}}' '"Seen"' Tab Return
-door 5 '"NoDesk"' '"Seen"' Tab Return
+door 3 '{"Unlock":{"name":"Ana","refused":null}}' '"AnotherWay"' Tab Tab Return
+words="amber basket candle dolphin ember forest garden harbor island jacket kettle ladder"
+words="$words marble needle orange pencil quiver ribbon saddle timber umbrella velvet window yellow"
+mapfile -t letters < <(printf '%s' "$words" | fold -w 1 | sed 's/^ $/space/')
+door 4 '{"RecoverWords":{"words":"","refused":null}}' "{\"Words\":\"$words\"}" "${letters[@]}" Return
+door 5 '"RecoveryOffer"' '"Now"' Tab Tab Return
+door 6 '{"RecoveryWords":{"words":"amber basket candle dolphin"}}' '"Seen"' Tab Return
+door 7 '"NoDesk"' '"Seen"' Tab Return
 gone 0 "after the last question of the front door"
 grep -qa QuitRequested "$work/out" || fail "the window closed and the daemon was not told"
 exec 3>&-
-! grep -qE 'horse|amber' "$work/err" || fail "the log holds what was typed or shown"
-echo "window: five of the front door's questions were drawn and answered"
+! grep -qE 'horse|amber|yellow' "$work/err" || fail "the log holds what was typed or shown"
+echo "window: seven of the front door's questions were drawn and answered"
 
 # rasters: how many frames drew a card again.
 rasters() {
