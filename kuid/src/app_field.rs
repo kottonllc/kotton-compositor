@@ -728,7 +728,10 @@ mod tests {
                 let raise = KuidEvent::Prompt { id: 1, prompt };
                 (raise, KuidEvent::PromptWithdraw { id: 1 })
             } else {
-                let card = kotton_wire::DriveCard::New { refused: None };
+                let card = kotton_wire::DriveCard::New {
+                    refused: None,
+                    keepers: Vec::new(),
+                };
                 let (id, handle) = (1, page.app);
                 let raise = KuidEvent::DriveCard { id, handle, card };
                 (raise, KuidEvent::DriveCardWithdraw { id })

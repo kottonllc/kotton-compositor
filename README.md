@@ -110,15 +110,20 @@ asked there on a plain ground of `kuid`'s own. The app windows the desk left are
 | The recovery offer | what the words are for, that they work with a host that keeps a sealed copy, and that they are shown once and can be made later | "Show them now" or "Later" |
 | The recovery words | the words, numbered | "I have written them down" |
 | Your recovery words | the twenty-four words, typed in numbered tiles or pasted, and how many are in | "Continue", once all are in, or "Back" |
-| Your host | the line of the host that keeps a sealed copy, typed, pasted or from a file | "Continue", once the line is whole, or "Back" |
+| Your host | "Your host's address": the line of the host that keeps a sealed copy, typed, pasted or from a file | "Continue", once the line is whole, or "Back" |
 | A new passphrase | a passphrase twice, for this computer | "Get it back", once the two are the same, or "Back" |
 | Getting your identity back | what Kotton is doing, and a track that moves, or is still where less motion is asked for | nothing: the daemon takes it down |
 | Why it stopped | that the host did not answer, keeps no copy for these words or needs an update, or that Kotton could not finish | "Try again" or "Check the line"; where there is no copy, "Check the words" or "Try another host" |
 | Welcome back | how many things came back, or that they are still coming, and whether other sets of words stopped working | "Continue" |
+| Setting up your host… | the same track, and on Windows to choose Allow if Windows asks about Kotton Host | nothing: the daemon takes it down |
+| Is this your home network? | that the host runs only at home | "Yes" or "No"; Escape declines, which is neither |
+| Your host is ready | that this computer keeps the drive, and the host's line | "Done", or Escape |
+| No drive was made | why, in a line | "Close", or Escape; and "Try again", but where the network is not the home one or another host answered |
 | No desk | that Kotton could not open, and to start it again | "Close", which closes the window |
 
 A question that is asked again says why. After a wrong passphrase the card says how
-many tries are left before a wait, or how long the wait is. Escape answers none of these. A passphrase
+many tries are left before a wait, or how long the wait is. Escape answers none of these but the three
+about a host on this computer. A passphrase
 is drawn as dots and is typed with no input method. The words are in no log line, and `kuid` lets
 go of them when they are answered.
 
@@ -133,7 +138,8 @@ refused.
 The line of a host is read whole before it is taken. Its opening part, which says what kind of line
 it is, is never drawn whole: typed, it goes with the last letter of the kind, and pasted, at once.
 A line that is whole is drawn as where the host is and the end of its key, and the daemon is sent
-all of it. A line of another kind, a damaged one, and one over 1,024 characters are refused on the
+all of it. The card that says a host is ready draws the whole line but its opening part, and what it
+draws can be typed on the card that asks for a host. A line of another kind, a damaged one, and one over 1,024 characters are refused on the
 card.
 
 `kuid` can draw two more, dropping a pool and removing an operator, and nothing in the daemon
@@ -259,6 +265,11 @@ number until the daemon says one. A click on the name, or Enter on it, makes it 
 sends the name. Escape leaves it as it was, and closes the card where no name is being changed. A name
 that is empty or as it was is not sent.
 
+Where the daemon says who can keep a new drive, "New drive" lists them under the name, "Which
+computer keeps it": "This computer's host", with "The only full copy is on this computer.", and
+"Only this computer". None is chosen beforehand, and "Make drive" does nothing until one is; Enter in
+the name goes to the list. Where the daemon names nobody there is no list.
+
 Typing goes into a field at once, by an input method and by a paste too. Cancel, "Done" and Escape
 close the card at once. Everything else acts once the card has been shown for half a second. "Done"
 with a new name in the field sends the name first, and the card closes when the daemon says the new
@@ -267,6 +278,7 @@ name.
 | What `kuid` answers `DriveCardRaise` | When |
 |---|---|
 | `Named` | the person gave a name; the card stays up until the daemon withdraws it, or says why the name was refused, which is under the field |
+| `NamedFor` | the same, on a card that lists who can keep the drive: the name, and the one that was chosen |
 | `Closed` | "Cancel", "Done" or Escape |
 | `NotShown` | the window that asked is not there or is minimised, or went while the card was up; or another card or a file dialog is up |
 
@@ -346,7 +358,9 @@ table above, the tests with and without the graphics-card renderer, and `just wi
 - `just desk-pictures <folder>` draws the desk in `kuid` on a virtual display and saves
   `desk-light.png` and `desk-dark.png`, `app-field-light.png` and `app-field-dark.png`, an app's
   field with its value selected, which it then types into, and `outside-card-light.png` and `outside-card-dark.png`,
-  the card that asks before a file is opened in another program, and `close-asks-light.png` and
+  the card that asks before a file is opened in another program, `host-keepers-`,
+  `host-keepers-chosen-`, `host-home-`, `host-working-`, `host-ready-` and `host-stopped-`, each in
+  light and dark, the cards about a host on this computer, and `close-asks-light.png` and
   `close-asks-dark.png`, the card that asks before the smallest window closes. It needs what
   `just window` needs, and ImageMagick.
 - `just door-pictures <folder>` draws the front door's questions the same way and saves a
@@ -370,6 +384,8 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 ## Not built yet
 
 - On macOS, Quit in the application menu or the Dock ends `kuid` without the card that asks first.
+- The daemon raises none of the cards about a host on this computer, and names nobody who can keep a
+  new drive. What `kuid` draws of them is held by its tests and `just desk-pictures`.
 - Nothing on the unlock card leads to a new identity.
 - A question's card does not scroll. The window asks to be no smaller than 520 by 692, which holds
   the tallest card, a welcome that says why an answer was not taken. A display or a window manager
