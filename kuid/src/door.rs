@@ -32,6 +32,9 @@ const AGAIN: usize = 2;
 const NEW: usize = 0;
 const NEW_AGAIN: usize = 1;
 
+/// What a host's line is labelled, where it is asked for and where it is shown.
+const HOST_ADDRESS: &str = "Your host\u{2019}s address";
+
 /// What is said on Windows while a host is set up, since Windows may ask whether it may be reached.
 const FIREWALL: &str = if cfg!(windows) {
     "If Windows asks about Kotton Host, choose Allow."
@@ -81,7 +84,7 @@ pub(crate) fn form(prompt: &PlatformPrompt) -> Form {
             .with_a_way(),
         PlatformPrompt::RecoverWords { words, refused } => Form::words(words, *refused),
         PlatformPrompt::HostLine { refused } => Form::new(vec![Field::host_line(
-            "Your host\u{2019}s address",
+            HOST_ADDRESS,
             refused.map(Refused::Line),
         )]),
         PlatformPrompt::NewPassphrase { .. } => Form::new(vec![
@@ -343,7 +346,11 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
         // Its opening part says what kind of line it is and is never drawn. "Get it back" reads the
         // line without it.
         PlatformPrompt::HostReady { line } => Card {
-            note: escaped(rest(line).unwrap_or_default()).into(),
+            note: format!(
+                "<div class=\"label\">{HOST_ADDRESS}</div>{}",
+                escaped(rest(line).unwrap_or_default())
+            )
+            .into(),
             ..plain(
                 "Your host is ready",
                 &["This computer keeps the drive."],
@@ -1045,9 +1052,10 @@ mod tests {
         assert!(shown.contains(">Your host is ready<"));
         assert!(shown.contains(">This computer keeps the drive.<"));
         assert_eq!(buttons(&shown), ["Done"]);
-        let note = shown.split("<div class=\"note\">").nth(1).unwrap();
+        let label = "<div class=\"note\"><div class=\"label\">Your host\u{2019}s address</div>";
+        let line = shown.split(label).nth(1).unwrap();
         let mut p = PromptLayer::new(1, HOST);
-        p.form.paste(note.split('<').next().unwrap());
+        p.form.paste(line.split('<').next().unwrap());
         let sent = PromptAnswer::Line(host());
         assert_eq!(p.key(PromptKey::Enter), Some(Some(sent)));
         let seen = Some(Some(PromptAnswer::Seen));

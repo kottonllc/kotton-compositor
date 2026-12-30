@@ -117,7 +117,7 @@ asked there on a plain ground of `kuid`'s own. The app windows the desk left are
 | Welcome back | how many things came back, or that they are still coming, and whether other sets of words stopped working | "Continue" |
 | Setting up your host… | the same track, and on Windows to choose Allow if Windows asks about Kotton Host | nothing: the daemon takes it down |
 | Is this your home network? | that the host runs only at home | "Yes" or "No"; Escape declines, which is neither |
-| Your host is ready | that this computer keeps the drive, and the host's line | "Done", or Escape |
+| Your host is ready | that this computer keeps the drive, and the host's line, under "Your host's address" | "Done", or Escape |
 | No drive was made | why, in a line | "Close", or Escape; and "Try again", but where the network is not the home one or another host answered |
 | No desk | that Kotton could not open, and to start it again | "Close", which closes the window |
 
