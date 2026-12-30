@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Refuses a Rust file or script with no licence line, a second revision of kottonllc/kotton, a
 # call in `kuid/src/pick.rs`, `kuid/src/drive.rs` or `kuid/src/outside.rs` that would open or read a
-# file, or log, a call in `kuid/src/line_file.rs` that would log, and, in this repository's own
-# prose, record and tracker ids, sprint numbers, dates and two history phrases. `kuid/` and `ui/` came from the reference tree and keep its references, so
+# file, or log, a call that would log in `kuid/src/line_file.rs` or in the modules that hold what a
+# person types, `kuid/src/field.rs` and `kuid/src/field/words.rs`, and, in this repository's own prose, record and tracker ids, sprint numbers, dates and two history phrases. `kuid/` and `ui/` came from the reference tree and keep its references, so
 # the prose rules do not read them. It matches words, not meaning.
 #
 # A letter in brackets keeps a pattern from matching its own line here.
@@ -57,6 +57,7 @@ refuse "a date or a history note" '\b20[0-9]{2}[-/][0-9]{1,2}\b|\b[u]sed to\b|\b
 # What a person picked in the computer's file dialog goes to the daemon unread and in no log, so
 # the module that has it names no call that opens, reads, or asks the disk about a file, or logs.
 # The one exception is the file with a host's line, which `line_file.rs` reads. It logs nothing.
+# What is typed in a field, a passphrase or a recovery word, is in no log either.
 # What a person typed on a card about a drive goes there in the same way.
 # The module that starts another program for a file is held to the same, but that it may start one.
 logs='\b(tracing|log)::|\b(dbg|e?print(ln)?)!'
@@ -77,6 +78,8 @@ leaves_unread kuid/src/pick.rs "$unread"'|\bCommand\b'
 leaves_unread kuid/src/drive.rs "$unread"'|\bCommand\b'
 leaves_unread kuid/src/outside.rs "$unread"
 leaves_unread kuid/src/line_file.rs "$logs"
+leaves_unread kuid/src/field.rs "$logs"
+leaves_unread kuid/src/field/words.rs "$logs"
 
 if [ "$failed" -eq 0 ]; then
     echo "hygiene: ${#files[@]} files clean"
