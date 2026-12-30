@@ -4,6 +4,8 @@
 # desk-light.png and desk-dark.png. Then an app's page over that desk whose field has just asked for
 # the focus: app-field-light.png and app-field-dark.png. Then the card that asks before a file is opened in another
 # program, over an app's window on that desk: outside-card-light.png and outside-card-dark.png.
+# Then, over the desk in the smallest window, the card that asks before it closes, which the window
+# is asked to do: close-asks-light.png and close-asks-dark.png.
 # The CPU build of kuid is sent the frames the daemon would send it, with the pages the desk
 # itself draws, for a person called Marisol. No daemon and no graphics card. It needs what `scripts/window.sh` needs, and ImageMagick's `import` and
 # `convert`.
@@ -142,5 +144,44 @@ picture() {
     fail "no $theme desk after thirty seconds"
 }
 
+# closing <theme>: opens the desk in the smallest window there is, says that closing asks first,
+# asks the window to close, and takes the picture of the card.
+closing() {
+    local theme="$1"
+    cargo run --quiet --locked --manifest-path desk/Cargo.toml --example frames -- \
+        "$theme" 520 692 Marisol > "$work/frames"
+    rm -f "$work/in"
+    mkfifo "$work/in"
+    WAYLAND_DISPLAY='' KUID_RASTER_LOG=1 "$kuid" < "$work/in" > "$work/out" 2> "$work/err" &
+    pid=$!
+    exec 3> "$work/in"
+    cat "$work/frames" >&3
+    ask '{"ClosingAsks":{"why":"KeepsAHost"}}'
+    for _ in $(seq 60); do
+        ! grep -q 'raster:.* guest' "$work/err" || break
+        kill -0 "$pid" 2>/dev/null || fail "kuid left before the small $theme desk was drawn"
+        sleep 0.5
+    done
+    sleep 2
+    scripts/close-window.sh "$(xdotool search --name '^Kotton$')"
+    for _ in $(seq 60); do
+        kill -0 "$pid" 2>/dev/null || fail "kuid left when the $theme window was closed"
+        if grep -q 'raster:.* closing' "$work/err"; then
+            sleep 1
+            look || fail "the $theme card that asks before a close went away"
+            cp "$work/seen.png" "$pictures/close-asks-$theme.png"
+            echo "desk: $pictures/close-asks-$theme.png, $(identify -format '%wx%h' "$work/seen.png")"
+            exec 3>&-
+            wait "$pid" || true
+            pid=""
+            return
+        fi
+        sleep 0.5
+    done
+    fail "no $theme card that asks before a close after thirty seconds"
+}
+
 picture light '#1F4A3F' '#173A31'
 picture dark '#0E211C' '#0A1915'
+closing light
+closing dark

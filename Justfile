@@ -9,7 +9,7 @@ lint: && window
     cargo test --locked --features kuid-desktop,kuid-gpu
 
 # Open an empty window on a virtual display, with no daemon and no graphics card, answer a
-# prompt in it by typing, and leave when the input closes.
+# prompt in it by typing, close it, and leave when the input closes.
 window:
     cargo build --locked -p kuid --features kuid-desktop
     scripts/window.sh target/debug/kuid
@@ -28,8 +28,8 @@ desk:
     cargo build --manifest-path desk/Cargo.toml --target wasm32-wasip2 --release --locked
     scripts/component.sh desk/target/wasm32-wasip2/release/desk.wasm
 
-# The desk in kuid, and the card that asks before a file is opened in another program, each in
-# light and dark, saved in a folder.
+# The desk in kuid, and the cards that ask before a file is opened in another program and before the
+# window closes, each in light and dark, saved in a folder.
 desk-pictures folder="target/desk":
     cargo build --locked -p kuid --features kuid-desktop
     scripts/desk.sh target/debug/kuid {{folder}}
