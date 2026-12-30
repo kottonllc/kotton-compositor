@@ -8,7 +8,8 @@
 //! The title is read by the computer's own dialog, which on Linux is another program, so it says
 //! how many files and not which. Which ones is on [`Note`], in Kotton's own window. The card that
 //! asks before a file is opened in another program is a [`Note`] too; starting the program is
-//! `outside.rs`'s. So are the two cards about a drive, and what is on those is `drive.rs`'s.
+//! `outside.rs`'s. So are the two cards about a drive, and what is on those is `drive.rs`'s, and
+//! the card that asks before the window closes.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -16,7 +17,7 @@ use std::pin::Pin;
 
 use kotton_wire::ipc::SecretText;
 use kotton_wire::kuid_ipc::{
-    CompositorEvent, ComputerPick, CopiesAsked, DriveCard, DriveCardAnswer,
+    ClosingWhy, CompositorEvent, ComputerPick, CopiesAsked, DriveCard, DriveCardAnswer,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -240,6 +241,8 @@ pub(crate) enum Next {
     Dialog(String),
     /// Tell the daemon that the file may be opened in another program.
     Program,
+    /// Close the window.
+    Close,
 }
 
 /// What a card is about, as it says it.
@@ -254,6 +257,8 @@ enum About {
     Outside,
     /// A drive, to make or to show. What is asked on it and answered is all its own.
     Drive(Box<Drive>),
+    /// Closing the window, and what ends with it.
+    Closing(ClosingWhy),
 }
 
 /// Whether `(x, y)` of `doc` is in what `selector` finds.
@@ -331,6 +336,15 @@ impl Note {
     pub(crate) fn drive(card: DriveCard) -> Self {
         let about = About::Drive(Box::new(Drive::new(card)));
         Self::about(about, None, String::new())
+    }
+
+    /// A card that asks before the window closes. No app asks for it, and the keyboard is on the
+    /// button that keeps the window open.
+    pub(crate) fn closing(why: ClosingWhy) -> Self {
+        let heading = "Close Kotton?".to_owned();
+        let mut note = Self::about(About::Closing(why), Some(Next::Close), heading);
+        note.focus = Some(Act::Cancel);
+        note
     }
 
     fn about(about: About, asks: Option<Next>, heading: String) -> Self {
@@ -451,6 +465,9 @@ impl Note {
         if self.asks.is_some() {
             class.push_str(" asks");
         }
+        if matches!(self.about, About::Closing(_)) {
+            class.push_str(" closing");
+        }
         class.push_str(match self.focus {
             Some(Act::Choose) => " on-choose",
             Some(Act::Cancel) => " on-cancel",
@@ -527,6 +544,11 @@ impl Note {
         self.shown.get_or_insert(now);
     }
 
+    /// Whether it has been in such a frame, since something was over it last.
+    pub(crate) fn was_seen(&self) -> bool {
+        self.shown.is_some()
+    }
+
     /// Something is over it. What was pressed on it is let go of there, and it settles again.
     pub(crate) fn covered(&mut self) {
         self.pressed = None;
@@ -599,7 +621,8 @@ impl Note {
 
     /// A key goes down. Escape cancels. Tab goes to a button and on to the other, and Space
     /// presses the one it is on once the card has settled. Enter does nothing: one typed for the app as the card came must
-    /// not open the dialog. The keys that scroll a page scroll the names.
+    /// not open the dialog. Before the window closes it is as Space is, since it begins on the
+    /// button that closes nothing. The keys that scroll a page scroll the names.
     pub(crate) fn key(
         &mut self,
         key: &winit::keyboard::Key,
@@ -608,6 +631,7 @@ impl Note {
     ) -> Option<Act> {
         use winit::keyboard::{Key, NamedKey};
         let settled = self.settled(now);
+        let enters = matches!(self.about, About::Closing(_));
         // Nothing is asked of a card that has not been drawn.
         let doc = self.doc.as_mut()?;
         if self.asks.is_some() {
@@ -622,6 +646,9 @@ impl Note {
                     return None;
                 }
                 Key::Character(typed) if typed == " " => {
+                    return self.focus.filter(|_| settled && !repeat)
+                }
+                Key::Named(NamedKey::Enter) if enters => {
                     return self.focus.filter(|_| settled && !repeat)
                 }
                 _ => {}
@@ -660,7 +687,7 @@ impl Note {
     }
 
     fn html(&self, theme: Theme, contrast: Contrast) -> String {
-        let (body, choose) = match &self.about {
+        let (body, cancel, choose) = match &self.about {
             About::Copies { count, named, rows } => {
                 let unlisted = Self::unlisted(*count, *named).map_or(String::new(), |said| {
                     format!("<div class=\"unlisted\">{said}</div>")
@@ -675,7 +702,7 @@ impl Note {
                      <div class=\"scroll\">Scroll to see every name.</div>\
                      <div class=\"kept\">{kept} on this computer, outside Kotton.</div>"
                 );
-                (body, "Choose a folder…")
+                (body, "Cancel", "Choose a folder…")
             }
             About::Outside => {
                 let body = "<div class=\"kept\">Kotton doesn't have an app for this kind of file \
@@ -683,7 +710,14 @@ impl Note {
                             <div class=\"kept\">A readable copy stays on this computer until you're \
                             done or Kotton locks. A power cut, or a program using it, can keep it \
                             longer.</div>";
-                (body.to_owned(), "Continue")
+                (body.to_owned(), "Cancel", "Continue")
+            }
+            About::Closing(why) => {
+                let stops = match why {
+                    ClosingWhy::KeepsAHost => "Your host stops while Kotton is closed.",
+                };
+                let body = format!("<div class=\"kept\">{stops}</div>");
+                (body, "Keep open", "Close anyway")
             }
             About::Drive(drive) => return drive.html(theme, contrast),
         };
@@ -692,7 +726,7 @@ impl Note {
             "<div class=\"note\" role=\"dialog\" aria-label=\"{heading}\">\
              <div class=\"heading\">{heading}</div>\
              {body}\
-             <div class=\"acts\"><div class=\"act cancel\" role=\"button\">Cancel</div>\
+             <div class=\"acts\"><div class=\"act cancel\" role=\"button\">{cancel}</div>\
              <div class=\"act choose\" role=\"button\">{choose}</div></div>\
              </div>"
         );
@@ -727,6 +761,8 @@ body { box-sizing: border-box; padding: var(--space-3) var(--space-5);
   font-size: var(--text-callout); font-weight: var(--weight-medium); }
 .choose { background: var(--door-primary); color: var(--door-primary-text); }
 .cancel { background: var(--door-quiet); color: var(--door-quiet-text); }
+.closing .cancel { background: var(--door-primary); color: var(--door-primary-text); }
+.closing .choose { background: var(--door-quiet); color: var(--door-quiet-text); }
 .on-choose .choose, .on-cancel .cancel { box-shadow: var(--door-focus); }
 ";
 
@@ -853,6 +889,27 @@ mod tests {
             kept(&three),
             "They will be ordinary files on this computer, outside Kotton."
         );
+    }
+
+    /// **The card that asks before the window closes says what stops, and nothing more**, and all
+    /// of it is in the smallest window.
+    #[test]
+    fn the_closing_card_is_whole_in_the_smallest_window() {
+        let (w, h) = crate::MIN_WINDOW;
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut note = Note::closing(ClosingWhy::KeepsAHost);
+            note.lay_out((w, h), 1.0, theme, Contrast::Standard, 0.0);
+            assert_eq!(
+                with(&note, ".note", |card| card.text_content()),
+                ["Close Kotton?Your host stops while Kotton is closed.Keep openClose anyway"]
+            );
+            assert_eq!(with(&note, ".on-cancel .cancel", |_| ()).len(), 1);
+            let card = spans(&note, ".note")[0];
+            assert!(card.0 >= 0.0 && card.1 <= h as f32, "{card:?}");
+            for button in spans(&note, ".act") {
+                assert!(button.0 > card.0 && button.1 < card.1 && button.1 > button.0);
+            }
+        }
     }
 
     /// **The dialog's title has the count and no name**, however many names there are.

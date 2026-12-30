@@ -25,6 +25,17 @@ Closing the window quits Kotton. `kuid` tells the daemon that the person closed 
 that is written or for two seconds, and exits. Starting Kotton again brings the window back.
 There is no tray.
 
+Where the daemon has said that closing asks first (`ClosingAsks` in `kotton-wire`), as it does while
+this computer keeps a host, a close puts up a card instead: "Close Kotton?", and that the host stops
+while Kotton is closed. The keyboard is on "Keep open". That button and Escape take the card down,
+do nothing else, and tell the daemon nothing. "Close anyway" closes as above. Both buttons act once
+the card has been shown for half a second, by a click, Space or Enter. Closing again while the card
+is up is no answer to it. The card is over everything in the window, a question included, and
+"Close" on the question that says there is no desk asks in the same way. It is drawn from what
+`kuid` was already told. It goes by itself if the daemon says that closing no longer asks, and the
+window stays. Where the card has not been shown two seconds after it was put up, as in a window that
+draws nothing, the next close closes the window.
+
 A request `kuid` does not know is answered with an error, in its turn, and `kuid` stays up.
 
 | Exit status | Why `kuid` left |
@@ -323,8 +334,9 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   It opens files in another program with a script in place of `xdg-open`, and holds that
   "Continue" starts nothing by itself, that the daemon's ask after it starts the script once, and that the
   script is given none of `kuid`'s descriptors. It right clicks on an app's window, and holds that
-  the app is sent one `contextmenu`, and none while a card is up.
-  It needs `xvfb`, `xdotool`, `x11-utils`,
+  the app is sent one `contextmenu`, and none while a card is up. It closes the window as the
+  computer does, and holds that `kuid` leaves at once, or asks first where the daemon said so.
+  It needs `python3`, `xvfb`, `xdotool`, `x11-utils`,
   `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
 - `just desk` runs the desk's checks. It is not part of `just lint`; GitHub's `lint` job runs
   both. It checks formatting, clippy for the component and for
@@ -334,7 +346,9 @@ table above, the tests with and without the graphics-card renderer, and `just wi
 - `just desk-pictures <folder>` draws the desk in `kuid` on a virtual display and saves
   `desk-light.png` and `desk-dark.png`, `app-field-light.png` and `app-field-dark.png`, an app's
   field with its value selected, which it then types into, and `outside-card-light.png` and `outside-card-dark.png`,
-  the card that asks before a file is opened in another program. It needs what `just window` needs, and ImageMagick.
+  the card that asks before a file is opened in another program, and `close-asks-light.png` and
+  `close-asks-dark.png`, the card that asks before the smallest window closes. It needs what
+  `just window` needs, and ImageMagick.
 - `just door-pictures <folder>` draws the front door's questions the same way and saves a
   picture of each, the dark ones over the ground a dark desk leaves when it closes.
 - No test in the gate needs a graphics card. The one that follows a frame from a document to
@@ -355,6 +369,7 @@ kottonllc/kotton that `Cargo.toml` names. Moving that commit is a pull request h
 
 ## Not built yet
 
+- On macOS, Quit in the application menu or the Dock ends `kuid` without the card that asks first.
 - Nothing on the unlock card leads to a new identity.
 - A question's card does not scroll. The window asks to be no smaller than 520 by 692, which holds
   the tallest card, a welcome that says why an answer was not taken. A display or a window manager

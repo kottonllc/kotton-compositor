@@ -21,6 +21,10 @@
 # what starts is given none of kuid's descriptors and none of Kotton's variables, and that the
 # daemon is told how it went. And it right clicks on the app's window, and holds that the app is sent
 # one `contextmenu`, and nothing while a card is up.
+# An eighth closes the window as the computer does, and holds that kuid leaves with exit 0 at once.
+# A ninth is told that closing asks first, and holds that a close then draws the card and the window
+# stays, that a second close does not end it, that Escape does nothing but take the card down, and
+# that "Close anyway" leaves with exit 0 and tells the daemon that the person closed the window.
 # No daemon and no graphics card.
 #
 #   scripts/window.sh <path to kuid>
@@ -485,3 +489,48 @@ echo "window: a card named what is copied, scrolled, opened a dialog and cancell
 echo "window: a right click reached the app under it as contextmenu, and none did under a card"
 echo "window: three file dialogs were answered with what was picked"
 echo "window: two files were handed to another program after Continue, with none of kuid's descriptors"
+
+# closes: asks the window to close, as the computer's own close button does.
+closes() {
+    "$(dirname "$0")/close-window.sh" "$(xdotool search --name "kuid window check")"
+}
+
+start
+ask "$open"
+opens
+closes
+gone 0 "after its window was closed"
+grep -qa QuitRequested "$work/out" || fail "the window closed and the daemon was not told"
+exec 3>&-
+! grep -q 'raster:.* closing' "$work/err" || fail "a close asked, and the daemon had not said to"
+
+start
+ask "$open"
+opens
+ask '{"ClosingAsks":{"why":"KeepsAHost"}}'
+for _ in $(seq "$tries"); do
+    [ "$(grep -aoF SurfaceOk "$work/out" | wc -l)" -lt 2 ] || break
+    sleep 0.1
+done
+closes
+draws closing 1
+closes
+sleep 1
+kill -0 "$pid" 2>/dev/null || fail "a second close ended kuid while the card asked"
+keys Escape
+sleep 0.5
+kill -0 "$pid" 2>/dev/null || fail "Escape on the card that asks before a close ended kuid"
+! grep -qa QuitRequested "$work/out" || fail "the daemon was told of a close that was not chosen"
+closes
+draws closing 2
+# Its buttons act once it has been shown for half a second, so Space may be struck too soon.
+keys Tab
+for _ in $(seq "$tries"); do
+    ! grep -qa QuitRequested "$work/out" || break
+    keys space 2>/dev/null || true
+    sleep 0.1
+done
+gone 0 "after \"Close anyway\""
+grep -qa QuitRequested "$work/out" || fail "the window closed and the daemon was not told"
+exec 3>&-
+echo "window: a close asked first where the daemon said so, and nowhere else"
