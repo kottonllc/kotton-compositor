@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Draws the front door's questions in kuid on a virtual X display and saves a picture of each:
-# the welcome and the unlock in both themes, and the recovery offer, the recovery words and the
-# missing desk in light. The CPU build of kuid is sent the frames the daemon would send it. For
-# a dark picture that is a dark desk that opens and closes, which leaves kuid's own ground dark.
-# The name and the words are made up. It needs what `scripts/desk.sh` needs.
+# the welcome, the unlock and the questions that get an identity back in both themes, and the
+# recovery offer, the recovery words and the missing desk in light. The CPU build of kuid is
+# sent the frames the daemon would send it. For a dark picture that is a dark desk that opens
+# and closes, which leaves kuid's own ground dark.
+# The name, the words and the host's line are made up. It needs what `scripts/desk.sh` needs.
 #
 #   scripts/door.sh <path to kuid> <folder for the pictures>
 set -euo pipefail
@@ -73,7 +74,30 @@ picture() {
     pid=""
 }
 
+# What follows the opening part of a host's line, which kuid lets go of as it is typed.
+key="$(printf 'c4%.0s' $(seq 30))9f3a"
+line="$key@01020007011e1ecb007109"
+mapfile -t typing < <(printf '%s' "${line/@/ }" | fold -w 1 | sed 's/^ $/at/')
+
 for theme in light dark; do
+    picture 07-host "$theme" '{"HostLine":{"refused":null}}' "${typing[@]:0:${#typing[@]}-1}"
+    picture 07-host-empty "$theme" '{"HostLine":{"refused":null}}'
+    picture 07-host-whole "$theme" '{"HostLine":{"refused":null}}' "${typing[@]}"
+    picture 07-host-refused "$theme" '{"HostLine":{"refused":"AnotherKind"}}'
+    picture 08-passphrase "$theme" '{"NewPassphrase":{"why_asked":"GetItBack","refused":null}}' \
+        h o r s e s Tab h o r s e s
+    picture 08-passphrase-weak "$theme" \
+        '{"NewPassphrase":{"why_asked":"GetItBack","refused":"Weak"}}'
+    picture 09-working "$theme" '{"Working":{"doing":"AskingYourHost"}}'
+    picture 09-working-things "$theme" '{"Working":{"doing":"BringingThingsBack"}}'
+    picture 10-done "$theme" \
+        '{"Recovered":{"name":"Sam","things":214,"words_retired":0,"still_coming":false}}'
+    picture 10-done-still-coming "$theme" \
+        '{"Recovered":{"name":"Sam","things":0,"words_retired":1,"still_coming":true}}'
+    picture 12-host-unreachable "$theme" '{"RecoverStopped":{"why":"NotReached"}}'
+    picture 12-host-says-no-name "$theme" '{"RecoverStopped":{"why":"HostSaysNoName"}}'
+    picture 12-failed "$theme" '{"RecoverStopped":{"why":"Failed"}}'
+    picture 13-no-copy "$theme" '{"RecoverStopped":{"why":"NothingForTheseWords"}}'
     picture welcome "$theme" '{"Welcome":{"refused":null}}' M a r i s o l Tab h o r s e s
     picture unlock "$theme" \
         '{"Unlock":{"name":"Marisol","refused":{"Wrong":{"attempts_remaining":3}}}}' h o r s e

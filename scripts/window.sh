@@ -8,7 +8,7 @@
 # ever opened. A third run holds the same when one answer cannot be written, with its input
 # still open, and a fourth that it answers a request it does not know and stays, and leaves with
 # exit 2 when it is sent a frame longer than any it reads.
-# A fifth raises the five questions of the front door with no surface open, and holds that kuid
+# A fifth raises five questions of the front door with no surface open, and holds that kuid
 # opens a window, draws each one, writes the answer it is given by the keyboard, and leaves with
 # exit 0 once the last one, which says that the window closes, is answered. A sixth closes the
 # desk under a question and asks another after, and holds that both are drawn and answered, and
@@ -213,7 +213,7 @@ gone 0 "after the last question of the front door"
 grep -qa QuitRequested "$work/out" || fail "the window closed and the daemon was not told"
 exec 3>&-
 ! grep -qE 'horse|amber' "$work/err" || fail "the log holds what was typed or shown"
-echo "window: the front door's five questions were drawn and answered"
+echo "window: five of the front door's questions were drawn and answered"
 
 # rasters: how many frames drew a card again.
 rasters() {

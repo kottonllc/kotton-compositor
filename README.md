@@ -98,12 +98,26 @@ asked there on a plain ground of `kuid`'s own. The app windows the desk left are
 | Unlock | the person's name, and their passphrase | "Unlock" |
 | The recovery offer | what the words are for, that they work with a host that keeps a sealed copy, and that they are shown once and can be made later | "Show them now" or "Later" |
 | The recovery words | the words, numbered | "I have written them down" |
+| Your host | the line of the host that keeps a sealed copy, typed, pasted or from a file | "Continue", once the line is whole, or "Back" |
+| A new passphrase | a passphrase twice, for this computer | "Get it back", once the two are the same, or "Back" |
+| Getting your identity back | what Kotton is doing, and a track that moves, or is still where less motion is asked for | nothing: the daemon takes it down |
+| Why it stopped | that the host did not answer, keeps no copy for these words or needs an update, or that Kotton could not finish | "Try again" or "Check the line"; where there is no copy, "Check the words" or "Try another host" |
+| Welcome back | how many things came back, or that they are still coming, and whether other sets of words stopped working | "Continue" |
 | No desk | that Kotton could not open, and to start it again | "Close", which closes the window |
 
-A welcome or an unlock that is asked again says why. After a wrong passphrase the card says how
+A question that is asked again says why. After a wrong passphrase the card says how
 many tries are left before a wait, or how long the wait is. Escape answers none of these. A passphrase
 is drawn as dots and is typed with no input method. The words are in no log line, and `kuid` lets
 go of them when they are answered.
+
+The daemon can also ask for the recovery words, and `kuid` has no card for that yet: it draws
+nothing, and answers that it could not read the request.
+
+The line of a host is read whole before it is taken. Its opening part, which says what kind of line
+it is, is never drawn whole: typed, it goes with the last letter of the kind, and pasted, at once.
+A line that is whole is drawn as where the host is and the end of its key, and the daemon is sent
+all of it. A line of another kind, a damaged one, and one over 1,024 characters are refused on the
+card.
 
 `kuid` can draw two more, dropping a pool and removing an operator, and nothing in the daemon
 asks them.
@@ -111,10 +125,15 @@ asks them.
 ## The computer's file dialogs
 
 When the daemon asks, `kuid` opens one of the computer's own dialogs over its window: to pick files
-to bring in, or one folder to save copies into. The window goes on drawing while it is open. The
+to bring in, or one folder to save copies into. "Choose a file" on the card for a host's line opens
+one too, without the daemon. The window goes on drawing while it is open. The
 dialog is modal to Kotton's window, so the other apps in it wait until it ends; `zenity`, below, is
 not. One is open at a time, and a second ask is answered as not shown. What the person picks goes to
-the daemon and is in no log, and `kuid` opens none of it.
+the daemon and is in no log, and `kuid` opens none of it, but for the file with a host's line. `kuid`
+reads that one itself, 4 KB of it at most, and takes the first line that is not blank. The daemon is
+sent the line once the person chooses "Continue", and neither the file's name nor its place. A file
+that is larger, or that does not start with a host's line, is refused on the card, and so is more
+than one file.
 
 The dialog to pick files opens at once. Before the one to save copies, `kuid` draws a card in the
 middle of its window and dims the rest, as it does for a question. Its title says which app wants
@@ -291,7 +310,7 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   prompt and reads the answer, and holds the status `kuid` leaves with when its input closes,
   with a window open and with none, when an answer cannot be written, and when it is sent a
   frame longer than any it reads. It sends a request `kuid` does not know, and holds that it is
-  answered and that `kuid` stays. It asks the front door's five questions, holds that each is drawn, and
+  answered and that `kuid` stays. It asks five of the front door's questions, holds that each is drawn, and
   answers them from the keyboard. It closes the desk under a question, and asks one after, and
   holds that both are drawn and answered. It opens the computer's file dialogs with a script in
   their place, and holds that the card comes before the one to save copies, scrolls and cancels.
@@ -310,8 +329,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   `desk-light.png` and `desk-dark.png`, `app-field-light.png` and `app-field-dark.png`, an app's
   field with its value selected, which it then types into, and `outside-card-light.png` and `outside-card-dark.png`,
   the card that asks before a file is opened in another program. It needs what `just window` needs, and ImageMagick.
-- `just door-pictures <folder>` draws the front door's questions the same way and saves seven
-  pictures, two of them over the ground a dark desk leaves when it closes.
+- `just door-pictures <folder>` draws the front door's questions the same way and saves a
+  picture of each, the dark ones over the ground a dark desk leaves when it closes.
 - No test in the gate needs a graphics card. The one that follows a frame from a document to
   pixels is
   `chrome_tests::a_translucent_panel_composites_over_the_base_rather_than_replacing_it`.

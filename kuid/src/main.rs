@@ -68,6 +68,10 @@ mod fonts;
 #[cfg(feature = "kuid-desktop")]
 mod handed;
 #[cfg(feature = "kuid-desktop")]
+mod host_line;
+#[cfg(feature = "kuid-desktop")]
+mod line_file;
+#[cfg(feature = "kuid-desktop")]
 mod mutation;
 #[cfg(feature = "kuid-desktop")]
 mod outside;
@@ -606,6 +610,12 @@ enum KuidEvent {
     },
     /// The dialog that was open has ended. Not the daemon's: the task that awaited it says so.
     PickEnded(pick::Picked),
+    /// The dialog for the file that holds a host's line has ended, and the file was read. It was
+    /// opened from the prompt `id`.
+    LineChosen {
+        id: u64,
+        chosen: line_file::Chosen,
+    },
     /// The surface channel is of no more use, so nothing more can be asked of this process:
     /// [`leave`], for this reason.
     Leave(Leaving),
@@ -713,6 +723,19 @@ async fn serve_surface_channel(
             KuidRequest::SurfaceSetTitle { handle, title } => KuidEvent::SetTitle { handle, title },
             KuidRequest::SurfaceRaise { handle } => KuidEvent::Raise { handle },
             KuidRequest::SurfaceRestore { handle } => KuidEvent::Restore { handle },
+            // Answered as a request this build does not know.
+            KuidRequest::PromptRaise { id, prompt } if !door::draws(&prompt) => {
+                tracing::warn!(
+                    id,
+                    "kuid: no card for this question; answered that it could not"
+                );
+                let message = "could not read the request".to_owned();
+                let answer = FromCompositor::Response(KuidResponse::Error { message });
+                if out_tx.send(answer).is_err() {
+                    break Leaving::ChannelEnded;
+                }
+                continue;
+            }
             KuidRequest::PromptRaise { id, prompt } => KuidEvent::Prompt { id, prompt },
             KuidRequest::PromptWithdraw { id } => KuidEvent::PromptWithdraw { id },
             KuidRequest::PickRaise {
@@ -1040,6 +1063,9 @@ struct KuidApp {
     /// up, if one is.
     picker: pick::Picker,
     picking: Option<pick::Picking>,
+    /// The dialog for the file that holds a host's line is open, or the file is being read. It
+    /// outlives the prompt it was opened from.
+    line_dialog: bool,
     /// The cards the person chose Continue on, whose program the daemon has not asked for yet.
     chosen: outside::Chosen,
     /// **The screen's base, rasterised** — the `Background` surface's retained buffer.
@@ -15424,12 +15450,26 @@ struct PromptLayer {
     id: u64,
     prompt: kotton_wire::PlatformPrompt,
     form: Form,
+    /// Whether what it draws may move, as the shell last said.
+    motion: Motion,
+    file: LineFile,
     doc: Option<Box<dyn blitz_dom::Document>>,
     /// What [`Self::doc`] was built from — a rebuild is a document, and a document is the
     /// expensive thing on this path, so a frame where none of these moved builds none. The
     /// form is its [`Form::revision`], so this keeps no copy of what was typed.
     built: Option<((u32, u32), Theme, Contrast, u64)>,
     raster: SurfaceBuffer,
+}
+
+/// The dialog for the file that holds a host's line, of the prompt that asks for the line.
+#[cfg(feature = "kuid-desktop")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineFile {
+    None,
+    /// The person asked for it.
+    Asked,
+    /// It is open, or the file is being read.
+    Open,
 }
 
 /// **What a key or a press at the glass does to a prompt**: nothing yet, or an answer that ends
@@ -15644,6 +15684,8 @@ impl PromptLayer {
             id,
             prompt,
             form,
+            motion: Motion::Full,
+            file: LineFile::None,
             doc: None,
             built: None,
             raster: SurfaceBuffer::new(),
@@ -15652,12 +15694,15 @@ impl PromptLayer {
 
     /// What a key or a press asked for, as an answer. The act is nothing until the form is
     /// whole.
-    fn end(&self, said: Said) -> PromptEnd {
+    fn end(&mut self, said: Said) -> PromptEnd {
+        if said == Said::File && self.file == LineFile::None {
+            self.file = LineFile::Asked;
+        }
         if door::asks(&self.prompt) {
             return door::answer(&self.prompt, &self.form, said).map(Some);
         }
         match said {
-            Said::Nothing => None,
+            Said::Nothing | Said::File => None,
             Said::Decline | Said::Escape => Some(None),
             Said::Act => prompt_whole(&self.prompt, &self.form).then(|| {
                 self.form
@@ -15682,7 +15727,10 @@ impl PromptLayer {
             return;
         }
         // The recovery words are in it, or what a person has their control held to see.
-        let html = zeroize::Zeroizing::new(prompt_html(&self.prompt, &self.form, theme, contrast));
+        let html = zeroize::Zeroizing::new(match &self.prompt {
+            door if door::asks(door) => door::html(door, &self.form, theme, contrast, self.motion),
+            prompt => prompt_html(prompt, &self.form, theme, contrast),
+        });
         let mut doc = document_at(&html, size, scale);
         doc.inner_mut().resolve(now);
         self.doc = Some(doc);
@@ -15823,7 +15871,7 @@ fn prompt_html(
                 format!("Remove {n}"),
             )
         }
-        door => return door::html(door, form, theme, contrast),
+        door => return door::html(door, form, theme, contrast, Motion::Full),
     };
     let whole = prompt_whole(prompt, form);
     let ring = |button: field::Focus| {
@@ -16755,6 +16803,7 @@ impl KuidApp {
             prompt: None,
             picker,
             picking: None,
+            line_dialog: false,
             chosen: outside::Chosen::default(),
             base_raster: SurfaceBuffer::new(),
             gpu: SurfaceGpu::new(),
@@ -17418,7 +17467,10 @@ impl KuidApp {
             };
             match end {
                 Some(answer) => self.end_prompt(answer),
-                None => self.request_desktop_redraw(),
+                None => {
+                    self.open_line_file();
+                    self.request_desktop_redraw();
+                }
             }
             return true;
         }
@@ -17452,7 +17504,10 @@ impl KuidApp {
                     .and_then(|p| p.press(x as f32, y as f32, now))
                 {
                     Some(answer) => self.end_prompt(answer),
-                    None => self.request_desktop_redraw(),
+                    None => {
+                        self.open_line_file();
+                        self.request_desktop_redraw();
+                    }
                 }
                 true
             }
@@ -19118,6 +19173,7 @@ impl KuidApp {
                 (&self.composited, &self.ghosts)
             };
             let prompt_rect = prompt_rect_of(layers, w as f64 / scale, h as f64 / scale);
+            let mut prompt_animating = false;
             if let Some(p) = self.prompt.as_mut() {
                 let size = viewport_of(prompt_rect, scale as f32);
                 p.lay_out(size, scale as f32, theme, contrast, now);
@@ -19130,7 +19186,12 @@ impl KuidApp {
                             blitz_paint::paint_scene(scene, &mut inner, scale, pw, ph, 0, 0);
                         });
                         rastered.push("prompt");
+                        // The track of one that is working is never done moving.
+                        prompt_animating = doc.inner().is_animating();
                     }
+                }
+                if prompt_animating {
+                    p.raster.invalidate();
                 }
                 // Laid out above, so this is where the caret is in the frame being drawn.
                 let wanted = p.ime(prompt_rect.origin());
@@ -19165,7 +19226,7 @@ impl KuidApp {
             // keeps the paced frame loop alive. A minimised guest is not painted, so its
             // animation does not hold the frame loop open.
             let shell_animating = view.doc.inner().is_animating();
-            let mut animating = shell_animating || note_animating;
+            let mut animating = shell_animating || note_animating || prompt_animating;
             for layer in layers {
                 animating |= is_drawn(layer) && layer.doc.inner().is_animating();
             }
@@ -19757,7 +19818,9 @@ impl KuidApp {
                 if let Some(note) = self.picking.as_mut().and_then(|p| p.note.as_mut()) {
                     note.covered();
                 }
-                if let Some(old) = self.prompt.replace(PromptLayer::new(id, prompt)) {
+                let mut layer = PromptLayer::new(id, prompt);
+                layer.motion = self.motion;
+                if let Some(old) = self.prompt.replace(layer) {
                     self.release_prompt_ime();
                     self.answer_prompt(old.id, None);
                 }
@@ -19784,6 +19847,7 @@ impl KuidApp {
                 saving,
             } => self.open_dialog(id, handle, pick, saving),
             KuidEvent::PickEnded(picked) => self.end_pick(picked),
+            KuidEvent::LineChosen { id, chosen } => self.line_chosen(id, chosen),
             KuidEvent::Outside { id, handle, name } => self.ask_to_open_outside(id, handle, &name),
             KuidEvent::OutsideStart { id, path } => self.open_outside(id, path),
             KuidEvent::DriveCard { id, handle, card } => self.raise_drive_card(id, handle, card),
@@ -19967,8 +20031,12 @@ impl KuidApp {
     }
 
     /// Open one of the computer's dialogs over the window, and go on: a task awaits what the
-    /// person picks and queues it here. Returns whether there was a window to open it over.
+    /// person picks and queues it here. Returns whether there was a window to open it over, and
+    /// no dialog of `kuid`'s own is open.
     fn show_dialog(&mut self, pick: kotton_wire::kuid_ipc::ComputerPick, title: &str) -> bool {
+        if self.line_dialog {
+            return false;
+        }
         let view = self
             .desktop_window()
             .and_then(|w| self.inner.windows.get(&w));
@@ -19988,6 +20056,58 @@ impl KuidApp {
             )));
         });
         true
+    }
+
+    /// Open the computer's dialog for the file that holds a host's line, if the prompt that is up
+    /// asked for one, and go on: a task awaits what the person picks, reads it and queues the line.
+    fn open_line_file(&mut self) {
+        let asked = |p: &&mut PromptLayer| p.file == LineFile::Asked;
+        let Some(prompt) = self.prompt.as_mut().filter(asked) else {
+            return;
+        };
+        if self.picking.is_some() || self.line_dialog {
+            // One dialog is open at a time.
+            prompt.file = LineFile::None;
+            prompt.form.take_line(Err(host_line::Refused::NoDialog));
+            return;
+        }
+        prompt.file = LineFile::Open;
+        self.line_dialog = true;
+        let id = prompt.id;
+        let view = self
+            .desktop_window()
+            .and_then(|w| self.inner.windows.get(&w));
+        let window = view.map(|v| &*v.window);
+        let files = kotton_wire::kuid_ipc::ComputerPick::Files;
+        let dialog = self.picker.dialogs.open(files, "Choose a file", window);
+        let (queue, proxy) = (self.queue.clone(), self.proxy.clone());
+        self.picker.runtime.spawn(async move {
+            let picks = match dialog {
+                Some(answer) => answer.await,
+                None => None,
+            };
+            let read = tokio::task::spawn_blocking(move || line_file::chosen(picks)).await;
+            let chosen = read.unwrap_or(Some(Err(host_line::Refused::FileNotRead)));
+            let event = KuidEvent::LineChosen { id, chosen };
+            queue.lock().unwrap().push_back(event);
+            proxy.send_event(blitz_shell::BlitzShellEvent::Embedder(std::sync::Arc::new(
+                (),
+            )));
+        });
+    }
+
+    /// The dialog for the file that holds a host's line has ended. It is nothing to another prompt
+    /// than the one it was opened from.
+    fn line_chosen(&mut self, id: u64, chosen: line_file::Chosen) {
+        self.line_dialog = false;
+        let Some(prompt) = self.prompt.as_mut().filter(|p| p.id == id) else {
+            return;
+        };
+        prompt.file = LineFile::None;
+        if let Some(read) = chosen {
+            prompt.form.take_line(read);
+        }
+        self.request_desktop_redraw();
     }
 
     /// The dialog ended, or the card did before it.
@@ -33495,6 +33615,129 @@ mod prompt_in_the_app {
             .handle_kuid_event(KuidEvent::PromptWithdraw { id: 2 }, &desk.events);
         assert!(!held(&desk));
         assert_eq!(desk.app.prompt_ime, None);
+    }
+
+    /// What the dialog a prompt asked for ends with, by the time it is queued.
+    fn queued(desk: &Desk) -> KuidEvent {
+        for _ in 0..500 {
+            if let Some(event) = desk.app.queue.lock().unwrap().pop_front() {
+                return event;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no file was read");
+    }
+
+    /// **A host's line comes from a file**: the dialog opens once, over the card, the file is read
+    /// off the event loop, and the daemon is told the line and no path. It is nothing to a prompt
+    /// that took the card's place.
+    #[test]
+    fn a_line_is_read_from_a_file_for_the_prompt_that_asked() {
+        struct OneFile(
+            std::path::PathBuf,
+            std::sync::Arc<std::sync::atomic::AtomicU32>,
+        );
+        impl pick::Dialogs for OneFile {
+            fn open(
+                &self,
+                _: kotton_wire::kuid_ipc::ComputerPick,
+                _: &str,
+                _: Option<&dyn winit::window::Window>,
+            ) -> Option<pick::Answer> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let picked = vec![self.0.clone()];
+                Some(Box::pin(async move { Some(picked) }))
+            }
+        }
+        let line = host_line::tests::host();
+        let path = std::env::temp_dir().join(format!("kuid-host-line-{}", std::process::id()));
+        std::fs::write(&path, &line).unwrap();
+        let opened = std::sync::Arc::default();
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let mut desk = Desk::with(pick::Picker {
+            dialogs: Box::new(OneFile(path.clone(), std::sync::Arc::clone(&opened))),
+            programs: Box::new(outside::Computer),
+            runtime: runtime.handle().clone(),
+        });
+        let ask = || PlatformPrompt::HostLine { refused: None };
+        desk.raise(5, ask());
+        desk.typed(&[KeyCode::Tab, KeyCode::Enter, KeyCode::Enter]);
+        let read = queued(&desk);
+        assert!(!format!("{read:?}").contains("9f3a"));
+        assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), 1);
+        desk.app.handle_kuid_event(read, &desk.events);
+        assert!(desk.says_nothing());
+        desk.typed(&[KeyCode::Enter]);
+        let told = Some(PromptAnswer::Line(line));
+        assert_eq!(desk.answered(), Some((5, told)));
+
+        desk.raise(6, ask());
+        desk.typed(&[KeyCode::Tab, KeyCode::Enter]);
+        let late = queued(&desk);
+        desk.raise(7, ask());
+        assert_eq!(desk.answered(), Some((6, None)));
+        // One is open at a time, whoever asks.
+        desk.typed(&[KeyCode::Tab, KeyCode::Enter]);
+        assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let pick = KuidEvent::Pick {
+            id: 8,
+            handle: desk.app.desktop.unwrap(),
+            pick: kotton_wire::kuid_ipc::ComputerPick::Files,
+            saving: None,
+        };
+        desk.app.handle_kuid_event(pick, &desk.events);
+        assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(matches!(
+            desk.said.try_recv(),
+            Ok(BackgroundMsg::Picked { id: 8, .. })
+        ));
+        desk.app.handle_kuid_event(late, &desk.events);
+        desk.typed(&[KeyCode::Enter]);
+        assert!(desk.says_nothing(), "it was not this one's");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Where the computer shows no dialog the card says so.
+    #[test]
+    fn a_dialog_that_cannot_be_shown_is_said_on_the_card() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let mut desk = Desk::new();
+        desk.app.picker.runtime = runtime.handle().clone();
+        desk.raise(5, PlatformPrompt::HostLine { refused: None });
+        desk.typed(&[KeyCode::Tab, KeyCode::Enter]);
+        let ended = queued(&desk);
+        desk.app.handle_kuid_event(ended, &desk.events);
+        let form = &desk.app.prompt.as_ref().unwrap().form;
+        let refused = form.field(0).and_then(Field::refused);
+        assert_eq!(refused, Some(host_line::Refused::NoDialog));
+    }
+
+    /// **A question there is no card for** is answered as a request that could not be read, draws
+    /// nothing, and the next one is taken.
+    #[test]
+    fn a_question_with_no_card_is_answered_that_it_could_not() {
+        let words = SecretText::new("amber basket");
+        let unknown = PlatformPrompt::RecoverWords {
+            words,
+            refused: None,
+        };
+        let mut sent = Vec::new();
+        for (id, prompt) in [(1, unknown), (2, PlatformPrompt::NoDesk)] {
+            let frame = serde_json::to_vec(&KuidRequest::PromptRaise { id, prompt }).unwrap();
+            sent.extend((frame.len() as u32).to_le_bytes());
+            sent.extend(frame);
+        }
+        let queue = std::sync::Arc::new(std::sync::Mutex::default());
+        let (out_tx, mut said) = tokio::sync::mpsc::unbounded_channel();
+        let serving = serve_surface_channel(&sent[..], queue.clone(), || {}, out_tx);
+        tokio::runtime::Runtime::new().unwrap().block_on(serving);
+        let queue: std::collections::VecDeque<KuidEvent> =
+            std::mem::take(&mut queue.lock().unwrap());
+        assert!(matches!(queue[0], KuidEvent::Prompt { id: 2, .. }));
+        assert!(matches!(
+            said.try_recv(),
+            Ok(FromCompositor::Response(KuidResponse::Error { .. }))
+        ));
     }
 
     /// **The prompt that says the window will close closes it**, once it is answered: the answer
