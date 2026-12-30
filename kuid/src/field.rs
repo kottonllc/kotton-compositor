@@ -15,6 +15,9 @@ use parley::Cluster;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
 
+use crate::host_line::{self, Refused, LINE_MAX};
+use kotton_wire::LineRefusal;
+
 /// How many characters a field takes when its prompt does not say.
 pub(crate) const FIELD_MAX: usize = 256;
 
@@ -29,7 +32,7 @@ pub(crate) const FIELD_STYLE: &str = "
 .line { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-all; }
 .composing { text-decoration: underline; }
 .selected { background: var(--door-quiet); }
-.show { margin-left: auto; padding-left: var(--space-3); font-family: var(--font-ui);
+.show { flex: none; margin-left: auto; padding-left: var(--space-3); font-family: var(--font-ui);
   font-size: var(--text-footnote); color: var(--color-text-secondary); }
 .hint { color: var(--color-text-tertiary); }
 .caret { display: inline-block; width: var(--border-hairline); height: 1.15em;
@@ -53,6 +56,13 @@ const FIELD_ID: &str = "prompt-field-";
 const LINE_ID: &str = "prompt-line-";
 /// A masked field's control to show what was typed is this and its number.
 const SHOW_ID: &str = "prompt-show-";
+/// The control beside a host's line, by the field's number.
+const ASIDE_ID: &str = "prompt-aside-";
+
+/// The most characters of a host's line that are drawn while it is typed, which one row holds.
+const LINE_DRAWN: usize = 22;
+/// Drawn where there is more of it.
+const MORE: &str = "\u{2026}";
 
 /// **Text a person typed.** Its `Debug` is one fixed word, and its memory is zeroed when it is
 /// dropped.
@@ -155,6 +165,16 @@ struct Composing {
     caret: Option<usize>,
 }
 
+/// What a field that takes a host's line knows of it ([`host_line`]).
+#[derive(Default)]
+struct Line {
+    /// The line is whole, and this is drawn in its place.
+    shown: Option<String>,
+    refused: Option<Refused>,
+    /// The line's opening part went before the `:` that ends it was typed.
+    colon_owed: bool,
+}
+
 /// **One line of text a person types.** The caret moves by whole characters; what is
 /// between it and the anchor is selected, and nothing is copied out.
 pub(crate) struct Field {
@@ -171,6 +191,7 @@ pub(crate) struct Field {
     /// is committed.
     anchor: usize,
     composing: Option<Composing>,
+    line: Option<Line>,
 }
 
 impl Field {
@@ -185,6 +206,18 @@ impl Field {
             caret: 0,
             anchor: 0,
             composing: None,
+            line: None,
+        }
+    }
+
+    /// A field that takes a host's line, with why the one before it was not taken.
+    pub(crate) fn host_line(label: impl Into<String>, refused: Option<Refused>) -> Self {
+        Self {
+            line: Some(Line {
+                refused,
+                ..Line::default()
+            }),
+            ..Self::plain(label, "", LINE_MAX)
         }
     }
 
@@ -265,24 +298,134 @@ impl Field {
 
     /// Put `text` at the caret, or in place of what is selected, without its line breaks and
     /// control characters. Nothing at all goes in, and what is selected stays, when the whole of
-    /// it does not fit: half a pasted passphrase would look like one.
-    fn insert(&mut self, text: &str) {
+    /// it does not fit: half a pasted passphrase would look like one. Whether it went in.
+    fn insert(&mut self, text: &str) -> bool {
         self.composing = None;
         let text = printable(text);
         let (value, out) = (self.value.as_str(), self.selected());
         let room = self.max * BYTES_PER_CHAR;
         if text.as_str().is_empty() || value.len() - out.len() + text.as_str().len() > room {
-            return;
+            return false;
         }
         let mut whole = Zeroizing::new(String::with_capacity(room));
         for part in [&value[..out.start], text.as_str(), &value[out.end..]] {
             whole.push_str(part);
         }
         if whole.graphemes(true).count() > self.max {
-            return;
+            return false;
         }
         self.value = Held(whole);
         self.put_caret(self.stop_from(out.start + text.as_str().len()));
+        true
+    }
+
+    /// Put the clipboard's text in. What begins as a line is all of one, so it goes in the place of
+    /// all that was there, and so does any text over a line that is whole. Why it is no host's line
+    /// is said at once.
+    fn paste(&mut self, text: &str) {
+        let Some(line) = &self.line else {
+            self.insert(text);
+            return;
+        };
+        if line.shown.is_some() || host_line::begins(text) {
+            self.select_all();
+        }
+        let went_in = self.insert(text);
+        if went_in {
+            self.read_line();
+        }
+        self.say_what_is_wrong(!went_in);
+    }
+
+    /// Read what is typed as a host's line, and let go of its opening part. Of a line of another
+    /// kind nothing is kept.
+    fn read_line(&mut self) {
+        let Some(line) = &mut self.line else {
+            return;
+        };
+        let value = self.value.as_str();
+        let owed = std::mem::take(line).colon_owed && !host_line::begins(value);
+        let text = value.strip_prefix(':').filter(|_| owed).unwrap_or(value);
+        let read = host_line::read(text);
+        let kept = match (read, host_line::rest(text)) {
+            _ if owed && !value.starts_with(':') => {
+                line.colon_owed = true;
+                let damaged = Refused::Line(LineRefusal::NotWhole);
+                line.refused = (!value.is_empty()).then_some(damaged);
+                ""
+            }
+            (Ok(shown), Some(rest)) => {
+                line.shown = Some(shown);
+                rest.trim_end()
+            }
+            (Err(LineRefusal::AnotherKind), _) => {
+                line.refused = Some(Refused::Line(LineRefusal::AnotherKind));
+                ""
+            }
+            (_, None) => {
+                line.refused = Some(Refused::Line(LineRefusal::NotWhole));
+                ""
+            }
+            (_, Some(rest)) => {
+                line.colon_owed =
+                    rest.is_empty() && !text.ends_with([':', ' ']) && !text.is_empty();
+                rest
+            }
+        };
+        let gone = value.len() - kept.len();
+        let caret = self.caret.saturating_sub(gone);
+        let mut held = Zeroizing::new(String::with_capacity(self.max * BYTES_PER_CHAR));
+        held.push_str(kept);
+        self.value = Held(held);
+        self.put_caret(self.stop_from(caret));
+    }
+
+    /// Say why what is typed is no host's line, where nothing is said yet. `none_went_in` is a
+    /// paste that did not fit.
+    fn say_what_is_wrong(&mut self, none_went_in: bool) {
+        let Some(line) = self.line.as_mut().filter(|line| line.refused.is_none()) else {
+            return;
+        };
+        let value = self.value.as_str();
+        let why = match host_line::read(value) {
+            _ if none_went_in => Some(LineRefusal::NotWhole),
+            Err(why) if !value.is_empty() => Some(why),
+            _ => None,
+        };
+        line.refused = why.map(Refused::Line);
+    }
+
+    /// The host's line, whole, with its opening part.
+    pub(crate) fn whole_line(&self) -> Option<Zeroizing<String>> {
+        self.line.as_ref()?.shown.as_ref()?;
+        Some(host_line::whole(self.value.as_str()))
+    }
+
+    /// Why no line was taken.
+    pub(crate) fn refused(&self) -> Option<Refused> {
+        self.line.as_ref()?.refused
+    }
+
+    /// What of the value is drawn: all of it, or of a long line the part the caret is in.
+    fn view(&self) -> Range<usize> {
+        let stops: Vec<usize> = self.stops().collect();
+        let count = stops.len() - 1;
+        if self.line.is_none() || count <= LINE_DRAWN {
+            return 0..self.value.as_str().len();
+        }
+        let caret = stops.iter().position(|s| *s >= self.caret);
+        let first = caret.map_or(0, |at| at.saturating_sub(LINE_DRAWN / 2));
+        let first = first.min(count - LINE_DRAWN);
+        stops[first]..stops[first + LINE_DRAWN]
+    }
+
+    /// The byte offset in the value, or in the dots that hide it, of `drawn` in the line as it is
+    /// drawn.
+    fn undrawn(&self, drawn: usize) -> usize {
+        match self.view().start {
+            0 => drawn,
+            start => start + drawn.saturating_sub(MORE.len()),
+        }
     }
 
     fn compose(&mut self, text: &str, caret: Option<usize>) {
@@ -305,10 +448,27 @@ impl Field {
         {
             return;
         }
+        let edits = matches!(
+            key,
+            PromptKey::Text(_) | PromptKey::Backspace | PromptKey::Delete
+        );
+        if let Some(line) = &mut self.line {
+            // A line that is whole is let go of from its end, and what is typed on does not
+            // touch it.
+            let kept = line.shown.is_some() && *key != PromptKey::Backspace;
+            if kept || matches!(key, PromptKey::Composing(..)) {
+                return;
+            }
+            if line.shown.is_some() {
+                self.put_caret(self.value.as_str().len());
+            }
+        }
         let selected = self.selected();
         let any = !selected.is_empty();
         match key {
-            PromptKey::Text(text) => self.insert(text.as_str()),
+            PromptKey::Text(text) => {
+                self.insert(text.as_str());
+            }
             PromptKey::Composing(text, caret) => self.compose(text.as_str(), *caret),
             PromptKey::SelectAll => self.select_all(),
             PromptKey::Select(to) => self.caret = self.step(*to),
@@ -322,6 +482,9 @@ impl Field {
             PromptKey::Home => self.put_caret(self.step(Step::Home)),
             PromptKey::End => self.put_caret(self.step(Step::End)),
             _ => {}
+        }
+        if edits {
+            self.read_line();
         }
     }
 
@@ -361,9 +524,13 @@ impl Field {
 
     /// The field's markup: its label, and its well with the text and, when it has the focus,
     /// the caret, which is there and not drawn while any of the text is selected.
-    fn html(&self, number: usize, focused: bool, shown: bool) -> String {
+    fn html(&self, number: usize, focus: Focus, shown: bool) -> String {
+        let focused = focus == Focus::Field(number);
+        let whole = self.line.as_ref().and_then(|line| line.shown.as_deref());
         let value = self.value.as_str();
-        let selected = self.selected();
+        let view = self.view();
+        let seen = |at: usize| at.clamp(view.start, view.end);
+        let selected = seen(self.selected().start)..seen(self.selected().end);
         let typed = |text: &str, class: &str| {
             let face = self.face(text, shown);
             if face.is_empty() {
@@ -400,7 +567,7 @@ impl Field {
             Some(_) => String::new(),
             None => typed(&value[selected.clone()], "typed selected"),
         };
-        let (left, right) = if self.caret == selected.start {
+        let (left, right) = if self.caret == self.selected().start {
             (at_caret, middle)
         } else {
             (middle, at_caret)
@@ -419,18 +586,41 @@ impl Field {
         };
         let show = if self.masked {
             format!("<div class=\"show\" id=\"{SHOW_ID}{number}\" role=\"button\">Show</div>")
+        } else if self.line.is_some() {
+            format!(
+                "<div class=\"show{on}\" id=\"{ASIDE_ID}{number}\" role=\"button\">{says}</div>",
+                on = if focus == Focus::Aside(number) {
+                    " focused"
+                } else {
+                    ""
+                },
+                says = if whole.is_some() {
+                    "Change"
+                } else {
+                    "Choose a file"
+                },
+            )
         } else {
             String::new()
+        };
+        let more = |is: bool| if is { MORE } else { "" };
+        let line = match whole {
+            Some(whole) => typed(whole, "typed"),
+            None => format!(
+                "{before}{head}{left}{right}{tail}{after}{hint}",
+                before = more(view.start > 0),
+                head = typed(&value[view.start..selected.start], "typed"),
+                tail = typed(&value[selected.end..view.end], "typed"),
+                after = more(view.end < value.len()),
+            ),
         };
         format!(
             "<div class=\"field\"><p class=\"label\">{label}</p>\
              <div class=\"well{on}\" id=\"{FIELD_ID}{number}\">\
-             <div class=\"line\" id=\"{LINE_ID}{number}\">{head}{left}{right}{tail}{hint}</div>\
+             <div class=\"line\" id=\"{LINE_ID}{number}\">{line}</div>\
              {show}</div></div>",
             on = if focused { " on" } else { "" },
             label = crate::escaped(&self.label),
-            head = typed(&value[..selected.start], "typed"),
-            tail = typed(&value[selected.end..], "typed"),
         )
     }
 }
@@ -441,6 +631,8 @@ pub(crate) enum Focus {
     /// Nothing, until Tab: where a prompt with no field starts.
     Nowhere,
     Field(usize),
+    /// The control beside a host's line, by the field's number.
+    Aside(usize),
     Decline,
     Act,
 }
@@ -453,6 +645,8 @@ pub(crate) enum Said {
     Decline,
     /// Escape.
     Escape,
+    /// Pick the file that holds the host's line.
+    File,
     /// Answer with what the fields hold. Whether they hold an answer is the prompt's to say.
     Act,
 }
@@ -529,10 +723,14 @@ impl Form {
         self.set_focus(focus);
     }
 
-    /// The field that has the focus: its number, and whether it is masked.
+    /// The field that has the focus: its number, and whether it is typed with no input method, as a
+    /// masked one is and a host's line, which is letters and digits.
     pub(crate) fn focused(&self) -> Option<(usize, bool)> {
         match self.focus {
-            Focus::Field(n) => self.fields.get(n).map(|f| (n, f.masked)),
+            Focus::Field(n) => self
+                .fields
+                .get(n)
+                .map(|f| (n, f.masked || f.line.is_some())),
             _ => None,
         }
     }
@@ -571,9 +769,65 @@ impl Form {
         }
     }
 
+    /// The act was pressed: where a host's line is not whole, the card says so.
+    fn act(&mut self) -> Said {
+        for field in &mut self.fields {
+            field.say_what_is_wrong(false);
+        }
+        Said::Act
+    }
+
+    /// The control beside field `n` was pressed: a line that is whole is let go of, and where there
+    /// is none a file is asked for.
+    fn aside(&mut self, n: usize) -> Said {
+        self.revision += 1;
+        let Some(line) = self.fields.get_mut(n).and_then(|f| f.line.as_mut()) else {
+            return Said::Nothing;
+        };
+        if line.shown.is_none() {
+            return Said::File;
+        }
+        self.empty_line(n, None);
+        Said::Nothing
+    }
+
+    fn empty_line(&mut self, n: usize, refused: Option<Refused>) {
+        if let Some(field) = self.fields.get_mut(n) {
+            let label = std::mem::take(&mut field.label);
+            *field = Field::host_line(label, refused);
+        }
+        self.set_focus(Focus::Field(n));
+    }
+
+    /// The host's line from a file, or why there is none, in the place of what was typed.
+    pub(crate) fn take_line(&mut self, read: Result<Held, Refused>) {
+        self.revision += 1;
+        let Some(n) = self.fields.iter().position(|f| f.line.is_some()) else {
+            return;
+        };
+        match read {
+            Ok(line) => {
+                self.empty_line(n, None);
+                self.fields[n].paste(line.as_str());
+            }
+            Err(why) => {
+                if let Some(line) = &mut self.fields[n].line {
+                    line.refused = Some(why);
+                }
+            }
+        }
+    }
+
     fn step(&self, back: bool) -> Focus {
-        let order: Vec<Focus> = (0..self.fields.len())
-            .map(Focus::Field)
+        let stops = |(n, field): (usize, &Field)| {
+            let aside = field.line.is_some().then_some(Focus::Aside(n));
+            std::iter::once(Focus::Field(n)).chain(aside)
+        };
+        let order: Vec<Focus> = self
+            .fields
+            .iter()
+            .enumerate()
+            .flat_map(stops)
             .chain(self.declines.then_some(Focus::Decline))
             .chain([Focus::Act])
             .collect();
@@ -606,8 +860,11 @@ impl Form {
             (PromptKey::Escape, _) => return Said::Escape,
             (PromptKey::Tab { back }, _) => self.set_focus(self.step(*back)),
             (_, Focus::Decline) if pressed => return Said::Decline,
-            (_, Focus::Act) if pressed => return Said::Act,
-            (PromptKey::Enter, Focus::Field(n)) if n + 1 == self.fields.len() => return Said::Act,
+            (_, Focus::Act) if pressed => return self.act(),
+            (_, Focus::Aside(n)) if pressed => return self.aside(n),
+            (PromptKey::Enter, Focus::Field(n)) if n + 1 == self.fields.len() => {
+                return self.act();
+            }
             (PromptKey::Enter, Focus::Field(_)) => self.set_focus(self.step(false)),
             _ => {
                 if let Some(field) = self.focused_mut() {
@@ -624,7 +881,7 @@ impl Form {
         self.revision += 1;
         let field = self.focused_mut();
         if let Some(field) = field.filter(|field| field.composing.is_none()) {
-            field.insert(text);
+            field.paste(text);
         }
     }
 
@@ -651,7 +908,9 @@ impl Form {
             if id == PROMPT_DECLINE_ID {
                 return Said::Decline;
             } else if id == PROMPT_ACT_ID {
-                return Said::Act;
+                return self.act();
+            } else if let Some(n) = number(ASIDE_ID) {
+                return self.aside(n);
             } else if let Some(n) = number(SHOW_ID) {
                 self.revision += 1;
                 self.set_focus(Focus::Field(n));
@@ -670,10 +929,12 @@ impl Form {
                 if self.fields[n].composing.is_some() {
                     // The input method has the caret.
                 } else if double {
-                    self.fields[n].select_word(character_at(doc, n, x, y));
+                    let under = self.fields[n].undrawn(character_at(doc, n, x, y));
+                    self.fields[n].select_word(under);
                 } else {
                     let shown = self.shown == Some(n);
-                    self.fields[n].click(offset_at(doc, n, x, y), shown);
+                    let at = self.fields[n].undrawn(offset_at(doc, n, x, y));
+                    self.fields[n].click(at, shown);
                     self.clicked = Some(click);
                 }
                 return Said::Nothing;
@@ -696,7 +957,7 @@ impl Form {
         self.fields
             .iter()
             .enumerate()
-            .map(|(n, field)| field.html(n, self.focus == Focus::Field(n), self.shown == Some(n)))
+            .map(|(n, field)| field.html(n, self.focus, self.shown == Some(n)))
             .collect()
     }
 

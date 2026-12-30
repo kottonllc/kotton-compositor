@@ -310,8 +310,8 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   `desk-light.png` and `desk-dark.png`, `app-field-light.png` and `app-field-dark.png`, an app's
   field with its value selected, which it then types into, and `outside-card-light.png` and `outside-card-dark.png`,
   the card that asks before a file is opened in another program. It needs what `just window` needs, and ImageMagick.
-- `just door-pictures <folder>` draws the front door's questions the same way and saves seven
-  pictures, two of them over the ground a dark desk leaves when it closes.
+- `just door-pictures <folder>` draws the front door's questions the same way and saves a
+  picture of each, the dark ones over the ground a dark desk leaves when it closes.
 - No test in the gate needs a graphics card. The one that follows a frame from a document to
   pixels is
   `chrome_tests::a_translucent_panel_composites_over_the_base_rather_than_replacing_it`.

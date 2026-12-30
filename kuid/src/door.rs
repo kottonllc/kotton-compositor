@@ -5,19 +5,33 @@
 //! has, the answer it takes, and the card it is drawn on. The dim behind it, the keys and the
 //! presses are the prompt layer's, as for any prompt (`main.rs`).
 //!
-//! None of the five is declined. A person answers one with its button, and Escape does nothing.
+//! None is declined. A person answers one with its buttons, and Escape does nothing.
 
-use kotton_wire::{PlatformPrompt, PromptAnswer, UnlockRefusal, WelcomeRefusal};
+use kotton_wire::{
+    Doing, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal,
+    WelcomeRefusal, WhyPassphrase,
+};
 
 use crate::field::{
     Field, Focus, Form, Said, FIELD_MAX, FIELD_STYLE, PROMPT_ACT_ID, PROMPT_DECLINE_ID,
 };
-use crate::{escaped, Contrast, Theme, TOKENS_CSS};
+use crate::host_line::Refused;
+use crate::{escaped, Contrast, Motion, Theme, TOKENS_CSS};
 
 /// The fields of [`PlatformPrompt::Welcome`], in the order they are drawn.
 const NAME: usize = 0;
 const PASSPHRASE: usize = 1;
 const AGAIN: usize = 2;
+
+/// The fields of [`PlatformPrompt::NewPassphrase`], in the order they are drawn.
+const NEW: usize = 0;
+const NEW_AGAIN: usize = 1;
+
+/// Whether there is a card for `prompt`. The daemon is told of one there is none for that it could
+/// not be read, and nothing is drawn.
+pub(crate) fn draws(prompt: &PlatformPrompt) -> bool {
+    !matches!(prompt, PlatformPrompt::RecoverWords { .. })
+}
 
 /// Whether `prompt` is one of the front door's.
 pub(crate) fn asks(prompt: &PlatformPrompt) -> bool {
@@ -26,7 +40,13 @@ pub(crate) fn asks(prompt: &PlatformPrompt) -> bool {
         | PlatformPrompt::Unlock { .. }
         | PlatformPrompt::RecoveryOffer
         | PlatformPrompt::RecoveryWords { .. }
-        | PlatformPrompt::NoDesk => true,
+        | PlatformPrompt::NoDesk
+        | PlatformPrompt::RecoverWords { .. }
+        | PlatformPrompt::HostLine { .. }
+        | PlatformPrompt::NewPassphrase { .. }
+        | PlatformPrompt::Working { .. }
+        | PlatformPrompt::RecoverStopped { .. }
+        | PlatformPrompt::Recovered { .. } => true,
         PlatformPrompt::DropTenant { .. } | PlatformPrompt::RemoveOperator { .. } => false,
     }
 }
@@ -43,7 +63,17 @@ pub(crate) fn form(prompt: &PlatformPrompt) -> Form {
         PlatformPrompt::Unlock { .. } => {
             Form::new(vec![Field::masked("Passphrase", FIELD_MAX)]).only_acts()
         }
-        PlatformPrompt::RecoveryOffer => Form::new(Vec::new()),
+        PlatformPrompt::HostLine { refused } => Form::new(vec![Field::host_line(
+            "The line under your words",
+            refused.map(Refused::Line),
+        )]),
+        PlatformPrompt::NewPassphrase { .. } => Form::new(vec![
+            Field::masked("Passphrase", FIELD_MAX),
+            Field::masked("Passphrase again", FIELD_MAX),
+        ]),
+        PlatformPrompt::RecoveryOffer | PlatformPrompt::RecoverStopped { .. } => {
+            Form::new(Vec::new())
+        }
         _ => Form::new(Vec::new()).only_acts(),
     }
 }
@@ -61,8 +91,26 @@ fn ready(prompt: &PlatformPrompt, form: &Form) -> bool {
                 && typed(form, PASSPHRASE) == typed(form, AGAIN)
         }
         PlatformPrompt::Unlock { .. } => !typed(form, 0).is_empty(),
+        PlatformPrompt::HostLine { .. } => form.field(0).is_some_and(|f| f.whole_line().is_some()),
+        PlatformPrompt::NewPassphrase { .. } => {
+            !typed(form, NEW).is_empty() && typed(form, NEW) == typed(form, NEW_AGAIN)
+        }
+        PlatformPrompt::Working { .. } => false,
         _ => true,
     }
+}
+
+/// What the button beside the one that acts says, on a card that has one.
+fn beside(prompt: &PlatformPrompt) -> Option<&'static str> {
+    Some(match prompt {
+        PlatformPrompt::RecoveryOffer => "Later",
+        PlatformPrompt::HostLine { .. } | PlatformPrompt::NewPassphrase { .. } => "Back",
+        PlatformPrompt::RecoverStopped {
+            why: RecoverStop::NothingForTheseWords,
+        } => "Try another host",
+        PlatformPrompt::RecoverStopped { .. } => "Check the line",
+        _ => return None,
+    })
 }
 
 /// What a key or a press answers `prompt` with, if it answers it.
@@ -70,12 +118,19 @@ pub(crate) fn answer(prompt: &PlatformPrompt, form: &Form, said: Said) -> Option
     let secret = |n: usize| form.field(n).map(|f| f.value().secret());
     match (prompt, said) {
         (PlatformPrompt::RecoveryOffer, Said::Decline) => Some(PromptAnswer::Later),
+        (_, Said::Decline) if beside(prompt).is_some() => Some(PromptAnswer::Back),
         (_, Said::Act) if ready(prompt, form) => match prompt {
             PlatformPrompt::Welcome { .. } => Some(PromptAnswer::NewIdentity {
                 name: typed(form, NAME).trim().to_owned(),
                 passphrase: secret(PASSPHRASE)?,
             }),
             PlatformPrompt::Unlock { .. } => secret(0).map(PromptAnswer::Typed),
+            PlatformPrompt::NewPassphrase { .. } => secret(NEW).map(PromptAnswer::Typed),
+            PlatformPrompt::HostLine { .. } => {
+                let line = form.field(0)?.whole_line()?;
+                Some(PromptAnswer::Line(line.to_string()))
+            }
+            PlatformPrompt::RecoverStopped { .. } => Some(PromptAnswer::Again),
             PlatformPrompt::RecoveryOffer => Some(PromptAnswer::Now),
             _ => Some(PromptAnswer::Seen),
         },
@@ -97,14 +152,15 @@ fn wait(seconds: u64) -> String {
     }
 }
 
+/// Said of a passphrase, for whichever card asked for it.
+const WEAK: &str = "That passphrase is too easy to guess. Choose a longer one.";
+
 /// Why the last answer was not taken.
-fn refusal(prompt: &PlatformPrompt) -> Option<String> {
+fn refusal(prompt: &PlatformPrompt, form: &Form) -> Option<String> {
     match prompt {
         PlatformPrompt::Welcome { refused } => refused.map(|why| {
             match why {
-                WelcomeRefusal::WeakPassphrase => {
-                    "That passphrase is too easy to guess. Choose a longer one."
-                }
+                WelcomeRefusal::WeakPassphrase => WEAK,
                 WelcomeRefusal::NameNotUsable => "That name cannot be used. Choose another.",
                 WelcomeRefusal::Failed => {
                     "Your identity could not be made, and nothing was kept. Try again."
@@ -129,6 +185,13 @@ fn refusal(prompt: &PlatformPrompt) -> Option<String> {
             }
             UnlockRefusal::Failed => "Kotton could not open your identity. Try again.".to_owned(),
         }),
+        PlatformPrompt::NewPassphrase { refused, .. } => refused.map(|why| match why {
+            PassphraseRefusal::Weak => WEAK.to_owned(),
+        }),
+        PlatformPrompt::HostLine { .. } => {
+            let refused = form.field(0).and_then(Field::refused);
+            refused.map(|why| why.words().to_owned())
+        }
         _ => None,
     }
 }
@@ -137,7 +200,7 @@ fn refusal(prompt: &PlatformPrompt) -> Option<String> {
 struct Card {
     title: String,
     /// A paragraph each.
-    lede: &'static [&'static str],
+    lede: Vec<String>,
     /// Drawn under the fields.
     note: &'static str,
     /// Drawn between the text and the buttons. What is zeroed of it is said where it is built.
@@ -145,40 +208,119 @@ struct Card {
     act: &'static str,
 }
 
+/// `note`, or that the passphrase in `again` is not the one in `first`. It is not said while the
+/// second is still being typed toward the first.
+fn unless_they_differ(
+    form: &Form,
+    (first, again): (usize, usize),
+    note: &'static str,
+) -> &'static str {
+    let chars = |n| typed(form, n).chars().count();
+    let differ = typed(form, again) != typed(form, first);
+    if differ && chars(again) > 0 && chars(again) >= chars(first) {
+        "The two passphrases are not the same."
+    } else {
+        note
+    }
+}
+
+/// The greeting of somebody whose identity is here.
+fn welcome_back(name: &str) -> String {
+    match escaped(name.trim()) {
+        name if name.is_empty() => "Welcome back".to_owned(),
+        name => format!("Welcome back, {name}"),
+    }
+}
+
 fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
-    let plain = |title: &str, lede, act| Card {
+    let plain = |title: &str, lede: &[&str], act| Card {
         title: title.to_owned(),
-        lede,
+        lede: lede.iter().map(|p| (*p).to_owned()).collect(),
         note: "",
         words: String::new(),
         act,
     };
     match prompt {
-        PlatformPrompt::Welcome { .. } => {
-            let chars = |n| typed(form, n).chars().count();
-            let differ = typed(form, AGAIN) != typed(form, PASSPHRASE);
-            Card {
-                // Not while the second is still being typed toward the first.
-                note: if differ && chars(AGAIN) > 0 && chars(AGAIN) >= chars(PASSPHRASE) {
-                    "The two passphrases are not the same."
-                } else {
-                    "Only you can open this. If you forget it, your recovery words are the way back."
-                },
-                ..plain(
-                    "Welcome to Kotton",
-                    &["Make your identity. It lives on this computer and belongs to you."],
-                    "Continue",
-                )
-            }
-        }
-        PlatformPrompt::Unlock { name, .. } => {
-            let name = escaped(name.trim());
-            let title = if name.is_empty() {
-                "Welcome back".to_owned()
-            } else {
-                format!("Welcome back, {name}")
+        PlatformPrompt::Welcome { .. } => Card {
+            note: unless_they_differ(
+                form,
+                (PASSPHRASE, AGAIN),
+                "Only you can open this. If you forget it, your recovery words are the way back.",
+            ),
+            ..plain(
+                "Welcome to Kotton",
+                &["Make your identity. It lives on this computer and belongs to you."],
+                "Continue",
+            )
+        },
+        PlatformPrompt::Unlock { name, .. } => plain(&welcome_back(name), &[], "Unlock"),
+        PlatformPrompt::HostLine { .. } => plain("Your host", &[], "Continue"),
+        PlatformPrompt::NewPassphrase {
+            why_asked: WhyPassphrase::GetItBack,
+            ..
+        } => Card {
+            note: unless_they_differ(
+                form,
+                (NEW, NEW_AGAIN),
+                "It opens your identity on this computer.",
+            ),
+            ..plain("A new passphrase", &[], "Get it back")
+        },
+        PlatformPrompt::Working { doing } => Card {
+            note: match doing {
+                Doing::AskingYourHost => "Asking your host",
+                Doing::BringingThingsBack => "Bringing your things back",
+            },
+            ..plain("Getting your identity back", &[], "")
+        },
+        PlatformPrompt::RecoverStopped { why } => match why {
+            RecoverStop::NotReached => plain(
+                "Your host did not answer",
+                &["Nothing was changed, and your words are still here."],
+                "Try again",
+            ),
+            RecoverStop::NothingForTheseWords => plain(
+                "No copy for these words",
+                &["This host keeps no sealed copy that these words open. Nothing was changed."],
+                "Check the words",
+            ),
+            RecoverStop::HostSaysNoName => plain(
+                "Your host needs an update",
+                &[
+                    "Update Kotton on it, then try again. Nothing was changed, and your words are \
+                   still here.",
+                ],
+                "Try again",
+            ),
+            RecoverStop::Failed => plain(
+                "Kotton could not finish",
+                &["Nothing was changed on your host, and your words are still here."],
+                "Try again",
+            ),
+        },
+        PlatformPrompt::Recovered {
+            name,
+            things,
+            words_retired,
+            still_coming,
+        } => {
+            let more = match things {
+                _ if *still_coming => " Your things are still coming.".to_owned(),
+                0 => String::new(),
+                n => format!(
+                    " {} came back with it.",
+                    count((*n).into(), "thing", "things")
+                ),
             };
-            plain(&title, &[], "Unlock")
+            let mut lede = vec![format!("Your identity is on this computer again.{more}")];
+            if *words_retired > 0 {
+                let only = "The words you used are now the only set that brings it back.";
+                lede.push(only.to_owned());
+            }
+            Card {
+                lede,
+                ..plain(&welcome_back(name), &[], "Continue")
+            }
         }
         PlatformPrompt::RecoveryOffer => plain(
             "Recovery words",
@@ -232,6 +374,7 @@ pub(crate) fn html(
     form: &Form,
     theme: Theme,
     contrast: Contrast,
+    motion: Motion,
 ) -> String {
     let Card {
         title,
@@ -254,15 +397,37 @@ pub(crate) fn html(
             ""
         }
     };
-    let later = if matches!(prompt, PlatformPrompt::RecoveryOffer) {
+    let shut = match prompt {
+        // It says what is wrong with a line that is not whole.
+        PlatformPrompt::HostLine { .. } => typed(form, 0).is_empty(),
+        _ => !ready(prompt, form),
+    };
+    let later = beside(prompt).map_or(String::new(), |says| {
         format!(
-            "<div class=\"act later{}\" id=\"{PROMPT_DECLINE_ID}\" role=\"button\">Later</div>",
+            "<div class=\"act later{}\" id=\"{PROMPT_DECLINE_ID}\" role=\"button\">{says}</div>",
             ring(Focus::Decline)
         )
+    });
+    // A card for something Kotton is doing has no button, and its track moves instead.
+    let (track, acts) = if act.is_empty() {
+        let still = if motion == Motion::Reduced {
+            " still"
+        } else {
+            ""
+        };
+        let track = format!("<div class=\"track\"><div class=\"fill{still}\"></div></div>");
+        (track, String::new())
     } else {
-        String::new()
+        let acts = format!(
+            "<div class=\"acts\">{later}\
+             <div class=\"act go{shut}{on_act}\" id=\"{PROMPT_ACT_ID}\" role=\"button\" \
+             aria-disabled=\"{disabled}\">{act}</div></div>",
+            shut = if shut { " shut" } else { "" },
+            disabled = shut,
+            on_act = ring(Focus::Act),
+        );
+        (String::new(), acts)
     };
-    let shut = !ready(prompt, form);
     format!(
         "<html data-theme=\"{theme}\" data-contrast=\"{contrast}\"><head><style>{TOKENS_CSS}\n\
          html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; }}\n\
@@ -306,24 +471,25 @@ pub(crate) fn html(
          .later {{ background: var(--door-quiet); color: var(--door-quiet-text); }}\n\
          .shut {{ background: var(--door-shut); color: var(--door-shut-text); }}\n\
          .focused {{ box-shadow: var(--door-focus); }}\n\
+         .show.focused {{ border-radius: var(--radius-sm); }}\n\
+         .track {{ height: var(--space-1); border-radius: var(--radius-full);\n\
+           background: var(--door-quiet); overflow: hidden; }}\n\
+         .fill {{ width: 38%; height: 100%; border-radius: var(--radius-full);\n\
+           background: var(--door-primary); animation: along 1.6s linear infinite; }}\n\
+         .still {{ margin-left: 22%; animation: none; }}\n\
+         @keyframes along {{ from {{ margin-left: -38%; }} to {{ margin-left: 100%; }} }}\n\
          </style></head><body>\n\
          <div class=\"card\" role=\"dialog\" aria-label=\"{title}\">\
          <div><div class=\"title\" role=\"heading\">{title}</div>{lede}</div>\
-         {refused}{fields}{note}{words}\
-         <div class=\"acts\">{later}\
-         <div class=\"act go{shut}{on_act}\" id=\"{PROMPT_ACT_ID}\" role=\"button\" aria-disabled=\"{disabled}\">{act}</div>\
-         </div></div>\n\
+         {refused}{fields}{track}{note}{words}{acts}</div>\n\
          </body></html>",
         theme = theme.attr(),
         contrast = contrast.attr(),
         lede = lede.iter().map(|p| part("lede", p)).collect::<String>(),
-        refused = part("refused", &refusal(prompt).unwrap_or_default()),
+        refused = part("refused", &refusal(prompt, form).unwrap_or_default()),
         fields = form.html(),
         note = part("note", note),
         words = part("words", &words),
-        shut = if shut { " shut" } else { "" },
-        disabled = shut,
-        on_act = ring(Focus::Act),
     )
 }
 
@@ -331,8 +497,10 @@ pub(crate) fn html(
 mod tests {
     use super::*;
     use crate::field::PromptKey;
+    use crate::host_line::tests::{host, others};
     use crate::{ime_requests, PromptIme, PromptLayer};
     use kotton_wire::ipc::SecretText;
+    use kotton_wire::LineRefusal;
 
     /// Made up, and no identity's.
     const WORDS: &str = "amber basket candle dolphin ember forest garden harbor island jacket \
@@ -356,14 +524,342 @@ mod tests {
 
     const WELCOME: PlatformPrompt = PlatformPrompt::Welcome { refused: None };
 
-    fn all() -> [PlatformPrompt; 5] {
-        [
+    const HOST: PlatformPrompt = PlatformPrompt::HostLine { refused: None };
+    const NEW_ONE: PlatformPrompt = PlatformPrompt::NewPassphrase {
+        why_asked: WhyPassphrase::GetItBack,
+        refused: None,
+    };
+    const STOPS: [RecoverStop; 4] = [
+        RecoverStop::NotReached,
+        RecoverStop::NothingForTheseWords,
+        RecoverStop::HostSaysNoName,
+        RecoverStop::Failed,
+    ];
+
+    fn working(doing: Doing) -> PlatformPrompt {
+        PlatformPrompt::Working { doing }
+    }
+
+    fn recovered(things: u32, words_retired: u32, still_coming: bool) -> PlatformPrompt {
+        PlatformPrompt::Recovered {
+            name: "Ana".into(),
+            things,
+            words_retired,
+            still_coming,
+        }
+    }
+
+    fn all() -> Vec<PlatformPrompt> {
+        let mut all = vec![
             WELCOME,
             unlock("Ana"),
             PlatformPrompt::RecoveryOffer,
             words(WORDS),
             PlatformPrompt::NoDesk,
-        ]
+            HOST,
+            NEW_ONE,
+            working(Doing::AskingYourHost),
+            working(Doing::BringingThingsBack),
+            recovered(214, 2, false),
+            recovered(0, 0, true),
+        ];
+        all.extend(STOPS.map(|why| PlatformPrompt::RecoverStopped { why }));
+        all
+    }
+
+    fn drawn(p: &PromptLayer) -> String {
+        html(
+            &p.prompt,
+            &p.form,
+            Theme::Light,
+            Contrast::Standard,
+            Motion::Full,
+        )
+    }
+
+    /// What of a page a person reads: what is between its tags, and what it says it is.
+    fn read(page: &str) -> String {
+        page.split("</style>").nth(1).unwrap().to_ascii_lowercase()
+    }
+
+    /// The control beside the host's line, pressed.
+    fn press_aside(p: &mut PromptLayer) -> crate::PromptEnd {
+        p.lay_out(SIZE, 1.0, Theme::Light, Contrast::Standard, 0.0);
+        let (x0, y0, x1, y1) = rect(p, "#prompt-aside-0");
+        p.press((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0)
+    }
+
+    /// The words the screens do not say, on any card, whatever refused it.
+    #[test]
+    fn no_card_says_a_word_the_screens_do_not() {
+        let line = |why| PlatformPrompt::HostLine { refused: Some(why) };
+        let refused = [
+            line(LineRefusal::NotWhole),
+            line(LineRefusal::AnotherKind),
+            line(LineRefusal::NoAddress),
+        ];
+        let mut pages: Vec<String> = all().iter().chain(&refused).map(page).collect();
+        for why in [
+            Refused::FileTooLarge,
+            Refused::FileNotALine,
+            Refused::FileNotRead,
+            Refused::ManyFiles,
+            Refused::NoDialog,
+        ] {
+            let mut p = PromptLayer::new(1, HOST);
+            p.form.take_line(Err(why));
+            pages.push(drawn(&p));
+            assert!(pages.last().unwrap().contains(why.words()));
+        }
+        for page in pages.iter().map(|page| read(page)) {
+            for word in ["vault", "mailbox", "storage", "keeper"] {
+                assert!(!page.contains(word), "{word}: {page}");
+            }
+        }
+    }
+
+    /// **A line is never drawn with its opening part**: not typed, at any key, and not pasted.
+    /// Whole, it is one line that says where the host is, and the daemon is sent it as it was given.
+    #[test]
+    fn a_line_is_drawn_without_its_opening_part_and_sent_with_it() {
+        let line = host();
+        let sent = Some(Some(PromptAnswer::Line(line.clone())));
+        let mut typed = PromptLayer::new(1, HOST);
+        for (at, key) in line.char_indices() {
+            typed.key(text(&key.to_string()));
+            let page = read(&drawn(&typed));
+            assert!(!page.contains("vault"), "{at}: {page}");
+            assert!(!page.contains("class=\"refused\""), "{at}");
+        }
+        let mut pasted = PromptLayer::new(1, HOST);
+        pasted.form.paste(&format!(" {line}\n"));
+        let mut rest = PromptLayer::new(1, HOST);
+        rest.form.paste(line.rsplit(':').next().unwrap());
+        for p in [&mut typed, &mut pasted, &mut rest] {
+            let page = drawn(p);
+            assert!(page.contains(">203.0.113.9:7710, ends 9f3a<"), "{page}");
+            assert!(page.contains(">Change<") && !read(&page).contains("vault"));
+            assert_eq!(p.key(text("c")), None, "what is typed on does not touch it");
+            assert_eq!(p.key(PromptKey::Enter), sent);
+        }
+        assert_eq!(press_aside(&mut pasted), None);
+        assert!(drawn(&pasted).contains(">Choose a file<"));
+        assert_eq!(pasted.key(PromptKey::Enter), None, "it was let go of");
+        rest.key(PromptKey::Backspace);
+        assert!(drawn(&rest).contains(">Choose a file<"));
+        rest.key(text(&line[line.len() - 1..]));
+        assert_eq!(rest.key(PromptKey::Enter), sent);
+    }
+
+    #[test]
+    fn a_line_that_is_no_hosts_is_refused_in_words_and_not_sent() {
+        let line = host();
+        let no_colon = line.replacen("vault:", "vault", 1);
+        let long = "c4".repeat(600);
+        let not_whole = Refused::Line(LineRefusal::NotWhole).words();
+        let another = Refused::Line(LineRefusal::AnotherKind).words();
+        let damaged = [&line[..line.len() - 1], &line[1..], &no_colon, &long, "x"];
+        let cases = damaged.map(|given| (given.to_owned(), not_whole));
+        for (given, says) in cases
+            .into_iter()
+            .chain(others().map(|line| (line, another)))
+        {
+            let mut p = PromptLayer::new(1, HOST);
+            p.form.paste(&given);
+            let page = drawn(&p);
+            assert!(page.contains(says), "{given}");
+            assert!(!read(&page).contains("vault"), "{given}");
+            assert_eq!(p.key(PromptKey::Enter), None, "{given}");
+
+            let mut p = PromptLayer::new(1, HOST);
+            for key in given.chars() {
+                p.key(text(&key.to_string()));
+                assert!(!read(&drawn(&p)).contains("vault"), "{given}");
+            }
+            assert_eq!(p.key(PromptKey::Enter), None, "{given}");
+            assert!(drawn(&p).contains("class=\"refused\""), "{given}");
+        }
+    }
+
+    /// A line that is damaged is mended in its place, and a long one is one row with the caret in
+    /// it.
+    #[test]
+    fn a_long_line_is_one_row_and_is_edited_where_the_caret_is() {
+        let line = host();
+        let mut p = PromptLayer::new(1, HOST);
+        p.lay_out(SIZE, 1.0, Theme::Light, Contrast::Standard, 0.0);
+        let row = |p: &PromptLayer| {
+            let (_, y0, _, y1) = rect(p, "#prompt-field-0");
+            y1 - y0
+        };
+        let empty = row(&p);
+        for widest in ["0", "4", "6", "a", "b", "d"] {
+            let mut p = PromptLayer::new(1, HOST);
+            p.form.paste(&widest.repeat(64));
+            p.key(PromptKey::Home);
+            for _ in 0..32 {
+                p.key(PromptKey::Right);
+            }
+            p.lay_out(SIZE, 1.0, Theme::Light, Contrast::Standard, 0.0);
+            assert_eq!(row(&p), empty, "{widest}");
+        }
+        p.form.paste(&line.replace("9f3a@", "9f3a@0"));
+        for key in [PromptKey::Home, PromptKey::End] {
+            p.key(key);
+            p.lay_out(SIZE, 1.0, Theme::Light, Contrast::Standard, 0.0);
+            assert_eq!(row(&p), empty);
+            let (left, _, right, _) = rect(&p, "#prompt-field-0");
+            let (caret, ..) = rect(&p, "#prompt-caret");
+            assert!(left < caret && caret < right);
+        }
+        let past = line.len() - line.find('@').unwrap() - 1;
+        for _ in 0..past {
+            p.key(PromptKey::Left);
+        }
+        // A press where the caret is drawn leaves it there.
+        p.lay_out(SIZE, 1.0, Theme::Light, Contrast::Standard, 0.0);
+        let (x, y, _, y1) = rect(&p, "#prompt-caret");
+        p.press(x, (y + y1) / 2.0, 0.0);
+        p.key(PromptKey::Backspace);
+        assert_eq!(
+            p.key(PromptKey::Enter),
+            Some(Some(PromptAnswer::Line(line)))
+        );
+    }
+
+    /// The control that asks for a file is reached by a press and by Tab.
+    #[test]
+    fn a_file_is_asked_for_by_the_control_beside_the_line() {
+        let mut p = PromptLayer::new(1, HOST);
+        assert_eq!(press_aside(&mut p), None);
+        assert!(p.file == crate::LineFile::Asked);
+        let mut p = PromptLayer::new(1, HOST);
+        p.key(TAB);
+        assert_eq!(p.form.focus(), Focus::Aside(0));
+        assert_eq!(p.key(PromptKey::Enter), None);
+        assert!(p.file == crate::LineFile::Asked);
+        p.key(TAB);
+        assert_eq!(p.key(PromptKey::Enter), Some(Some(PromptAnswer::Back)));
+    }
+
+    #[test]
+    fn a_new_passphrase_is_answered_once_it_is_given_twice() {
+        let mut p = PromptLayer::new(1, NEW_ONE);
+        p.key(text("correct horse"));
+        p.key(TAB);
+        p.key(text("correct horsf"));
+        assert_eq!(p.key(PromptKey::Enter), None);
+        assert!(drawn(&p).contains("The two passphrases are not the same."));
+        p.key(PromptKey::Backspace);
+        p.key(text("e"));
+        let typed = PromptAnswer::Typed(SecretText::new("correct horse"));
+        assert_eq!(p.key(PromptKey::Enter), Some(Some(typed)));
+        p.key(TAB);
+        assert_eq!(p.key(PromptKey::Enter), Some(Some(PromptAnswer::Back)));
+        let weak = PlatformPrompt::NewPassphrase {
+            why_asked: WhyPassphrase::GetItBack,
+            refused: Some(PassphraseRefusal::Weak),
+        };
+        assert!(page(&weak).contains("too easy to guess"));
+    }
+
+    #[test]
+    fn each_way_it_stops_has_its_own_words_and_both_buttons() {
+        for (why, title, beside, act) in [
+            (
+                STOPS[0],
+                "Your host did not answer",
+                "Check the line",
+                "Try again",
+            ),
+            (
+                STOPS[1],
+                "No copy for these words",
+                "Try another host",
+                "Check the words",
+            ),
+            (
+                STOPS[2],
+                "Your host needs an update",
+                "Check the line",
+                "Try again",
+            ),
+            (
+                STOPS[3],
+                "Kotton could not finish",
+                "Check the line",
+                "Try again",
+            ),
+        ] {
+            let prompt = PlatformPrompt::RecoverStopped { why };
+            let page = page(&prompt);
+            for says in [title, beside, act] {
+                assert!(page.contains(&format!(">{says}<")), "{why:?}: {says}");
+            }
+            let form = form(&prompt);
+            let says = |said| answer(&prompt, &form, said);
+            assert_eq!(says(Said::Act), Some(PromptAnswer::Again));
+            assert_eq!(says(Said::Decline), Some(PromptAnswer::Back));
+        }
+    }
+
+    #[test]
+    fn who_is_back_is_told_what_came_with_them() {
+        let retired = "The words you used are now the only set that brings it back.";
+        for (prompt, says, tells) in [
+            (
+                recovered(214, 0, false),
+                "again. 214 things came back with it.<",
+                false,
+            ),
+            (
+                recovered(1, 1, false),
+                "again. 1 thing came back with it.<",
+                true,
+            ),
+            (recovered(0, 0, false), "on this computer again.<", false),
+            (
+                recovered(7, 2, true),
+                "again. Your things are still coming.<",
+                true,
+            ),
+        ] {
+            let page = page(&prompt);
+            assert!(
+                page.contains(">Welcome back, Ana<") && page.contains(says),
+                "{page}"
+            );
+            assert_eq!(page.contains(retired), tells);
+            let answered = answer(&prompt, &form(&prompt), Said::Act);
+            assert_eq!(answered, Some(PromptAnswer::Seen));
+        }
+    }
+
+    /// **The track moves while Kotton works**, and is still where less motion was asked for. The
+    /// card has no button and answers nothing.
+    #[test]
+    fn a_working_cards_track_moves_and_the_card_takes_no_answer() {
+        let mut places = Vec::new();
+        for motion in [Motion::Full, Motion::Reduced] {
+            let mut p = PromptLayer::new(1, working(Doing::AskingYourHost));
+            p.motion = motion;
+            p.lay_out(SIZE, 1.0, Theme::Light, Contrast::Standard, 0.0);
+            let mut at = |now: f64| {
+                p.doc.as_mut().unwrap().inner_mut().resolve(now);
+                rect(&p, ".fill").0
+            };
+            places.push([at(0.4), at(0.8), at(1.2)]);
+            let moves = p.doc.as_ref().unwrap().inner().is_animating();
+            assert_eq!(moves, motion == Motion::Full);
+            for key in [TAB, PromptKey::Enter, PromptKey::Escape, text(" ")] {
+                assert_eq!(p.key(key), None);
+            }
+        }
+        let [moving, still] = [places[0], places[1]];
+        assert!(moving[0] < moving[1] && moving[1] < moving[2], "{moving:?}");
+        assert!(still[0] == still[1] && still[1] == still[2], "{still:?}");
+        let page = page(&working(Doing::BringingThingsBack));
+        assert!(page.contains(">Bringing your things back<") && !page.contains("role=\"button\""));
     }
 
     fn text(t: &str) -> PromptKey {
@@ -374,7 +870,13 @@ mod tests {
     const BACK: PromptKey = PromptKey::Tab { back: true };
 
     fn page(prompt: &PlatformPrompt) -> String {
-        html(prompt, &form(prompt), Theme::Light, Contrast::Standard)
+        html(
+            prompt,
+            &form(prompt),
+            Theme::Light,
+            Contrast::Standard,
+            Motion::Full,
+        )
     }
 
     fn laid_out(prompt: PlatformPrompt, size: (u32, u32)) -> PromptLayer {
@@ -402,8 +904,14 @@ mod tests {
         p.key(text("correct horse"));
         p.key(PromptKey::Enter);
         p.key(text("correct horsf"));
-        assert!(html(&p.prompt, &p.form, Theme::Light, Contrast::Standard)
-            .contains("The two passphrases are not the same."));
+        let drawn = html(
+            &p.prompt,
+            &p.form,
+            Theme::Light,
+            Contrast::Standard,
+            Motion::Full,
+        );
+        assert!(drawn.contains("The two passphrases are not the same."));
         assert_eq!(p.key(PromptKey::Enter), None, "they are not the same");
         p.key(PromptKey::Backspace);
         p.key(text("e"));
@@ -575,7 +1083,11 @@ mod tests {
             let (w, h) = (SIZE.0 as f32, SIZE.1 as f32);
             assert!(y0 > 0.0 && y1 < h, "{prompt:?}: {y0} {y1}");
             assert!((x0 + x1 - w).abs() < 1.5 && (y0 + y1 - h).abs() < 1.5);
-            for part in [".title", ".acts"] {
+            let buttons = match prompt {
+                PlatformPrompt::Working { .. } => ".note",
+                _ => ".acts",
+            };
+            for part in [".title", buttons] {
                 let (a, b, c, d) = rect(&layer, part);
                 assert!(a > x0 && b > y0 && c < x1 && d < y1, "{prompt:?}: {part}");
             }
@@ -710,7 +1222,13 @@ mod tests {
         for prompt in all() {
             let mut grounds = Vec::new();
             for theme in [Theme::Light, Theme::Dark] {
-                let page = html(&prompt, &form(&prompt), theme, Contrast::Standard);
+                let page = html(
+                    &prompt,
+                    &form(&prompt),
+                    theme,
+                    Contrast::Standard,
+                    Motion::Reduced,
+                );
                 let style = page.split("</style>").next().unwrap();
                 let style = style.split(TOKENS_CSS).nth(1).unwrap();
                 assert!(!style.contains('#') && !style.contains("rgb"), "{style}");
