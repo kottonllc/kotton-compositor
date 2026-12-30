@@ -21,6 +21,8 @@ const KIND: &str = "vault";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
     Line(LineRefusal),
+    /// It is over [`LINE_MAX`].
+    TooLong,
     /// The file is larger than one that holds a line.
     FileTooLarge,
     /// The file's first line is no line of a host's.
@@ -44,6 +46,7 @@ impl Refused {
             Self::Line(LineRefusal::NoAddress) => {
                 "That line does not say where your host can be reached."
             }
+            Self::TooLong => "That line is too long for Kotton to take here.",
             Self::FileTooLarge => {
                 "That file is too large to be the one with your host\u{2019}s line."
             }
@@ -111,7 +114,7 @@ pub(crate) fn rest(text: &str) -> Option<&str> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use kotton_wire::address::AddressList;
+    use kotton_wire::address::{Address, AddressList};
     use kotton_wire::line::InviteCode;
 
     /// A host's line, made up, which ends 9f3a.
@@ -122,6 +125,16 @@ pub(crate) mod tests {
             "c4".repeat(30),
             at.to_hex()
         )
+    }
+
+    /// A host's line, whole, that is longer than the field takes: it names a kind of address that
+    /// this build does not know.
+    pub(crate) fn long() -> String {
+        let one = host();
+        let (head, at) = one.split_once("@01").unwrap();
+        let line = format!("{head}@02{at}900200{}", "ab".repeat(512));
+        assert!(read(&line).is_ok() && line.len() > LINE_MAX);
+        line
     }
 
     /// Lines and invites that are whole and are no host's line.
@@ -175,6 +188,33 @@ pub(crate) mod tests {
         }
         let nowhere = format!("{}@", line.split('@').next().unwrap());
         assert_eq!(read(&nowhere), Err(LineRefusal::NoAddress));
+    }
+
+    /// **No line begins with another whole line**, so one that is typed is whole at its last
+    /// key and not before: its addresses say how many they are and how long each is, and nothing is after.
+    #[test]
+    fn no_part_of_a_line_from_its_start_is_whole() {
+        let addresses = [
+            "203.0.113.9:7710",
+            "198.51.100.7:7710",
+            "[2001:db8::7]:7710",
+        ];
+        let addresses = addresses.map(|at| Address::vault_from_text(at).unwrap());
+        let line = InstanceLine {
+            kind: OperatedService::Vault,
+            addresses: Some(AddressList::write(&addresses).unwrap()),
+            key: [0xc4; 32],
+            relay: Some((
+                [7; 32],
+                AddressList::of_relay_url("https://relay.example").unwrap(),
+            )),
+        };
+        for line in [line.to_text(), host()] {
+            assert!(read(&line).is_ok());
+            for end in 0..line.len() {
+                assert!(read(&line[..end]).is_err(), "{}", &line[..end]);
+            }
+        }
     }
 
     /// The opening part goes with the letter that says its kind, and is kept nowhere.

@@ -255,16 +255,15 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
         },
         PlatformPrompt::Unlock { name, .. } => plain(&welcome_back(name), &[], "Unlock"),
         PlatformPrompt::HostLine { .. } => plain("Your host", &[], "Continue"),
-        PlatformPrompt::NewPassphrase {
-            why_asked: WhyPassphrase::GetItBack,
-            ..
-        } => Card {
-            note: unless_they_differ(
-                form,
-                (NEW, NEW_AGAIN),
-                "It opens your identity on this computer.",
-            ),
-            ..plain("A new passphrase", &[], "Get it back")
+        PlatformPrompt::NewPassphrase { why_asked, .. } => match why_asked {
+            WhyPassphrase::GetItBack => Card {
+                note: unless_they_differ(
+                    form,
+                    (NEW, NEW_AGAIN),
+                    "It opens your identity on this computer.",
+                ),
+                ..plain("A new passphrase", &[], "Get it back")
+            },
         },
         PlatformPrompt::Working { doing } => Card {
             note: match doing {
@@ -600,6 +599,7 @@ mod tests {
         ];
         let mut pages: Vec<String> = all().iter().chain(&refused).map(page).collect();
         for why in [
+            Refused::TooLong,
             Refused::FileTooLarge,
             Refused::FileNotALine,
             Refused::FileNotRead,
@@ -655,10 +655,9 @@ mod tests {
     fn a_line_that_is_no_hosts_is_refused_in_words_and_not_sent() {
         let line = host();
         let no_colon = line.replacen("vault:", "vault", 1);
-        let long = "c4".repeat(600);
         let not_whole = Refused::Line(LineRefusal::NotWhole).words();
         let another = Refused::Line(LineRefusal::AnotherKind).words();
-        let damaged = [&line[..line.len() - 1], &line[1..], &no_colon, &long, "x"];
+        let damaged = [&line[..line.len() - 1], &line[1..], &no_colon, "x"];
         let cases = damaged.map(|given| (given.to_owned(), not_whole));
         for (given, says) in cases
             .into_iter()
@@ -679,6 +678,36 @@ mod tests {
             assert_eq!(p.key(PromptKey::Enter), None, "{given}");
             assert!(drawn(&p).contains("class=\"refused\""), "{given}");
         }
+    }
+
+    /// What was typed in the place of the `:` is refused, and holds nothing against what
+    /// comes next.
+    #[test]
+    fn a_letter_typed_for_the_colon_leaves_the_field_as_it_looks() {
+        let line = host();
+        let rest = line.rsplit(':').next().unwrap();
+        for wrong in ["x", ""] {
+            let mut p = PromptLayer::new(1, HOST);
+            p.key(text("kotton-instance:vault"));
+            if !wrong.is_empty() {
+                p.key(text(wrong));
+                assert!(drawn(&p).contains("class=\"refused\""));
+            }
+            p.form.paste(rest);
+            let sent = PromptAnswer::Line(line.clone());
+            assert_eq!(p.key(PromptKey::Enter), Some(Some(sent)), "{wrong}");
+        }
+    }
+
+    /// A line that is longer than the field takes says so, and an empty clipboard says nothing.
+    #[test]
+    fn a_line_that_is_too_long_says_so() {
+        let mut p = PromptLayer::new(1, HOST);
+        p.form.paste("\n");
+        assert!(!drawn(&p).contains("class=\"refused\""));
+        p.form.paste(&crate::host_line::tests::long());
+        assert!(drawn(&p).contains(Refused::TooLong.words()));
+        assert_eq!(p.key(PromptKey::Enter), None);
     }
 
     /// A line that is damaged is mended in its place, and a long one is one row with the caret in

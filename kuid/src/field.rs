@@ -323,18 +323,24 @@ impl Field {
     /// all that was there, and so does any text over a line that is whole. Why it is no host's line
     /// is said at once.
     fn paste(&mut self, text: &str) {
-        let Some(line) = &self.line else {
+        let Some(line) = &mut self.line else {
             self.insert(text);
             return;
         };
+        if printable(text).as_str().is_empty() {
+            return;
+        }
+        // The `:` may be typed next, and what follows it pasted without it.
+        line.colon_owed &= text.starts_with(':');
         if line.shown.is_some() || host_line::begins(text) {
             self.select_all();
         }
-        let went_in = self.insert(text);
-        if went_in {
+        if self.insert(text) {
             self.read_line();
+            self.say_what_is_wrong();
+        } else if let Some(line) = &mut self.line {
+            line.refused = Some(Refused::TooLong);
         }
-        self.say_what_is_wrong(!went_in);
     }
 
     /// Read what is typed as a host's line, and let go of its opening part. Of a line of another
@@ -348,10 +354,12 @@ impl Field {
         let text = value.strip_prefix(':').filter(|_| owed).unwrap_or(value);
         let read = host_line::read(text);
         let kept = match (read, host_line::rest(text)) {
-            _ if owed && !value.starts_with(':') => {
+            _ if owed && value.is_empty() => {
                 line.colon_owed = true;
-                let damaged = Refused::Line(LineRefusal::NotWhole);
-                line.refused = (!value.is_empty()).then_some(damaged);
+                ""
+            }
+            _ if owed && !value.starts_with(':') => {
+                line.refused = Some(Refused::Line(LineRefusal::NotWhole));
                 ""
             }
             (Ok(shown), Some(rest)) => {
@@ -380,15 +388,13 @@ impl Field {
         self.put_caret(self.stop_from(caret));
     }
 
-    /// Say why what is typed is no host's line, where nothing is said yet. `none_went_in` is a
-    /// paste that did not fit.
-    fn say_what_is_wrong(&mut self, none_went_in: bool) {
+    /// Say why what is typed is no host's line, where nothing is said yet.
+    fn say_what_is_wrong(&mut self) {
         let Some(line) = self.line.as_mut().filter(|line| line.refused.is_none()) else {
             return;
         };
         let value = self.value.as_str();
         let why = match host_line::read(value) {
-            _ if none_went_in => Some(LineRefusal::NotWhole),
             Err(why) if !value.is_empty() => Some(why),
             _ => None,
         };
@@ -772,7 +778,7 @@ impl Form {
     /// The act was pressed: where a host's line is not whole, the card says so.
     fn act(&mut self) -> Said {
         for field in &mut self.fields {
-            field.say_what_is_wrong(false);
+            field.say_what_is_wrong();
         }
         Said::Act
     }

@@ -1063,6 +1063,9 @@ struct KuidApp {
     /// up, if one is.
     picker: pick::Picker,
     picking: Option<pick::Picking>,
+    /// The dialog for the file that holds a host's line is open, or the file is being read. It
+    /// outlives the prompt it was opened from.
+    line_dialog: bool,
     /// The cards the person chose Continue on, whose program the daemon has not asked for yet.
     chosen: outside::Chosen,
     /// **The screen's base, rasterised** — the `Background` surface's retained buffer.
@@ -16800,6 +16803,7 @@ impl KuidApp {
             prompt: None,
             picker,
             picking: None,
+            line_dialog: false,
             chosen: outside::Chosen::default(),
             base_raster: SurfaceBuffer::new(),
             gpu: SurfaceGpu::new(),
@@ -20027,8 +20031,12 @@ impl KuidApp {
     }
 
     /// Open one of the computer's dialogs over the window, and go on: a task awaits what the
-    /// person picks and queues it here. Returns whether there was a window to open it over.
+    /// person picks and queues it here. Returns whether there was a window to open it over, and
+    /// no dialog of `kuid`'s own is open.
     fn show_dialog(&mut self, pick: kotton_wire::kuid_ipc::ComputerPick, title: &str) -> bool {
+        if self.line_dialog {
+            return false;
+        }
         let view = self
             .desktop_window()
             .and_then(|w| self.inner.windows.get(&w));
@@ -20057,7 +20065,14 @@ impl KuidApp {
         let Some(prompt) = self.prompt.as_mut().filter(asked) else {
             return;
         };
+        if self.picking.is_some() || self.line_dialog {
+            // One dialog is open at a time.
+            prompt.file = LineFile::None;
+            prompt.form.take_line(Err(host_line::Refused::NoDialog));
+            return;
+        }
         prompt.file = LineFile::Open;
+        self.line_dialog = true;
         let id = prompt.id;
         let view = self
             .desktop_window()
@@ -20084,6 +20099,7 @@ impl KuidApp {
     /// The dialog for the file that holds a host's line has ended. It is nothing to another prompt
     /// than the one it was opened from.
     fn line_chosen(&mut self, id: u64, chosen: line_file::Chosen) {
+        self.line_dialog = false;
         let Some(prompt) = self.prompt.as_mut().filter(|p| p.id == id) else {
             return;
         };
@@ -33660,6 +33676,21 @@ mod prompt_in_the_app {
         let late = queued(&desk);
         desk.raise(7, ask());
         assert_eq!(desk.answered(), Some((6, None)));
+        // One is open at a time, whoever asks.
+        desk.typed(&[KeyCode::Tab, KeyCode::Enter]);
+        assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let pick = KuidEvent::Pick {
+            id: 8,
+            handle: desk.app.desktop.unwrap(),
+            pick: kotton_wire::kuid_ipc::ComputerPick::Files,
+            saving: None,
+        };
+        desk.app.handle_kuid_event(pick, &desk.events);
+        assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(matches!(
+            desk.said.try_recv(),
+            Ok(BackgroundMsg::Picked { id: 8, .. })
+        ));
         desk.app.handle_kuid_event(late, &desk.events);
         desk.typed(&[KeyCode::Enter]);
         assert!(desk.says_nothing(), "it was not this one's");

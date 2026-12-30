@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 use crate::field::Held;
-use crate::host_line::{self, Refused};
+use crate::host_line::{self, Refused, LINE_MAX};
 use kotton_wire::LineRefusal;
 
 /// The most bytes a file that holds the line may have.
@@ -45,9 +45,12 @@ fn line_of(path: &Path) -> Result<Held, Refused> {
         return Err(Refused::FileTooLarge);
     }
     let text = std::str::from_utf8(&held).map_err(|_| Refused::FileNotALine)?;
+    // Some editors begin a file with a mark that says how it is written.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let line = text.lines().map(str::trim).find(|line| !line.is_empty());
     let line = line.ok_or(Refused::FileNotALine)?;
     match host_line::read(line) {
+        Ok(_) if line.chars().count() > LINE_MAX => Err(Refused::TooLong),
         Ok(_) => Ok(line.into()),
         Err(LineRefusal::NotWhole) => Err(Refused::FileNotALine),
         Err(why) => Err(Refused::Line(why)),
@@ -77,6 +80,11 @@ mod tests {
             file("good", held.as_bytes()),
             Some(Ok(line.as_str().into()))
         );
+        let marked = format!("\u{feff}{line}\r\n");
+        assert_eq!(
+            file("marked", marked.as_bytes()),
+            Some(Ok(line.as_str().into()))
+        );
         let most = format!("{line}\n{}", " ".repeat(FILE_MAX - line.len() - 1));
         assert_eq!(
             file("most", most.as_bytes()),
@@ -104,6 +112,9 @@ mod tests {
         assert_eq!(binary, Some(Err(Refused::FileNotALine)));
         let other = file("other", others()[0].as_bytes());
         assert_eq!(other, Some(Err(Refused::Line(LineRefusal::AnotherKind))));
+
+        let long = file("long", host_line::tests::long().as_bytes());
+        assert_eq!(long, Some(Err(Refused::TooLong)));
 
         let folder = std::env::temp_dir();
         assert_eq!(
