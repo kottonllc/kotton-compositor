@@ -33,7 +33,8 @@ the card has been shown for half a second, by a click, Space or Enter. Closing a
 is up is no answer to it. The card is over everything in the window, a question included, and
 "Close" on the question that says there is no desk asks in the same way. It is drawn from what
 `kuid` was already told. It goes by itself if the daemon says that closing no longer asks, and the
-window stays.
+window stays. Where the card has not been shown two seconds after it was put up, as in a window that
+draws nothing, the next close closes the window.
 
 A request `kuid` does not know is answered with an error, in its turn, and `kuid` stays up.
 
@@ -335,7 +336,7 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   script is given none of `kuid`'s descriptors. It right clicks on an app's window, and holds that
   the app is sent one `contextmenu`, and none while a card is up. It closes the window as the
   computer does, and holds that `kuid` leaves at once, or asks first where the daemon said so.
-  It needs `xvfb`, `xdotool`, `x11-utils`,
+  It needs `python3`, `xvfb`, `xdotool`, `x11-utils`,
   `libx11-xcb1`, `libxi6` and `libxkbcommon-x11-0`.
 - `just desk` runs the desk's checks. It is not part of `just lint`; GitHub's `lint` job runs
   both. It checks formatting, clippy for the component and for

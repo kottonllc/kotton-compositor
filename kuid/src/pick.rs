@@ -544,6 +544,11 @@ impl Note {
         self.shown.get_or_insert(now);
     }
 
+    /// Whether it has been in such a frame, since something was over it last.
+    pub(crate) fn was_seen(&self) -> bool {
+        self.shown.is_some()
+    }
+
     /// Something is over it. What was pressed on it is let go of there, and it settles again.
     pub(crate) fn covered(&mut self) {
         self.pressed = None;

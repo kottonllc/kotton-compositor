@@ -286,6 +286,11 @@ fn leaving_because(why: &Why, background_tx: &BackgroundSender, reason: Leaving)
     }
 }
 
+/// How long the card that asks before the window closes may go without being shown, in seconds. A
+/// close pressed after that closes the window: one that draws nothing cannot ask, and must close.
+#[cfg(feature = "kuid-desktop")]
+const CLOSING_SHOWN_WITHIN: f64 = 2.0;
+
 /// How long a closed window waits for the daemon to take the news.
 #[cfg(feature = "kuid-desktop")]
 const QUIT_WRITTEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1063,6 +1068,8 @@ struct KuidApp {
     /// The card that asks before the window closes, while it is up. It is over everything, a
     /// question the platform asks too, and has every key and press until it is answered.
     closing: Option<pick::Note>,
+    /// When that card was put up last, on the app's clock.
+    closing_since: f64,
     /// The dialog for the file that holds a host's line is open, or the file is being read. It
     /// outlives the prompt it was opened from.
     line_dialog: bool,
@@ -12831,7 +12838,8 @@ fn attribution_for(layers: &[CompositedLayer]) -> Option<(kurbo::Rect, String)> 
 ///
 /// The slot is the menubar's one part no guest can write, and the menubar is the one thing the
 /// prompt layer's dim leaves alone ([`prompt_rect_of`]) — so while a prompt is up the slot says
-/// [`PROMPT_ASKER`] rather than the focused app's name. The app whose verb raised the question
+/// [`PROMPT_ASKER`] rather than the focused app's name, and so it does while the card that asks
+/// before the window closes is up. The app whose verb raised the question
 /// is not the one asking it; the platform is.
 #[cfg(feature = "kuid-desktop")]
 fn attribution_while(layers: &[CompositedLayer], asking: bool) -> Option<(kurbo::Rect, String)> {
@@ -16881,6 +16889,7 @@ impl KuidApp {
             picking: None,
             closing_asks: None,
             closing: None,
+            closing_since: 0.0,
             line_dialog: false,
             chosen: outside::Chosen::default(),
             base_raster: SurfaceBuffer::new(),
@@ -17654,8 +17663,8 @@ impl KuidApp {
     /// attribution floating over the wallpaper would be the host inventing a strip.
     fn refresh_attribution(&mut self) {
         let scale = self.desktop_scale();
-        let Some((slot, name)) = attribution_while(self.shown_layers(), self.prompt.is_some())
-        else {
+        let asking = self.prompt.is_some() || self.closing.is_some();
+        let Some((slot, name)) = attribution_while(self.shown_layers(), asking) else {
             self.attribution = None;
             self.attribution_raster.invalidate();
             self.attribution_name.clear();
@@ -20641,12 +20650,20 @@ impl TornDownBeforeLeaving for KuidApp {
     }
 
     /// The card is drawn from what is held here, and nothing is asked of the daemon. A close
-    /// pressed while it is up is not its answer, and puts up no second one.
+    /// pressed while it is up is not its answer, and puts up no second one. Where the card was not
+    /// shown within [`CLOSING_SHOWN_WITHIN`] nobody is asked, and the close is what it always was.
     fn asks_before_closing(&mut self) -> bool {
         let (Some(why), Some(wid)) = (self.closing_asks, self.desktop_window()) else {
             return false;
         };
+        let now = self.clock();
+        let unseen = self.closing.as_ref().is_some_and(|note| !note.was_seen());
+        if unseen && now - self.closing_since >= CLOSING_SHOWN_WITHIN {
+            tracing::warn!("kuid: the card that asks before a close was not shown; closing");
+            return false;
+        }
         if self.closing.is_none() {
+            self.closing_since = now;
             // As for any card, what is held down is not for it ([`Self::put_up`]), and what is
             // under it lets go of what was pressed there.
             self.typing.swallow_held();
@@ -33559,8 +33576,13 @@ mod closing_asks {
         }
 
         fn settles(&mut self) {
-            let half = std::time::Duration::from_millis(500);
-            self.app.started = self.app.started.checked_sub(half).expect("a later clock");
+            self.waits(500);
+        }
+
+        /// The app's clock is moved on, and nothing waits.
+        fn waits(&mut self, ms: u64) {
+            let by = std::time::Duration::from_millis(ms);
+            self.app.started = self.app.started.checked_sub(by).expect("a later clock");
         }
 
         fn rect(&self) -> kurbo::Rect {
@@ -33706,6 +33728,63 @@ mod closing_asks {
         assert!(desk.is_asking());
         desk.strikes(KeyCode::Escape);
         assert!(desk.app.closing.is_none() && desk.is_open());
+    }
+
+    /// **A window whose card was never shown still closes**: at the first close two seconds after
+    /// the card was put up, however often it was pressed before, and not sooner.
+    #[test]
+    fn a_window_that_cannot_show_the_card_closes() {
+        let mut desk = Desk::told(HOST);
+        desk.event(WindowEvent::CloseRequested);
+        for _ in 0..2 {
+            desk.waits(900);
+            desk.event(WindowEvent::CloseRequested);
+            assert!(desk.is_asking());
+        }
+        desk.waits(300);
+        desk.event(WindowEvent::CloseRequested);
+        assert!(desk.app.closing.is_none() && desk.has_closed());
+
+        // One that was shown goes on asking, and the next one has two seconds of its own.
+        let mut desk = Desk::told(HOST);
+        desk.closes();
+        desk.waits(5000);
+        desk.event(WindowEvent::CloseRequested);
+        assert!(desk.is_asking());
+        desk.strikes(KeyCode::Escape);
+        for _ in 0..2 {
+            desk.event(WindowEvent::CloseRequested);
+            assert!(desk.is_asking());
+        }
+    }
+
+    /// **While the card is up the menubar says that Kotton is asking**, and the app in front again
+    /// after.
+    #[test]
+    fn the_menubar_says_who_is_asking() {
+        let mut desk = Desk::told(HOST);
+        for (name, role, edge, focused) in [
+            ("files", SurfaceRole::Window, None, true),
+            (
+                "menubar",
+                SurfaceRole::Panel,
+                Some(kotton_wire::PanelEdge::Top),
+                false,
+            ),
+        ] {
+            let rect = kurbo::Rect::new(0.0, 0.0, 600.0, 32.0);
+            let layer = super::chrome_tests::layer_at(name, role, edge, rect, focused);
+            desk.app.composited.push(layer);
+        }
+        let says = |desk: &mut Desk| {
+            desk.app.refresh_attribution();
+            desk.app.attribution_name.clone()
+        };
+        assert_eq!(says(&mut desk), "files");
+        desk.closes();
+        assert_eq!(says(&mut desk), PROMPT_ASKER);
+        desk.strikes(KeyCode::Escape);
+        assert_eq!(says(&mut desk), "files");
     }
 
     /// **The card goes when what it says no longer holds**, and the window stays.
