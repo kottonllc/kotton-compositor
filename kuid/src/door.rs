@@ -343,12 +343,12 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
             &["Your host runs only at home."],
             "Yes",
         ),
-        // Its opening part says what kind of line it is and is never drawn. "Get it back" reads the
-        // line without it.
+        // A host's line is drawn without its opening part, which says what kind it is: "Get it back"
+        // reads it so. A line of another kind is drawn as it was given.
         PlatformPrompt::HostReady { line } => Card {
             note: format!(
                 "<div class=\"label\">{HOST_ADDRESS}</div>{}",
-                escaped(rest(line).unwrap_or_default())
+                escaped(rest(line).unwrap_or(line))
             )
             .into(),
             ..plain(
@@ -371,7 +371,7 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
                 HostStop::DigitsDiffer => {
                     "Kotton and your host did not agree. Nothing was given to it."
                 }
-                HostStop::NotReached => "Your host is running and did not answer.",
+                HostStop::NotReached => "Your host did not answer.",
                 HostStop::Failed => "Your host could not be set up.",
             }],
             if why.again() { "Try again" } else { "Close" },
@@ -686,11 +686,7 @@ mod tests {
             "Kotton and your host did not agree. Nothing was given to it.",
             true,
         ),
-        (
-            HostStop::NotReached,
-            "Your host is running and did not answer.",
-            true,
-        ),
+        (HostStop::NotReached, "Your host did not answer.", true),
         (HostStop::Failed, "Your host could not be set up.", true),
     ];
 
@@ -1061,6 +1057,8 @@ mod tests {
         let seen = Some(Some(PromptAnswer::Seen));
         assert_eq!(answers(&ready(host())), [seen.clone(), None, seen]);
         assert!(page(&ready("<b>".into())).contains(">&lt;b&gt;<"));
+        let another = "kotton-invite:vault:c4";
+        assert!(page(&ready(another.into())).contains(&format!("</div>{another}<")));
     }
 
     #[test]
