@@ -2,8 +2,12 @@
 //! **The recovery words a person types**: twenty-four fields that are filled as one.
 //!
 //! A space or Enter goes on to the next word and a paste fills as many as it holds. The words are
-//! kept in lowercase, as the daemon is sent them. Each is a [`Field`], so what is typed is held,
-//! printed and zeroed as in any other.
+//! kept in lowercase, as the daemon is sent them.
+//!
+//! Zeroed when dropped: each tile's text, what is pasted, the lowercase copies, and the words joined
+//! for the answer. Only freed: the markup of the words ([`Field::html`], [`Form::html`] and the
+//! parts the page is made from), the document the page is parsed into, and the pixels and glyphs
+//! drawn from it, as for the card that shows a person their words (`door.rs`).
 
 use kotton_wire::ipc::SecretText;
 use kotton_wire::WordsRefusal;
@@ -15,6 +19,12 @@ use super::{Field, Focus, Form, PromptKey};
 pub(crate) const WORDS: usize = 24;
 /// The most characters of one word that are taken. The longest recovery word has eight.
 const WORD_MAX: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread joined the words.
+    pub(crate) static JOINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// What is wrong with the words, which the card says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,12 +114,20 @@ impl Form {
         words.pasted.or(words.refused.map(Wrong::Refused))
     }
 
-    /// All of the words, a space between each two. `None` while one is not in, or while they are
-    /// the ones the daemon refused.
+    /// Whether every word is in and they are not the ones the daemon refused. It joins none of
+    /// them, so it can be asked at every key and every drawing.
+    pub(crate) fn words_ready(&self) -> bool {
+        let refused = |words: &Words| words.refused.is_some();
+        self.first_empty().is_none() && !self.words.as_ref().is_none_or(refused)
+    }
+
+    /// All of the words, a space between each two, for the answer. `None` until they are ready.
     pub(crate) fn whole_words(&self) -> Option<SecretText> {
-        if self.first_empty().is_some() || self.words.as_ref()?.refused.is_some() {
+        if !self.words_ready() {
             return None;
         }
+        #[cfg(test)]
+        JOINED.with(|joined| joined.set(joined.get() + 1));
         let long = |field: &Field| field.value.as_str().len() + 1;
         let mut all = Zeroizing::new(String::with_capacity(self.fields.iter().map(long).sum()));
         for field in &self.fields {

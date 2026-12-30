@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use crate::host_line::{self, Refused, LINE_MAX};
 use kotton_wire::LineRefusal;
 
-mod words;
+pub(crate) mod words;
 pub(crate) use words::{Wrong, WORDS};
 
 /// How many characters a field takes when its prompt does not say.

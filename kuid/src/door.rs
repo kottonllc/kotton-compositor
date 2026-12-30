@@ -90,7 +90,7 @@ fn ready(prompt: &PlatformPrompt, form: &Form) -> bool {
                 && typed(form, PASSPHRASE) == typed(form, AGAIN)
         }
         PlatformPrompt::Unlock { .. } => !typed(form, 0).is_empty(),
-        PlatformPrompt::RecoverWords { .. } => form.whole_words().is_some(),
+        PlatformPrompt::RecoverWords { .. } => form.words_ready(),
         PlatformPrompt::HostLine { .. } => form.field(0).is_some_and(|f| f.whole_line().is_some()),
         PlatformPrompt::NewPassphrase { .. } => {
             !typed(form, NEW).is_empty() && typed(form, NEW) == typed(form, NEW_AGAIN)
@@ -1154,6 +1154,21 @@ mod tests {
                 assert_eq!(p.key(PromptKey::Enter), sent());
             }
         }
+    }
+
+    /// **The words are joined for the answer and for nothing else**: not by a key, nor by a drawing.
+    #[test]
+    fn the_words_are_joined_only_for_the_answer() {
+        let joined = || crate::field::words::JOINED.with(std::cell::Cell::get);
+        let mut p = PromptLayer::new(1, recover("", None));
+        p.form.paste(WORDS);
+        for key in [TAB, BACK, BACK, BACK] {
+            assert_eq!(p.key(key), None);
+            assert!(drawn(&p).contains("aria-disabled=\"false\""));
+        }
+        assert_eq!((p.form.focus(), joined()), (Focus::Field(23), 0));
+        assert_eq!(p.key(PromptKey::Enter), sent());
+        assert_eq!(joined(), 1);
     }
 
     /// Fewer fill the tiles from the caret on, and one goes in at the caret. More than there is
