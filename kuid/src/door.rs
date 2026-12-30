@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! **The front door**: what a person meets in Kotton's window before their desk.
+//! **The front door**: what a person meets in Kotton's window before their desk. The cards about a
+//! host on this computer, which come over it, are drawn here too.
 //!
 //! The daemon asks one question at a time, and this is what each one is here: the fields it
 //! has, the answer it takes, and the card it is drawn on. The dim behind it, the keys and the
 //! presses are the prompt layer's, as for any prompt (`main.rs`).
 //!
-//! None is declined. A person answers one with its buttons, and Escape does nothing.
+//! A person answers one with its buttons, and Escape does nothing at the front door. It takes down a
+//! card about a host on this computer.
 
 use std::borrow::Cow;
 
 use kotton_wire::{
-    Doing, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal,
+    Doing, HostStop, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal,
     WelcomeRefusal, WhyPassphrase, WordsRefusal,
 };
 
@@ -18,7 +20,7 @@ use crate::field::{
     Field, Focus, Form, Said, Wrong, FIELD_MAX, FIELD_STYLE, PROMPT_ACT_ID, PROMPT_DECLINE_ID,
     PROMPT_WAY_ID, WORDS,
 };
-use crate::host_line::Refused;
+use crate::host_line::{rest, Refused};
 use crate::{escaped, Contrast, Motion, Theme, TOKENS_CSS};
 
 /// The fields of [`PlatformPrompt::Welcome`], in the order they are drawn.
@@ -30,7 +32,17 @@ const AGAIN: usize = 2;
 const NEW: usize = 0;
 const NEW_AGAIN: usize = 1;
 
-/// Whether `prompt` is one of the front door's.
+/// What a host's line is labelled, where it is asked for and where it is shown.
+const HOST_ADDRESS: &str = "Your host\u{2019}s address";
+
+/// What is said on Windows while a host is set up, since Windows may ask whether it may be reached.
+const FIREWALL: &str = if cfg!(windows) {
+    "If Windows asks about Kotton Host, choose Allow."
+} else {
+    ""
+};
+
+/// Whether `prompt` is drawn on a card of these.
 pub(crate) fn asks(prompt: &PlatformPrompt) -> bool {
     match prompt {
         PlatformPrompt::Welcome { .. }
@@ -43,9 +55,18 @@ pub(crate) fn asks(prompt: &PlatformPrompt) -> bool {
         | PlatformPrompt::NewPassphrase { .. }
         | PlatformPrompt::Working { .. }
         | PlatformPrompt::RecoverStopped { .. }
-        | PlatformPrompt::Recovered { .. } => true,
+        | PlatformPrompt::Recovered { .. }
+        | PlatformPrompt::HomeNetwork
+        | PlatformPrompt::HostReady { .. }
+        | PlatformPrompt::HostStopped { .. } => true,
         PlatformPrompt::DropTenant { .. } | PlatformPrompt::RemoveOperator { .. } => false,
     }
+}
+
+/// Whether Escape takes `prompt` down with no answer. One that has nothing but news is answered as
+/// its button answers it ([`answer`]).
+pub(crate) fn is_declined(prompt: &PlatformPrompt) -> bool {
+    matches!(prompt, PlatformPrompt::HomeNetwork)
 }
 
 /// The fields and the buttons `prompt` has.
@@ -63,16 +84,14 @@ pub(crate) fn form(prompt: &PlatformPrompt) -> Form {
             .with_a_way(),
         PlatformPrompt::RecoverWords { words, refused } => Form::words(words, *refused),
         PlatformPrompt::HostLine { refused } => Form::new(vec![Field::host_line(
-            "The line under your words",
+            HOST_ADDRESS,
             refused.map(Refused::Line),
         )]),
         PlatformPrompt::NewPassphrase { .. } => Form::new(vec![
             Field::masked("Passphrase", FIELD_MAX),
             Field::masked("Passphrase again", FIELD_MAX),
         ]),
-        PlatformPrompt::RecoveryOffer | PlatformPrompt::RecoverStopped { .. } => {
-            Form::new(Vec::new())
-        }
+        _ if beside(prompt).is_some() => Form::new(Vec::new()),
         _ => Form::new(Vec::new()).only_acts(),
     }
 }
@@ -110,6 +129,8 @@ fn beside(prompt: &PlatformPrompt) -> Option<&'static str> {
         PlatformPrompt::RecoverStopped {
             why: RecoverStop::NothingForTheseWords,
         } => "Try another host",
+        PlatformPrompt::HomeNetwork => "No",
+        PlatformPrompt::HostStopped { why } if why.again() => "Close",
         PlatformPrompt::RecoverStopped { .. } => "Check the line",
         _ => return None,
     })
@@ -130,6 +151,9 @@ pub(crate) fn answer(prompt: &PlatformPrompt, form: &Form, said: Said) -> Option
     let secret = |n: usize| form.field(n).map(|f| f.value().secret());
     match (prompt, said) {
         (PlatformPrompt::RecoveryOffer, Said::Decline) => Some(PromptAnswer::Later),
+        (PlatformPrompt::HomeNetwork, Said::Decline) => Some(PromptAnswer::No),
+        (PlatformPrompt::HostStopped { .. }, Said::Decline | Said::Escape)
+        | (PlatformPrompt::HostReady { .. }, Said::Escape) => Some(PromptAnswer::Seen),
         (_, Said::Decline) if beside(prompt).is_some() => Some(PromptAnswer::Back),
         (_, Said::Way) if way(prompt).is_some() => Some(PromptAnswer::AnotherWay),
         (_, Said::Act) if ready(prompt, form) => match prompt {
@@ -146,6 +170,8 @@ pub(crate) fn answer(prompt: &PlatformPrompt, form: &Form, said: Said) -> Option
             }
             PlatformPrompt::RecoverStopped { .. } => Some(PromptAnswer::Again),
             PlatformPrompt::RecoveryOffer => Some(PromptAnswer::Now),
+            PlatformPrompt::HomeNetwork => Some(PromptAnswer::Yes),
+            PlatformPrompt::HostStopped { why } if why.again() => Some(PromptAnswer::Again),
             _ => Some(PromptAnswer::Seen),
         },
         _ => None,
@@ -300,14 +326,56 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
                 ..plain("A new passphrase", &[], "Get it back")
             },
         },
-        PlatformPrompt::Working { doing } => Card {
-            note: match doing {
-                Doing::AskingYourHost => "Asking your host",
-                Doing::BringingThingsBack => "Bringing your things back",
+        PlatformPrompt::Working { doing } => {
+            let back = "Getting your identity back";
+            let (title, note) = match doing {
+                Doing::AskingYourHost => (back, "Asking your host"),
+                Doing::BringingThingsBack => (back, "Bringing your things back"),
+                Doing::SettingUpYourHost => ("Setting up your host\u{2026}", FIREWALL),
+            };
+            Card {
+                note: note.into(),
+                ..plain(title, &[], "")
             }
+        }
+        PlatformPrompt::HomeNetwork => plain(
+            "Is this your home network?",
+            &["Your host runs only at home."],
+            "Yes",
+        ),
+        // A host's line is drawn without its opening part, which says what kind it is: "Get it back"
+        // reads it so. A line of another kind is drawn as it was given.
+        PlatformPrompt::HostReady { line } => Card {
+            note: format!(
+                "<div class=\"label\">{HOST_ADDRESS}</div>{}",
+                escaped(rest(line).unwrap_or(line))
+            )
             .into(),
-            ..plain("Getting your identity back", &[], "")
+            ..plain(
+                "Your host is ready",
+                &["This computer keeps the drive."],
+                "Done",
+            )
         },
+        PlatformPrompt::HostStopped { why } => plain(
+            "No drive was made",
+            &[match why {
+                HostStop::NotStarted => "Your host did not start.",
+                HostStop::NotHome => "Your host runs only on your home network.",
+                HostStop::CannotTellNetwork => {
+                    "Kotton can\u{2019}t tell which network this is, so your host is not running."
+                }
+                HostStop::NotYourHost => {
+                    "What answered is not the host Kotton started. Nothing was given to it."
+                }
+                HostStop::DigitsDiffer => {
+                    "Kotton and your host did not agree. Nothing was given to it."
+                }
+                HostStop::NotReached => "Your host did not answer.",
+                HostStop::Failed => "Your host could not be set up.",
+            }],
+            if why.again() { "Try again" } else { "Close" },
+        ),
         PlatformPrompt::RecoverStopped { why } => match why {
             RecoverStop::NotReached => plain(
                 "Your host did not answer",
@@ -489,7 +557,7 @@ pub(crate) fn html(
          .refused {{ font-size: var(--text-callout); line-height: var(--leading-callout);\n\
            color: var(--door-danger); }}\n\
          .note {{ font-size: var(--text-footnote); line-height: var(--leading-footnote);\n\
-           color: var(--color-text-secondary); }}\n\
+           color: var(--color-text-secondary); overflow-wrap: anywhere; }}\n\
          .label {{ margin: 0 0 var(--space-2); font-size: var(--text-footnote);\n\
            color: var(--color-text-secondary); }}\n\
          .well {{ display: flex; align-items: center; min-height: var(--space-10);\n\
@@ -595,6 +663,33 @@ mod tests {
         RecoverStop::Failed,
     ];
 
+    /// Each reason, its line, and whether a second try is offered.
+    const HOST_STOPS: [(HostStop, &str, bool); 7] = [
+        (HostStop::NotStarted, "Your host did not start.", true),
+        (
+            HostStop::NotHome,
+            "Your host runs only on your home network.",
+            false,
+        ),
+        (
+            HostStop::CannotTellNetwork,
+            "Kotton can\u{2019}t tell which network this is, so your host is not running.",
+            true,
+        ),
+        (
+            HostStop::NotYourHost,
+            "What answered is not the host Kotton started. Nothing was given to it.",
+            false,
+        ),
+        (
+            HostStop::DigitsDiffer,
+            "Kotton and your host did not agree. Nothing was given to it.",
+            true,
+        ),
+        (HostStop::NotReached, "Your host did not answer.", true),
+        (HostStop::Failed, "Your host could not be set up.", true),
+    ];
+
     fn working(doing: Doing) -> PlatformPrompt {
         PlatformPrompt::Working { doing }
     }
@@ -627,6 +722,12 @@ mod tests {
             recover(WORDS, Some(WordsRefusal::DoNotFit)),
         ];
         all.extend(STOPS.map(|why| PlatformPrompt::RecoverStopped { why }));
+        all.extend([
+            working(Doing::SettingUpYourHost),
+            PlatformPrompt::HomeNetwork,
+            PlatformPrompt::HostReady { line: host() },
+        ]);
+        all.extend(HOST_STOPS.map(|(why, ..)| PlatformPrompt::HostStopped { why }));
         all
     }
 
@@ -903,6 +1004,94 @@ mod tests {
             assert_eq!(says(Said::Act), Some(PromptAnswer::Again));
             assert_eq!(says(Said::Decline), Some(PromptAnswer::Back));
         }
+    }
+
+    /// What a prompt's two buttons and Escape answer it with, each of which it takes.
+    fn answers(prompt: &PlatformPrompt) -> [crate::PromptEnd; 3] {
+        [Said::Act, Said::Decline, Said::Escape].map(|said| {
+            let end = PromptLayer::new(1, prompt.clone()).end(said);
+            if let Some(Some(answer)) = &end {
+                assert!(prompt.takes(answer), "{prompt:?}: {answer:?}");
+            }
+            end
+        })
+    }
+
+    fn buttons(page: &str) -> Vec<&str> {
+        let after = page.split("role=\"button\"").skip(1);
+        after.map(|b| b.split(['>', '<']).nth(1).unwrap()).collect()
+    }
+
+    /// Escape declines the question, which goes to the daemon as no answer and is not a no.
+    #[test]
+    fn the_home_network_is_a_yes_or_a_no() {
+        let page = page(&PlatformPrompt::HomeNetwork);
+        assert!(page.contains(">Is this your home network?<"));
+        assert!(page.contains(">Your host runs only at home.<"));
+        assert_eq!(buttons(&page), ["No", "Yes"]);
+        assert_eq!(
+            answers(&PlatformPrompt::HomeNetwork),
+            [
+                Some(Some(PromptAnswer::Yes)),
+                Some(Some(PromptAnswer::No)),
+                Some(None)
+            ]
+        );
+    }
+
+    /// The line is drawn without its opening part, and what is drawn is a whole line to the card that
+    /// asks for one.
+    #[test]
+    fn a_ready_host_shows_a_line_that_can_be_typed_on_another_computer() {
+        let ready = |line: String| PlatformPrompt::HostReady { line };
+        let shown = page(&ready(host()));
+        assert!(shown.contains(">Your host is ready<"));
+        assert!(shown.contains(">This computer keeps the drive.<"));
+        assert_eq!(buttons(&shown), ["Done"]);
+        let label = "<div class=\"note\"><div class=\"label\">Your host\u{2019}s address</div>";
+        let line = shown.split(label).nth(1).unwrap();
+        let mut p = PromptLayer::new(1, HOST);
+        p.form.paste(line.split('<').next().unwrap());
+        let sent = PromptAnswer::Line(host());
+        assert_eq!(p.key(PromptKey::Enter), Some(Some(sent)));
+        let seen = Some(Some(PromptAnswer::Seen));
+        assert_eq!(answers(&ready(host())), [seen.clone(), None, seen]);
+        assert!(page(&ready("<b>".into())).contains(">&lt;b&gt;<"));
+        let another = "kotton-invite:vault:c4";
+        assert!(page(&ready(another.into())).contains(&format!("</div>{another}<")));
+    }
+
+    #[test]
+    fn each_way_no_drive_was_made_has_its_line_and_a_second_try_where_it_can_differ() {
+        let (seen, again) = (PromptAnswer::Seen, PromptAnswer::Again);
+        for (why, says, twice) in HOST_STOPS {
+            let prompt = PlatformPrompt::HostStopped { why };
+            let page = page(&prompt);
+            assert!(page.contains(">No drive was made<"));
+            assert!(page.contains(&format!(">{says}<")), "{why:?}");
+            let close = Some(Some(seen.clone()));
+            let [act, _, escape] = answers(&prompt);
+            assert_eq!(escape, close);
+            if twice {
+                assert_eq!(buttons(&page), ["Close", "Try again"], "{why:?}");
+                assert_eq!(act, Some(Some(again.clone())));
+                assert_eq!(answers(&prompt)[1], close);
+            } else {
+                assert_eq!(buttons(&page), ["Close"], "{why:?}");
+                assert_eq!(act, close);
+            }
+        }
+    }
+
+    /// What Windows asks is spoken of there and nowhere else.
+    #[test]
+    fn a_host_being_set_up_is_said_on_the_working_card() {
+        let prompt = working(Doing::SettingUpYourHost);
+        let page = page(&prompt);
+        assert!(page.contains(">Setting up your host\u{2026}<") && buttons(&page).is_empty());
+        let allow = page.contains(">If Windows asks about Kotton Host, choose Allow.<");
+        assert_eq!(allow, cfg!(windows));
+        assert_eq!(answers(&prompt), [None, None, None]);
     }
 
     #[test]
@@ -1341,13 +1530,21 @@ mod tests {
         }
     }
 
-    /// Every answer is of a kind its prompt takes, and Escape gives none.
+    /// Every answer is of a kind its prompt takes, and Escape gives none at the front door: it takes
+    /// down the cards about a host on this computer, and no others.
     #[test]
-    fn escape_answers_nothing_and_every_answer_is_one_the_prompt_takes() {
+    fn escape_answers_nothing_at_the_front_door_and_every_answer_is_one_the_prompt_takes() {
         for prompt in all() {
             assert!(asks(&prompt));
             let mut p = PromptLayer::new(1, prompt.clone());
-            assert_eq!(p.key(PromptKey::Escape), None, "{prompt:?}");
+            let about_a_host = matches!(
+                prompt,
+                PlatformPrompt::HomeNetwork
+                    | PlatformPrompt::HostReady { .. }
+                    | PlatformPrompt::HostStopped { .. }
+            );
+            let ends = p.key(PromptKey::Escape).is_some();
+            assert_eq!(ends, about_a_host, "{prompt:?}");
             for field in ["Ana", "one", "one"] {
                 p.key(text(field));
                 p.key(TAB);
@@ -1471,6 +1668,9 @@ mod tests {
             assert!(y0 > 0.0 && y1 < h, "{prompt:?}: {y0} {y1}");
             assert!((x0 + x1 - w).abs() < 1.5 && (y0 + y1 - h).abs() < 1.5);
             let buttons = match prompt {
+                PlatformPrompt::Working {
+                    doing: Doing::SettingUpYourHost,
+                } if FIREWALL.is_empty() => ".track",
                 PlatformPrompt::Working { .. } => ".note",
                 _ => ".acts",
             };

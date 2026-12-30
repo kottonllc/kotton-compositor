@@ -41,7 +41,7 @@ impl Refused {
                 "That line is not whole, or not a host\u{2019}s. Check it against your copy."
             }
             Self::Line(LineRefusal::AnotherKind) => {
-                "That line is for something else. Use the one under your words."
+                "That line is for something else. Use your host\u{2019}s address."
             }
             Self::Line(LineRefusal::NoAddress) => {
                 "That line does not say where your host can be reached."

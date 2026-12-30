@@ -4,6 +4,10 @@
 # desk-light.png and desk-dark.png. Then an app's page over that desk whose field has just asked for
 # the focus: app-field-light.png and app-field-dark.png. Then the card that asks before a file is opened in another
 # program, over an app's window on that desk: outside-card-light.png and outside-card-dark.png.
+# Then the card a new drive is made on where it lists who can keep the drive, before and after a name is
+# typed and one is chosen: host-keepers-light.png and host-keepers-chosen-light.png, and the same in
+# dark. Then the cards about a host on this computer: host-home-, host-working-, host-ready- and
+# host-stopped-, in both. The host's line is made up.
 # Then, over the desk in the smallest window, the card that asks before it closes, which the window
 # is asked to do: close-asks-light.png and close-asks-dark.png.
 # The CPU build of kuid is sent the frames the daemon would send it, with the pages the desk
@@ -113,6 +117,65 @@ card() {
     fail "no $theme card after thirty seconds"
 }
 
+# shot <name> <what> <cards>: takes a picture once kuid has drawn that many of <what>.
+shot() {
+    local name="$1" what="$2" cards="$3" drawn
+    for _ in $(seq 60); do
+        kill -0 "$pid" 2>/dev/null || fail "kuid left before $name was drawn"
+        if [ "$(grep -c "raster:.* $what" "$work/err")" -ge "$cards" ]; then
+            # It is in the window some frames after it is drawn, and so is what is typed. A track
+            # that moves is drawn on and on.
+            for _ in 1 2 3; do
+                drawn="$(wc -l < "$work/err")"
+                sleep 3
+                [ "$(wc -l < "$work/err")" -ne "$drawn" ] || break
+            done
+            look || fail "$name went away"
+            cp "$work/seen.png" "$pictures/$name.png"
+            echo "desk: $pictures/$name.png"
+            return
+        fi
+        sleep 0.5
+    done
+    fail "no $name after thirty seconds"
+}
+
+# hosts <theme>: raises the card a new drive is made on over the window the card before it was over,
+# types a name, chooses the first who can keep it and makes the drive, which kuid tells the daemon.
+# Then it raises each card about a host on this computer.
+hosts() {
+    local theme="$1" app='"handle":"00000000-0000-4000-8000-000000000003"' drawn line
+    local card='{"New":{"refused":null,"keepers":["ThisComputer","OnlyThisComputer"]}}'
+    xdotool search --name '^Kotton$' windowfocus --sync key Escape
+    sleep 1
+    drawn="$(grep -c 'raster:.* note' "$work/err")"
+    ask "{\"DriveCardRaise\":{\"id\":2,$app,\"card\":$card}}"
+    shot "host-keepers-$theme" note $((drawn + 1))
+    drawn="$(grep -c 'raster:.* note' "$work/err")"
+    xdotool type --delay 20 Letters
+    xdotool key --delay 200 Return space
+    shot "host-keepers-chosen-$theme" note $((drawn + 1))
+    xdotool key --delay 200 Tab Tab Tab Return
+    sleep 3
+    grep -aq '{"NamedFor":{"name":"Letters","keeper":"ThisComputer"}}' "$work/out" \
+        || fail "the $theme card did not send the name with who is to keep the drive"
+    ask '{"DriveCardWithdraw":{"id":2}}'
+    line="kotton-instance:vault:$(printf 'c4%.0s' $(seq 30))9f3a@01020007011e1ecb007109"
+    raise 3 "host-home-$theme" '"HomeNetwork"'
+    raise 4 "host-working-$theme" '{"Working":{"doing":"SettingUpYourHost"}}'
+    raise 5 "host-ready-$theme" "{\"HostReady\":{\"line\":\"$line\"}}"
+    raise 6 "host-stopped-$theme" '{"HostStopped":{"why":"CannotTellNetwork"}}'
+}
+
+# raise <id> <name> <prompt>: raises one question, takes its picture and withdraws it.
+raise() {
+    local drawn
+    drawn="$(grep -c 'raster:.* prompt' "$work/err" || true)"
+    ask "{\"PromptRaise\":{\"id\":$1,\"prompt\":$3}}"
+    shot "$2" prompt $((drawn + 1))
+    ask "{\"PromptWithdraw\":{\"id\":$1}}"
+}
+
 # picture <theme> <ground> <dock>: the last two are the colours to wait for.
 picture() {
     local theme="$1" ground="$2" dock="$3"
@@ -134,6 +197,7 @@ picture() {
             echo "desk: $pictures/desk-$theme.png, $(identify -format '%wx%h' "$work/seen.png")"
             field "$theme"
             card "$theme" "$ground"
+            hosts "$theme"
             exec 3>&-
             wait "$pid" || true
             pid=""

@@ -8,7 +8,9 @@
 //! holds that.
 
 use blitz_dom::BaseDocument;
-use kotton_wire::kuid_ipc::{CopiesAsked, DriveCard, DriveCardAnswer, DriveNameRefusal};
+use kotton_wire::kuid_ipc::{
+    CopiesAsked, DriveCard, DriveCardAnswer, DriveKeeper, DriveNameRefusal,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::field::{Field, Focus, Form, Held, PromptKey, Said, FIELD_MAX, FIELD_STYLE};
@@ -20,12 +22,15 @@ use crate::{escaped, Contrast, Theme, TOKENS_CSS};
 const ONE_COPY: &str = "Everything in this drive is on this computer and nowhere else. If this \
                         computer is lost or breaks, these files are gone.";
 
+/// What the list of who can keep a new drive is headed.
+const WHICH_KEEPS_IT: &str = "Which computer keeps it";
+
 /// What is said of a title that was emptied.
 const NEEDS_A_NAME: &str = "A drive needs a name.";
 
 /// The field, and on the settings card the title it is drawn in. The form's two buttons are Cancel
-/// and Make drive on one card, and on the other the copies row and Done: that is the order Tab goes
-/// in.
+/// and Make drive on one card, after the keepers where it lists them, and on the other the copies row
+/// and Done: that is the order Tab goes in.
 const NAME: Focus = Focus::Field(0);
 
 /// What of a card a point is on.
@@ -34,6 +39,8 @@ enum Part {
     /// Cancel, or Done.
     Close,
     Make,
+    /// Who can keep a new drive, by its place in the list.
+    Keeper(usize),
     Copies,
     /// The name, while it is not a field.
     Title,
@@ -47,6 +54,8 @@ pub(crate) struct Drive {
     /// As the daemon said it last.
     card: DriveCard,
     form: Form,
+    /// Who is to keep the new drive, once the person has said.
+    chosen: Option<DriveKeeper>,
     /// Whether the settings card's title is a field.
     renaming: bool,
     /// The key that made the title a field may still be down. What it repeats is not typed.
@@ -76,9 +85,11 @@ impl Drive {
         if matches!(card, DriveCard::OneComputer { .. }) {
             form.focus_on(Focus::Nowhere);
         }
+        form.set_choices(keepers_of(&card).len());
         let mut drive = Self {
             card: card.clone(),
             form,
+            chosen: None,
             renaming: false,
             opening: false,
             open: false,
@@ -161,6 +172,9 @@ impl Drive {
             _ => return,
         };
         self.card = card;
+        let keepers = keepers_of(&self.card);
+        self.form.set_choices(keepers.len());
+        self.chosen = self.chosen.filter(|chosen| keepers.contains(chosen));
         if !answers {
             return;
         }
@@ -236,19 +250,38 @@ impl Drive {
         !typed.is_empty() && self.name().map(str::trim) != Some(typed)
     }
 
-    /// Send what is typed, unless a name is on its way.
-    fn send(&mut self) {
+    /// Whether the card lists who can keep the drive and nobody is chosen.
+    fn needs_a_keeper(&self) -> bool {
+        self.chosen.is_none() && !keepers_of(&self.card).is_empty()
+    }
+
+    /// Choose who keeps the drive. It stays as it was sent while a name is on its way.
+    fn choose(&mut self, n: usize) {
         if self.sent.is_none() {
-            self.sent = Some(self.typed().clone());
-            self.said = Some(DriveCardAnswer::Named(self.typed().secret()));
+            self.chosen = keepers_of(&self.card).get(n).copied();
         }
     }
 
-    /// Enter in the field, or Make drive. A new drive with no name is not made, a title that was
-    /// emptied asks for one, and one left as it was is the name there was.
+    /// Send what is typed, and who is chosen where the card lists them, unless a name is on its way.
+    fn send(&mut self) {
+        if self.sent.is_none() {
+            self.sent = Some(self.typed().clone());
+            let name = self.typed().secret();
+            self.said = Some(match self.chosen {
+                Some(keeper) => DriveCardAnswer::NamedFor { name, keeper },
+                None => DriveCardAnswer::Named(name),
+            });
+        }
+    }
+
+    /// Enter in the field, or Make drive. A new drive with no name is not made, and one with nobody
+    /// chosen to keep it goes on to the list of them. A title that was emptied asks for a name, and
+    /// one left as it was is the name there was.
     fn send_name(&mut self) {
         self.form.cancel_composing();
-        if self.has_new_name() {
+        if self.has_new_name() && self.needs_a_keeper() {
+            self.form.focus_on(Focus::Choice(0));
+        } else if self.has_new_name() {
             self.send();
         } else if self.is_emptied() {
             self.ask_for_a_name();
@@ -351,6 +384,7 @@ impl Drive {
                 }
             }
             (Said::Act, Focus::Act) if settled => self.send_name(),
+            (Said::Choice(n), _) if settled => self.choose(n),
             (Said::Decline, _) if self.name().is_none() => self.close(),
             (Said::Decline, _) if settled => self.open = !self.open,
             _ => {}
@@ -365,6 +399,10 @@ impl Drive {
     }
 
     fn part_at(&self, doc: &BaseDocument, at: (f32, f32)) -> Option<Part> {
+        let mut keepers = 0..keepers_of(&self.card).len();
+        if let Some(n) = keepers.find(|n| is_on(doc, &format!("#keeper-{n}"), at)) {
+            return Some(Part::Keeper(n));
+        }
         [
             (".close", Part::Close),
             (".choose", Part::Make),
@@ -410,6 +448,11 @@ impl Drive {
         match part {
             Part::Close => self.close(),
             Part::Make => self.send_name(),
+            Part::Keeper(n) => {
+                self.choose(n);
+                // What is typed next is the name.
+                self.form.focus_on(NAME);
+            }
             Part::Copies => self.open = !self.open,
             Part::Title => self.rename(),
             Part::Field | Part::Card => {}
@@ -453,6 +496,40 @@ impl Drive {
         }
     }
 
+    /// Who can keep a new drive, as the card lists them: nothing where the daemon named nobody.
+    fn keepers(&self) -> String {
+        let keepers = keepers_of(&self.card);
+        if keepers.is_empty() {
+            return String::new();
+        }
+        let rows = keepers.iter().enumerate().map(|(n, keeper)| {
+            let chosen = self.chosen == Some(*keeper);
+            let (who, more) = match keeper {
+                DriveKeeper::ThisComputer => (
+                    "This computer\u{2019}s host",
+                    "<div class=\"more\">The only full copy is on this computer.</div>",
+                ),
+                DriveKeeper::OnlyThisComputer => ("Only this computer", ""),
+            };
+            format!(
+                "<div class=\"keeper{on}{ring}\" id=\"keeper-{n}\" role=\"radio\" \
+                 aria-checked=\"{chosen}\"><div class=\"mark\"></div>\
+                 <div><div>{who}</div>{more}</div></div>",
+                on = if chosen { " chosen" } else { "" },
+                ring = if self.form.focus() == Focus::Choice(n) {
+                    " at"
+                } else {
+                    ""
+                },
+            )
+        });
+        format!(
+            "<div class=\"keepers\" role=\"radiogroup\" aria-label=\"{WHICH_KEEPS_IT}\">\
+             <div class=\"label\">{WHICH_KEEPS_IT}</div>{}</div>",
+            rows.collect::<String>()
+        )
+    }
+
     pub(crate) fn html(&self, theme: Theme, contrast: Contrast) -> String {
         let refused = self.refused.as_ref().map_or(String::new(), |why| {
             format!(
@@ -472,10 +549,10 @@ impl Drive {
             name, space_used, ..
         } = &self.card
         else {
-            let shut = !self.has_new_name();
+            let shut = !self.has_new_name() || self.needs_a_keeper();
             let body = format!(
                 "<div class=\"note lifted{cancel}{choose}\" role=\"dialog\" aria-label=\"New drive\">\
-                 <div class=\"heading\">New drive</div>{field}{refused}\
+                 <div class=\"heading\">New drive</div>{field}{refused}{keepers}\
                  <div class=\"acts\">\
                  <div class=\"act cancel close\" role=\"button\">Cancel</div>\
                  <div class=\"act choose{shut}\" role=\"button\" aria-disabled=\"{off}\">Make drive</div>\
@@ -483,6 +560,7 @@ impl Drive {
                 cancel = ring(Focus::Decline, " on-cancel"),
                 choose = ring(Focus::Act, " on-choose"),
                 field = self.form.html(),
+                keepers = self.keepers(),
                 shut = if shut { " shut" } else { "" },
                 off = shut,
             );
@@ -536,8 +614,23 @@ impl Drive {
 
 fn refusal_of(card: &DriveCard) -> Option<DriveNameRefusal> {
     match card {
-        DriveCard::New { refused } | DriveCard::OneComputer { refused, .. } => *refused,
+        DriveCard::New { refused, .. } | DriveCard::OneComputer { refused, .. } => *refused,
     }
+}
+
+fn keepers_of(card: &DriveCard) -> &[DriveKeeper] {
+    match card {
+        DriveCard::New { keepers, .. } => keepers,
+        DriveCard::OneComputer { .. } => &[],
+    }
+}
+
+/// Whether `answer` gives a name, which leaves the card up.
+pub(crate) fn is_a_name(answer: &DriveCardAnswer) -> bool {
+    matches!(
+        answer,
+        DriveCardAnswer::Named(_) | DriveCardAnswer::NamedFor { .. }
+    )
 }
 
 /// The field a name is typed in, on either card, and what is said under it.
@@ -556,6 +649,19 @@ const NAME_STYLE: &str = "
 .refused { flex: none; color: var(--door-text); overflow-wrap: anywhere;
   font-size: var(--text-footnote); line-height: var(--leading-footnote); }
 .settings .refused { margin: calc(-1 * var(--space-1)) var(--space-2) var(--space-3); }
+.keepers { flex: none; }
+.keeper { display: flex; gap: var(--space-3); padding: var(--space-3);
+  border: var(--border-hairline) solid var(--door-field-edge); border-radius: var(--input-radius);
+  background: var(--door-field); font-size: var(--text-callout);
+  line-height: var(--leading-callout); }
+.keeper + .keeper { margin-top: var(--space-2); }
+.keeper .more { color: var(--door-text-quiet); font-size: var(--text-footnote);
+  line-height: var(--leading-footnote); }
+.mark { flex: none; box-sizing: border-box; width: 16px; height: 16px; margin-top: 3px;
+  border: 1.5px solid var(--door-text-quiet); border-radius: var(--radius-full); }
+.chosen, .at { border-color: var(--door-primary); }
+.chosen .mark { border: 5px solid var(--door-primary); }
+.at { box-shadow: 0 0 0 2px var(--door-quiet); }
 .acts { display: flex; margin-top: var(--space-2); }
 .shut { background: var(--door-shut); color: var(--door-shut-text); }
 .naming { flex: 1; margin-left: calc(-1 * var(--space-2)); }
@@ -609,7 +715,21 @@ mod tests {
     const SIZE: (u32, u32) = (1280, 700);
 
     fn new_drive(refused: Option<DriveNameRefusal>) -> DriveCard {
-        DriveCard::New { refused }
+        listing(refused, &[])
+    }
+
+    fn listing(refused: Option<DriveNameRefusal>, keepers: &[DriveKeeper]) -> DriveCard {
+        DriveCard::New {
+            refused,
+            keepers: keepers.to_vec(),
+        }
+    }
+
+    const BOTH: [DriveKeeper; 2] = [DriveKeeper::ThisComputer, DriveKeeper::OnlyThisComputer];
+
+    fn named_for(name: &str, keeper: DriveKeeper) -> Option<DriveCardAnswer> {
+        let name = SecretText::new(name);
+        Some(DriveCardAnswer::NamedFor { name, keeper })
     }
 
     fn one(name: &str, space_used: Option<u64>) -> DriveCard {
@@ -685,6 +805,88 @@ mod tests {
         let (a, b) = (rect(&note, ".cancel"), rect(&note, ".choose"));
         assert!(a.2 < b.0 && (a.1, a.3) == (b.1, b.3), "side by side");
         assert_eq!(a.2 - a.0, b.2 - b.0);
+    }
+
+    /// **A card that lists who can keep the drive sends nothing until one is chosen**, and then sends
+    /// the name with the one that is. Nothing is chosen beforehand.
+    #[test]
+    fn a_drive_goes_to_the_keeper_that_was_chosen_and_to_none_before() {
+        let mut note = up(listing(None, &BOTH));
+        assert_eq!(
+            said(&note, "[role=dialog]").concat(),
+            "New driveName\u{a0}Which computer keeps itThis computer\u{2019}s hostThe only full copy \
+             is on this computer.Only this computerCancelMake drive"
+        );
+        assert!(note.takes_text(), "the name has the focus");
+        text(&mut note, "Letters");
+        assert!(said(&note, ".chosen").is_empty());
+        for act in [
+            |note: &mut Note| click(note, ".choose"),
+            |note: &mut Note| {
+                click(note, ".well");
+                key(note, PromptKey::Enter);
+            },
+        ] {
+            act(&mut note);
+            assert_eq!(said(&note, ".shut"), ["Make drive"]);
+            assert_eq!(note.drive_said(), None);
+            assert_eq!(
+                with(&note, "#keeper-0.at", |_| ()).len(),
+                1,
+                "it is asked for"
+            );
+        }
+        for (n, keeper) in BOTH.into_iter().enumerate() {
+            click(&mut note, &format!("#keeper-{n}"));
+            assert_eq!(with(&note, ".chosen", |_| ()).len(), 1);
+            assert_eq!(with(&note, &format!("#keeper-{n}.chosen"), |_| ()).len(), 1);
+            assert_eq!(note.drive_said(), None, "a choice is not the act");
+            assert!(said(&note, ".shut").is_empty() && note.takes_text());
+            click(&mut note, ".choose");
+            assert_eq!(note.drive_said(), named_for("Letters", keeper));
+            // What was sent stays what is shown until it is answered.
+            click(&mut note, &format!("#keeper-{}", 1 - n));
+            assert_eq!(with(&note, &format!("#keeper-{n}.chosen"), |_| ()).len(), 1);
+            note.drive_is_now(listing(Some(DriveNameRefusal::Taken), &BOTH));
+            lay_out(&mut note, Theme::Light);
+            assert_eq!(said(&note, ".refused").len(), 1);
+            assert_eq!(with(&note, &format!("#keeper-{n}.chosen"), |_| ()).len(), 1);
+        }
+        // One that is not offered any more is not chosen, and with no list the name goes alone.
+        note.drive_is_now(listing(None, &BOTH[..1]));
+        lay_out(&mut note, Theme::Light);
+        assert!(said(&note, ".chosen").is_empty());
+        assert_eq!(said(&note, ".shut"), ["Make drive"]);
+        note.drive_is_now(new_drive(None));
+        lay_out(&mut note, Theme::Light);
+        click(&mut note, ".choose");
+        let alone = DriveCardAnswer::Named(SecretText::new("Letters"));
+        assert_eq!(note.drive_said(), Some(alone));
+    }
+
+    /// By the keyboard alone: Enter in the name goes to the list, and Tab goes round it all.
+    #[test]
+    fn a_keeper_is_chosen_with_the_keyboard() {
+        let tab = || PromptKey::Tab { back: false };
+        let mut note = up(listing(None, &BOTH));
+        text(&mut note, "Letters");
+        key(&mut note, PromptKey::Enter);
+        key(&mut note, tab());
+        note.typed(&PromptKey::Enter, None, true, 9.0);
+        lay_out(&mut note, Theme::Light);
+        assert!(said(&note, ".chosen").is_empty(), "it is held down");
+        text(&mut note, " ");
+        assert_eq!(said(&note, ".chosen"), ["Only this computer"]);
+        key(&mut note, tab());
+        assert_eq!(with(&note, ".on-cancel", |_| ()).len(), 1);
+        key(&mut note, tab());
+        key(&mut note, PromptKey::Enter);
+        let sent = named_for("Letters", DriveKeeper::OnlyThisComputer);
+        assert_eq!(note.drive_said(), sent);
+        key(&mut note, tab());
+        assert!(note.takes_text(), "and round again");
+        key(&mut note, PromptKey::Escape);
+        assert_eq!(note.drive_said(), Some(DriveCardAnswer::Closed));
     }
 
     #[test]
@@ -1113,6 +1315,7 @@ mod tests {
             (one(&long, Some(u64::MAX)), false),
             (one(&long, None), true),
             (new_drive(None), false),
+            (listing(Some(DriveNameRefusal::Taken), &BOTH), false),
         ] {
             let mut note = up(card);
             if rename {
@@ -1131,7 +1334,9 @@ mod tests {
             );
             let card = rect(&note, "[role=dialog]");
             assert!(card.1 >= 0.0 && card.3 <= crate::MIN_WINDOW.1 as f32);
-            for selector in [".close", ".title", ".naming", ".well", ".box", ".choose"] {
+            for selector in [
+                ".close", ".title", ".naming", ".well", ".box", ".keeper", ".choose",
+            ] {
                 for (at, size) in with(&note, selector, |node| {
                     (node.absolute_position(0.0, 0.0), node.final_layout().size)
                 }) {
@@ -1209,6 +1414,8 @@ mod tests {
                 said += &drive.words(why);
             }
         }
+        let listed = up(listing(None, &BOTH));
+        said += &with(&listed, "[role=dialog]", |n| n.text_content()).concat();
         let said = said.to_lowercase();
         for word in ["vault", "keeper", "kept", "storage", "eject"] {
             assert!(!said.contains(word), "{word}");

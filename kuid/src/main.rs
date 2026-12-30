@@ -15782,10 +15782,13 @@ impl PromptLayer {
             self.file = LineFile::Asked;
         }
         if door::asks(&self.prompt) {
+            if said == Said::Escape && door::is_declined(&self.prompt) {
+                return Some(None);
+            }
             return door::answer(&self.prompt, &self.form, said).map(Some);
         }
         match said {
-            Said::Nothing | Said::File | Said::Way => None,
+            Said::Nothing | Said::File | Said::Choice(_) | Said::Way => None,
             Said::Decline | Said::Escape => Some(None),
             Said::Act => prompt_whole(&self.prompt, &self.form).then(|| {
                 self.form
@@ -20092,9 +20095,10 @@ impl KuidApp {
     /// Tell the daemon what the person did on the card about a drive that is up. It stays up for a
     /// name, and is gone for anything else.
     fn answer_drive_card(&mut self, answer: kotton_wire::DriveCardAnswer) {
-        let id = match answer {
-            kotton_wire::DriveCardAnswer::Named(_) => self.picking.as_ref().map(|p| p.id),
-            _ => self.take_the_card_down(),
+        let id = if drive::is_a_name(&answer) {
+            self.picking.as_ref().map(|p| p.id)
+        } else {
+            self.take_the_card_down()
         };
         if let Some(id) = id {
             self.tell_drive_card(id, answer);
@@ -20103,7 +20107,7 @@ impl KuidApp {
 
     /// The line in the log says that there was a name, and not which.
     fn tell_drive_card(&self, id: u64, answer: kotton_wire::DriveCardAnswer) {
-        let named = matches!(answer, kotton_wire::DriveCardAnswer::Named(_));
+        let named = drive::is_a_name(&answer);
         tracing::info!(id, named, "kuid: a card about a drive was answered");
         let _ = self
             .background_tx
@@ -32898,7 +32902,10 @@ mod a_pick_in_the_app {
 
     use kotton_wire::{DriveCard, DriveCardAnswer, DriveNameRefusal};
 
-    const NEW: DriveCard = DriveCard::New { refused: None };
+    const NEW: DriveCard = DriveCard::New {
+        refused: None,
+        keepers: Vec::new(),
+    };
 
     fn one(name: &str, space_used: Option<u64>, refused: Option<DriveNameRefusal>) -> DriveCard {
         DriveCard::OneComputer {
@@ -33067,7 +33074,11 @@ mod a_pick_in_the_app {
         ] {
             picks.strikes(KeyCode::Enter);
             assert_eq!(picks.told(), named(1, typed));
-            picks.drive_card_is_now(1, DriveCard::New { refused: Some(why) });
+            let refused = DriveCard::New {
+                refused: Some(why),
+                keepers: Vec::new(),
+            };
+            picks.drive_card_is_now(1, refused);
             assert_eq!(picks.reads(".refused"), [says]);
             assert_eq!(picks.reads(".typed"), [typed]);
             let field = picks.on_the_card(".well");
@@ -33467,6 +33478,27 @@ mod a_pick_in_the_app {
                 assert_eq!(picks.told(), not_shown(2));
             }
         }
+    }
+
+    /// **A name for a keeper leaves the card up**, as a name alone does, and goes in the daemon's own
+    /// words.
+    #[test]
+    fn a_card_stays_up_for_a_name_sent_with_its_keeper() {
+        use kotton_wire::kuid_ipc::DriveKeeper::{OnlyThisComputer, ThisComputer};
+        let mut picks = Picks::new();
+        let card = DriveCard::New {
+            refused: None,
+            keepers: vec![ThisComputer, OnlyThisComputer],
+        };
+        picks.has_a_drive_card(4, card);
+        picks.types("Letters");
+        picks.clicks("#keeper-0");
+        picks.strikes(KeyCode::Enter);
+        let named = serde_json::json!({"Event": {"DriveCardAnswered": {
+            "id": 4, "answer": { "NamedFor": { "name": "Letters", "keeper": "ThisComputer" } },
+        }}});
+        assert_eq!(picks.said(), Some(named));
+        assert!(picks.note().is_some(), "it stays until it is told");
     }
 
     /// **The daemon is told of a card in its own words, and neither a request nor an answer prints a

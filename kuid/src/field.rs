@@ -667,6 +667,8 @@ pub(crate) enum Focus {
     Field(usize),
     /// The control beside a host's line, by the field's number.
     Aside(usize),
+    /// One of the choices under the fields, by its number.
+    Choice(usize),
     Decline,
     Act,
     /// The text button under them.
@@ -683,6 +685,8 @@ pub(crate) enum Said {
     Escape,
     /// Pick the file that holds the host's line.
     File,
+    /// One of the choices, by its number.
+    Choice(usize),
     /// The text button under the others.
     Way,
     /// Answer with what the fields hold. Whether they hold an answer is the prompt's to say.
@@ -716,6 +720,8 @@ impl Click {
 /// focus, and whether a masked field is being shown.
 pub(crate) struct Form {
     fields: Vec<Field>,
+    /// How many choices are under the fields, which the card draws.
+    choices: usize,
     focus: Focus,
     /// Whether there is a button that declines beside the one that acts.
     declines: bool,
@@ -741,6 +747,7 @@ impl Form {
                 Focus::Field(0)
             },
             fields,
+            choices: 0,
             declines: true,
             way: false,
             words: None,
@@ -756,6 +763,11 @@ impl Form {
             declines: false,
             ..self
         }
+    }
+
+    /// There are this many choices under the fields.
+    pub(crate) fn set_choices(&mut self, choices: usize) {
+        self.choices = choices;
     }
 
     /// The same with a text button under the others.
@@ -882,6 +894,7 @@ impl Form {
             .iter()
             .enumerate()
             .flat_map(stops)
+            .chain((0..self.choices).map(Focus::Choice))
             .chain(self.declines.then_some(Focus::Decline))
             .chain([Focus::Act])
             .chain(self.way.then_some(Focus::Way))
@@ -924,6 +937,7 @@ impl Form {
             (_, Focus::Act) if pressed => return self.act(),
             (_, Focus::Way) if pressed => return Said::Way,
             (_, Focus::Aside(n)) if pressed => return self.aside(n),
+            (_, Focus::Choice(n)) if pressed => return Said::Choice(n),
             (PromptKey::Enter, Focus::Field(n)) if n + 1 == self.fields.len() => {
                 return self.act();
             }
