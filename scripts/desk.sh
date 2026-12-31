@@ -8,6 +8,8 @@
 # typed and one is chosen: host-keepers-light.png and host-keepers-chosen-light.png, and the same in
 # dark. Then the cards about a host on this computer: host-home-, host-working-, host-ready- and
 # host-stopped-, in both. The host's line is made up.
+# Then the cards about a drive a host keeps, in both: shared-add-, shared-add-recovery-,
+# shared-add-unsent-, shared-card-, shared-card-unreachable- and shared-eject-unsent-.
 # Then, over the desk in the smallest window, the card that asks before it closes, which the window
 # is asked to do: close-asks-light.png and close-asks-dark.png.
 # The CPU build of kuid is sent the frames the daemon would send it, with the pages the desk
@@ -140,11 +142,14 @@ shot() {
     fail "no $name after thirty seconds"
 }
 
+# The app's window the cards about a drive are raised over.
+app='"handle":"00000000-0000-4000-8000-000000000003"'
+
 # hosts <theme>: raises the card a new drive is made on over the window the card before it was over,
 # types a name, chooses the first who can keep it and makes the drive, which kuid tells the daemon.
 # Then it raises each card about a host on this computer.
 hosts() {
-    local theme="$1" app='"handle":"00000000-0000-4000-8000-000000000003"' drawn line
+    local theme="$1" drawn line
     local card='{"New":{"refused":null,"keepers":["ThisComputer","OnlyThisComputer"]}}'
     xdotool search --name '^Kotton$' windowfocus --sync key Escape
     sleep 1
@@ -165,6 +170,38 @@ hosts() {
     raise 4 "host-working-$theme" '{"Working":{"doing":"SettingUpYourHost"}}'
     raise 5 "host-ready-$theme" "{\"HostReady\":{\"line\":\"$line\"}}"
     raise 6 "host-stopped-$theme" '{"HostStopped":{"why":"CannotTellNetwork"}}'
+}
+
+# drives <theme>: raises each card about a drive a host keeps, and ejects a drive that has something
+# the host has not, which kuid tells the daemon after the second press.
+drives() {
+    local theme="$1" drawn
+    local kept='"name":"Letters","kept_by":"Study"' held='"holds":"All","copies":2,"can_eject":true'
+    drive 7 "shared-add-$theme" "{\"Add\":{$kept}}"
+    drive 8 "shared-add-recovery-$theme" "{\"Add\":{$kept,\"after_recovery\":true}}"
+    drive 9 "shared-add-unsent-$theme" "{\"Add\":{$kept,\"keeps_unsent\":true}}"
+    drive 10 "shared-card-$theme" "{\"Shared\":{$kept,\"on_now\":true,$held}}"
+    drive 11 "shared-card-unreachable-$theme" \
+        "{\"Shared\":{$kept,\"on_now\":false,\"holds\":\"WhenNeeded\",\"copies\":1,\"can_eject\":true}}"
+    ask "{\"DriveCardRaise\":{\"id\":12,$app,\"card\":{\"Shared\":{$kept,\"on_now\":false,$held,\"unsent\":true}}}}"
+    sleep 3
+    drawn="$(grep -c 'raster:.* note' "$work/err")"
+    xdotool key --delay 200 Tab Return
+    shot "shared-eject-unsent-$theme" note $((drawn + 1))
+    ! grep -aq '"answer":"Eject"' "$work/out" || fail "the $theme card ejected before it said what is unsent"
+    xdotool key --delay 200 Tab Return
+    sleep 3
+    grep -aq '"answer":"Eject"' "$work/out" || fail "the $theme card did not eject the drive"
+}
+
+# drive <id> <name> <card>: raises one card about a drive over the window, takes its picture and
+# withdraws it.
+drive() {
+    local drawn
+    drawn="$(grep -c 'raster:.* note' "$work/err")"
+    ask "{\"DriveCardRaise\":{\"id\":$1,$app,\"card\":$3}}"
+    shot "$2" note $((drawn + 1))
+    ask "{\"DriveCardWithdraw\":{\"id\":$1}}"
 }
 
 # raise <id> <name> <prompt>: raises one question, takes its picture and withdraws it.
@@ -198,6 +235,7 @@ picture() {
             field "$theme"
             card "$theme" "$ground"
             hosts "$theme"
+            drives "$theme"
             exec 3>&-
             wait "$pid" || true
             pid=""

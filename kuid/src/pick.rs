@@ -8,8 +8,8 @@
 //! The title is read by the computer's own dialog, which on Linux is another program, so it says
 //! how many files and not which. Which ones is on [`Note`], in Kotton's own window. The card that
 //! asks before a file is opened in another program is a [`Note`] too; starting the program is
-//! `outside.rs`'s. So are the two cards about a drive, and what is on those is `drive.rs`'s, and
-//! the card that asks before the window closes.
+//! `outside.rs`'s. So are the cards about a drive, and what is on those is `drive.rs`'s and
+//! `hosted.rs`'s, and the card that asks before the window closes.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -23,6 +23,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::drive::Drive;
 use crate::field::{Held, PromptKey};
+use crate::hosted::Hosted;
 use crate::{escaped, Contrast, SurfaceBuffer, Theme, TOKENS_CSS};
 
 /// The most picks one answer carries (`CompositorEvent::Picked`).
@@ -257,6 +258,8 @@ enum About {
     Outside,
     /// A drive, to make or to show. What is asked on it and answered is all its own.
     Drive(Box<Drive>),
+    /// A drive a host keeps, to add on this computer or to show.
+    Hosted(Box<Hosted>),
     /// Closing the window, and what ends with it.
     Closing(ClosingWhy),
 }
@@ -334,7 +337,10 @@ impl Note {
 
     /// A card about a drive. It names no app: nothing of the person's goes to the one that asked.
     pub(crate) fn drive(card: DriveCard) -> Self {
-        let about = About::Drive(Box::new(Drive::new(card)));
+        let about = match Hosted::of(&card) {
+            Some(hosted) => About::Hosted(Box::new(hosted)),
+            None => About::Drive(Box::new(Drive::new(card))),
+        };
         Self::about(about, None, String::new())
     }
 
@@ -380,7 +386,24 @@ impl Note {
 
     /// Whether it is about a drive.
     pub(crate) fn is_drive(&self) -> bool {
-        self.as_drive().is_some()
+        matches!(self.about, About::Drive(_) | About::Hosted(_))
+    }
+
+    /// `does` something on the card about a drive a host keeps, if it is one. Whether it is. Where
+    /// the card asks something new from then on, it settles again.
+    fn on_hosted(
+        &mut self,
+        does: impl FnOnce(&mut Hosted, Option<&dyn blitz_dom::Document>),
+    ) -> bool {
+        let About::Hosted(hosted) = &mut self.about else {
+            return false;
+        };
+        let asked = hosted.is_asking();
+        does(hosted, self.doc.as_deref());
+        if hosted.is_asking() && !asked {
+            self.shown = None;
+        }
+        true
     }
 
     /// Whether what is typed goes into a field on it.
@@ -395,6 +418,9 @@ impl Note {
 
     /// What the daemon says is on it from now, if it is about a drive.
     pub(crate) fn drive_is_now(&mut self, card: DriveCard) {
+        if self.on_hosted(|hosted, _| hosted.now(&card)) {
+            return;
+        }
         if let Some((drive, _)) = self.as_drive_mut() {
             drive.now(card);
         }
@@ -402,13 +428,20 @@ impl Note {
 
     /// What the person did on a card about a drive, since this was asked last.
     pub(crate) fn drive_said(&mut self) -> Option<DriveCardAnswer> {
-        self.as_drive_mut()?.0.said()
+        match &mut self.about {
+            About::Drive(drive) => drive.said(),
+            About::Hosted(hosted) => hosted.said(),
+            _ => None,
+        }
     }
 
     /// A key, or text from an input method, on a card about a drive. `pasted` is the clipboard's
     /// text where the key pastes.
     pub(crate) fn typed(&mut self, key: &PromptKey, pasted: Option<Held>, repeat: bool, now: f64) {
         let settled = self.settled(now);
+        if self.on_hosted(|hosted, _| hosted.key(key, repeat, settled)) {
+            return;
+        }
         let Some((drive, _)) = self.as_drive_mut() else {
             return;
         };
@@ -430,7 +463,11 @@ impl Note {
         contrast: Contrast,
         now: f64,
     ) {
-        let revision = self.as_drive().map_or(0, Drive::revision);
+        let revision = match &self.about {
+            About::Drive(drive) => drive.revision(),
+            About::Hosted(hosted) => hosted.revision(),
+            _ => 0,
+        };
         let (built, laid) = (Some((theme, contrast, revision)), Some((size, scale)));
         if self.built == built && self.laid == laid {
             return;
@@ -459,6 +496,10 @@ impl Note {
         // its name there is room for.
         if let About::Drive(drive) = &self.about {
             drive.lay_out(&mut doc, now);
+            return;
+        }
+        if let About::Hosted(hosted) = &self.about {
+            hosted.lay_out(&mut doc, now);
             return;
         }
         let mut class = "note".to_owned();
@@ -556,6 +597,7 @@ impl Note {
         if let Some((drive, _)) = self.as_drive_mut() {
             drive.covered();
         }
+        self.on_hosted(|hosted, _| hosted.covered());
     }
 
     /// Whether it has been there for long enough to be answered.
@@ -566,6 +608,9 @@ impl Note {
     /// The left button goes down. One that does before the card has settled presses nothing.
     pub(crate) fn press(&mut self, at: (f32, f32), now: f64) {
         let settled = self.settled(now);
+        if self.on_hosted(|hosted, doc| hosted.press(doc, at, settled)) {
+            return;
+        }
         if let Some((drive, Some(doc))) = self.as_drive_mut() {
             drive.press(&doc.inner(), at, now, settled);
             return;
@@ -576,6 +621,9 @@ impl Note {
     /// The left button comes up: it asks for a button only when the press was on it too. What it
     /// does on a card about a drive is [`Self::drive_said`]'s to say.
     pub(crate) fn release_at(&mut self, at: (f32, f32)) -> Option<Act> {
+        if self.on_hosted(|hosted, doc| hosted.release_at(doc, at)) {
+            return None;
+        }
         if let Some((drive, Some(doc))) = self.as_drive_mut() {
             drive.release_at(&doc.inner(), at);
             return None;
@@ -720,6 +768,7 @@ impl Note {
                 (body, "Keep open", "Close anyway")
             }
             About::Drive(drive) => return drive.html(theme, contrast),
+            About::Hosted(hosted) => return hosted.html(theme, contrast),
         };
         let heading = escaped(&self.heading);
         let body = format!(

@@ -76,6 +76,7 @@ leaves_unread() {
 
 leaves_unread kuid/src/pick.rs "$unread"'|\bCommand\b'
 leaves_unread kuid/src/drive.rs "$unread"'|\bCommand\b'
+leaves_unread kuid/src/hosted.rs "$unread"'|\bCommand\b'
 leaves_unread kuid/src/outside.rs "$unread"
 leaves_unread kuid/src/line_file.rs "$logs"
 leaves_unread kuid/src/field.rs "$logs"

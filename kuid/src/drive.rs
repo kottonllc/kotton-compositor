@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! **The two cards about a drive**: the one a drive is made on, and the one that shows a drive only
-//! this computer has and renames it.
+//! **Two of the cards about a drive**: the one a drive is made on, and the one that shows a drive only
+//! this computer has and renames it. The two about a drive a host keeps are `hosted.rs`'s.
 //!
 //! Each is held as every other card is, by [`crate::pick::Note`], which says when it has settled,
 //! draws it and gives it the input. This module is what is on them and what the person did there.
@@ -118,8 +118,8 @@ impl Drive {
     /// The drive's name, on the card of a drive there is.
     fn name(&self) -> Option<&str> {
         match &self.card {
-            DriveCard::New { .. } => None,
             DriveCard::OneComputer { name, .. } => Some(name.expose()),
+            _ => None,
         }
     }
 
@@ -459,15 +459,19 @@ impl Drive {
         }
     }
 
-    /// Lay out `doc`, which was built from [`Self::html`], with as much of the name in the title as
-    /// there is room for: all of it, or its start, "…" and its extension.
+    /// Lay out `doc`, which was built from [`Self::html`].
     pub(crate) fn lay_out(&self, doc: &mut BaseDocument, now: f64) {
+        Self::fit_title(self.name(), doc, now);
+    }
+
+    /// Lay out `doc` with as much of the name in the title as there is room for: all of it, or its
+    /// start, "…" and its extension.
+    pub(crate) fn fit_title(name: Option<&str>, doc: &mut BaseDocument, now: f64) {
         let find = |selector| doc.query_selector(selector).ok().flatten();
-        let (title, pencil) = (find(".title"), find(".title .pencil"));
-        let words = find(".title span").and_then(|span| doc.get_node(span)?.children.first());
-        let (Some(name), Some(title), Some(pencil), Some(&words)) =
-            (self.name(), title, pencil, words)
-        else {
+        let (title, span) = (find(".title"), find(".title span"));
+        let words = span.and_then(|span| doc.get_node(span)?.children.first());
+        let last = find(".title .pencil").or(span);
+        let (Some(name), Some(title), Some(last), Some(&words)) = (name, title, last, words) else {
             doc.resolve(now);
             return;
         };
@@ -476,7 +480,7 @@ impl Drive {
             doc.resolve(now);
             let layout = |id| doc.get_node(id).map(|node| *node.final_layout());
             layout(title)
-                .zip(layout(pencil))
+                .zip(layout(last))
                 .is_none_or(|(title, last)| last.location.x + last.size.width <= title.size.width)
         };
         let name = drawn_name(name, CopiesAsked::NAME_CHARS);
@@ -496,6 +500,18 @@ impl Drive {
         }
     }
 
+    /// One of the choices a card lists, by its number: what it is and what more is said of it, whether
+    /// it is chosen, and whether the keyboard is on it.
+    pub(crate) fn choice(n: usize, what: &str, more: &str, chosen: bool, at: bool) -> String {
+        format!(
+            "<div class=\"keeper{on}{ring}\" id=\"keeper-{n}\" role=\"radio\" \
+             aria-checked=\"{chosen}\"><div class=\"mark\"></div>\
+             <div><div>{what}</div>{more}</div></div>",
+            on = if chosen { " chosen" } else { "" },
+            ring = if at { " at" } else { "" },
+        )
+    }
+
     /// Who can keep a new drive, as the card lists them: nothing where the daemon named nobody.
     fn keepers(&self) -> String {
         let keepers = keepers_of(&self.card);
@@ -511,17 +527,7 @@ impl Drive {
                 ),
                 DriveKeeper::OnlyThisComputer => ("Only this computer", ""),
             };
-            format!(
-                "<div class=\"keeper{on}{ring}\" id=\"keeper-{n}\" role=\"radio\" \
-                 aria-checked=\"{chosen}\"><div class=\"mark\"></div>\
-                 <div><div>{who}</div>{more}</div></div>",
-                on = if chosen { " chosen" } else { "" },
-                ring = if self.form.focus() == Focus::Choice(n) {
-                    " at"
-                } else {
-                    ""
-                },
-            )
+            Self::choice(n, who, more, chosen, self.form.focus() == Focus::Choice(n))
         });
         format!(
             "<div class=\"keepers\" role=\"radiogroup\" aria-label=\"{WHICH_KEEPS_IT}\">\
@@ -615,13 +621,14 @@ impl Drive {
 fn refusal_of(card: &DriveCard) -> Option<DriveNameRefusal> {
     match card {
         DriveCard::New { refused, .. } | DriveCard::OneComputer { refused, .. } => *refused,
+        _ => None,
     }
 }
 
 fn keepers_of(card: &DriveCard) -> &[DriveKeeper] {
     match card {
         DriveCard::New { keepers, .. } => keepers,
-        DriveCard::OneComputer { .. } => &[],
+        _ => &[],
     }
 }
 
@@ -634,7 +641,7 @@ pub(crate) fn is_a_name(answer: &DriveCardAnswer) -> bool {
 }
 
 /// The field a name is typed in, on either card, and what is said under it.
-const NAME_STYLE: &str = "
+pub(crate) const NAME_STYLE: &str = "
 .lifted { box-shadow: var(--door-shadow); padding: var(--space-4); gap: var(--space-3); }
 .note, .settings { --color-text: var(--door-text); --color-text-secondary: var(--door-text-quiet);
   --color-text-tertiary: var(--door-text-quiet); }
@@ -706,7 +713,7 @@ fn size(bytes: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::field::Step;
     use crate::pick::Note;
@@ -740,18 +747,22 @@ mod tests {
         }
     }
 
-    fn lay_out(note: &mut Note, theme: Theme) {
+    pub(crate) fn lay_out(note: &mut Note, theme: Theme) {
         note.lay_out(SIZE, 1.0, theme, Contrast::Standard, 0.0);
     }
 
-    fn up(card: DriveCard) -> Note {
+    pub(crate) fn up(card: DriveCard) -> Note {
         let mut note = Note::drive(card);
         lay_out(&mut note, Theme::Light);
         note.seen(0.0);
         note
     }
 
-    fn with<T>(note: &Note, selector: &str, read: impl Fn(&blitz_dom::Node) -> T) -> Vec<T> {
+    pub(crate) fn with<T>(
+        note: &Note,
+        selector: &str,
+        read: impl Fn(&blitz_dom::Node) -> T,
+    ) -> Vec<T> {
         let doc = note.doc.as_ref().unwrap().inner();
         let found = doc.query_selector_all(selector).unwrap();
         found
@@ -760,19 +771,19 @@ mod tests {
             .collect()
     }
 
-    fn said(note: &Note, selector: &str) -> Vec<String> {
+    pub(crate) fn said(note: &Note, selector: &str) -> Vec<String> {
         with(note, selector, |node| node.text_content())
     }
 
     /// Left, top, right and bottom of what `selector` finds first.
-    fn rect(note: &Note, selector: &str) -> (f32, f32, f32, f32) {
+    pub(crate) fn rect(note: &Note, selector: &str) -> (f32, f32, f32, f32) {
         with(note, selector, |node| {
             let (at, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
             (at.x, at.y, at.x + size.width, at.y + size.height)
         })[0]
     }
 
-    fn click(note: &mut Note, selector: &str) {
+    pub(crate) fn click(note: &mut Note, selector: &str) {
         let (x0, y0, x1, y1) = rect(note, selector);
         let at = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         note.press(at, 9.0);
@@ -780,12 +791,12 @@ mod tests {
         lay_out(note, Theme::Light);
     }
 
-    fn key(note: &mut Note, key: PromptKey) {
+    pub(crate) fn key(note: &mut Note, key: PromptKey) {
         note.typed(&key, None, false, 9.0);
         lay_out(note, Theme::Light);
     }
 
-    fn text(note: &mut Note, text: &str) {
+    pub(crate) fn text(note: &mut Note, text: &str) {
         key(note, PromptKey::Text(text.into()));
     }
 

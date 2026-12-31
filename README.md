@@ -249,17 +249,18 @@ not given those either; on Windows it is. On Linux and macOS, any descriptor `ku
 started with beyond the standard three is marked then too, and closes in every program `kuid`
 starts.
 
-## The two cards about a drive
+## The cards about a drive
 
 When the daemon asks, `kuid` draws a card about a drive over the window that asked: one to make a
-drive on, or one that shows a drive only this computer has and renames it. The requests and answers
+drive on, one that shows a drive only this computer has and renames it, one that adds a drive a host
+keeps, or one that shows such a drive and ejects it. The requests and answers
 are `DriveCardRaise`, `DriveCardNow`, `DriveCardWithdraw` and `DriveCardAnswered` in `kotton-wire`.
 Each is a card as those above are: one at a time, over the window that asked and gone with it, with
-every key and every use of the pointer its own, the release of the key that ends it included. Neither
+every key and every use of the pointer its own, the release of the key that ends it included. None
 names an app. What is typed on one goes to the daemon and is in no log.
 
-"New drive" has a field for the name, with the keyboard, "Cancel" and "Make drive". The other card
-has the drive's name, "Done", a row that says there is one copy and opens to say what that means,
+"New drive" has a field for the name, with the keyboard, "Cancel" and "Make drive". The card of a
+drive only this computer has shows the drive's name, "Done", a row that says there is one copy and opens to say what that means,
 and a "Files and Trash" row with the size of the files in the drive, Trash included, which has no
 number until the daemon says one. A click on the name, or Enter on it, makes it a field. Enter, or a click elsewhere on the card,
 sends the name. Escape leaves it as it was, and closes the card where no name is being changed. A name
@@ -270,6 +271,18 @@ computer keeps it": "This computer's host", with "The only full copy is on this 
 "Only this computer". None is chosen beforehand, and "Make drive" does nothing until one is; Enter in
 the name goes to the list. Where the daemon names nobody there is no list.
 
+The card that adds a drive has its name, "Hosted by" and the host's name, "Keep all of it" and "Open
+when needed", and "Cancel" and "Add". Neither way is chosen beforehand, and "Add" does nothing until
+one is. After a recovery "Keep all of it" is chosen, a line asks "Last step. How should this
+computer hold \<drive>?", and "Cancel" is "Later". Where this computer still keeps something the host
+has not shown it holds, a line above the two ways says so.
+
+The card of a drive a host keeps has its name, "Done", its "Host" and whether that is reached now,
+whether all of it is on this computer or it opens when needed, how many copies there are, and "Eject
+from this computer" where the daemon says it can be ejected. Where something has not reached the
+host, that opens in place to say so, with the keyboard on "Cancel" and an "Eject" of its own, which
+acts once that has been shown for half a second. Escape there is "Cancel".
+
 Typing goes into a field at once, by an input method and by a paste too. Cancel, "Done" and Escape
 close the card at once. Everything else acts once the card has been shown for half a second. "Done"
 with a new name in the field sends the name first, and the card closes when the daemon says the new
@@ -279,7 +292,9 @@ name.
 |---|---|
 | `Named` | the person gave a name; the card stays up until the daemon withdraws it, or says why the name was refused, which is under the field |
 | `NamedFor` | the same, on a card that lists who can keep the drive: the name, and the one that was chosen |
-| `Closed` | "Cancel", "Done" or Escape |
+| `Add` | "Add", with the way that was chosen: `All` or `WhenNeeded`. The card is down |
+| `Eject` | "Eject". The card is down |
+| `Closed` | "Cancel", "Later", "Done" or Escape. The card is down |
 | `NotShown` | the window that asked is not there or is minimised, or went while the card was up; or another card or a file dialog is up |
 
 ## Build
