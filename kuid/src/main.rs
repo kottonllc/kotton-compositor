@@ -70,6 +70,8 @@ mod handed;
 #[cfg(feature = "kuid-desktop")]
 mod host_line;
 #[cfg(feature = "kuid-desktop")]
+mod hosted;
+#[cfg(feature = "kuid-desktop")]
 mod line_file;
 #[cfg(feature = "kuid-desktop")]
 mod mutation;
@@ -33029,6 +33031,42 @@ mod a_pick_in_the_app {
         assert_eq!((picks.note(), picks.told()), (None, None));
         picks.drive_card_is_now(2, NEW);
         assert_eq!((picks.note(), picks.told()), (None, None));
+    }
+
+    /// **Add, Eject and closing each take the card down**, with nothing more from the daemon.
+    #[test]
+    fn an_answer_about_a_drive_a_host_keeps_takes_the_card_down() {
+        use kotton_wire::kuid_ipc::DriveHolds;
+        let (name, kept_by) = (SecretText::new("Letters"), Some("Study".to_owned()));
+        let shared = DriveCard::Shared {
+            name: name.clone(),
+            kept_by: kept_by.clone(),
+            on_now: true,
+            holds: DriveHolds::All,
+            copies: 2,
+            can_eject: true,
+            unsent: false,
+        };
+        let add = DriveCard::Add {
+            name,
+            kept_by,
+            keeps_unsent: false,
+            after_recovery: true,
+        };
+        let mut picks = Picks::new();
+        for (card, press, answer) in [
+            (&add, ".choose", DriveCardAnswer::Add(DriveHolds::All)),
+            (&add, ".close", DriveCardAnswer::Closed),
+            (&shared, ".eject", DriveCardAnswer::Eject),
+            (&shared, ".close", DriveCardAnswer::Closed),
+        ] {
+            picks.has_a_drive_card(1, card.clone());
+            picks.clicks(press);
+            assert_eq!((picks.told(), picks.note()), (Some((1, answer)), None));
+            picks.has_a_drive_card(2, card.clone());
+            picks.strikes(KeyCode::Escape);
+            assert_eq!((picks.told(), picks.note()), (closed(2), None));
+        }
     }
 
     #[test]
