@@ -232,8 +232,6 @@ impl Hosted {
             }
         };
         let shown = |name: &str| escaped(&drawn_name(name, CopiesAsked::NAME_CHARS));
-        let kept_by =
-            |host: &Option<String>| host.as_ref().map(|h| format!("Kept by {}", shown(h)));
         let not_there_yet = |name: &str| {
             format!(
                 "<div class=\"unsent\">Some changes in {name} haven't reached your host yet. This \
@@ -248,9 +246,12 @@ impl Hosted {
                 after_recovery,
             } => {
                 let name = shown(name.expose());
-                let host = kept_by(host).map(|host| format!("<div class=\"kept\">{host}</div>"));
+                let host = host.as_ref().map(|host| {
+                    let host = shown(host);
+                    format!("<div class=\"kept\">Hosted by {host}</div>")
+                });
                 let asks = after_recovery.then(|| {
-                    format!("<div>Your files are back. How should this computer hold {name}?</div>")
+                    format!("<div>Last step. How should this computer hold {name}?</div>")
                 });
                 let ways = HOLDS.iter().enumerate().map(|(n, (holds, says))| {
                     let at = self.form.focus() == Focus::Choice(n);
@@ -260,10 +261,10 @@ impl Hosted {
                 let body = format!(
                     "<div class=\"note lifted{cancel}{choose}\" role=\"dialog\" \
                      aria-label=\"{name}\">\
-                     <div><div class=\"heading\">{name}</div>{host}</div>{asks}\
+                     <div><div class=\"heading\">{name}</div>{host}</div>{unsent}{asks}\
                      <div class=\"keepers\" role=\"radiogroup\" aria-label=\"{name}\">{ways}</div>\
-                     {unsent}<div class=\"acts\">\
-                     <div class=\"act cancel close\" role=\"button\">Cancel</div>\
+                     <div class=\"acts\">\
+                     <div class=\"act cancel close\" role=\"button\">{leaves}</div>\
                      <div class=\"act choose{off}\" role=\"button\" aria-disabled=\"{shut}\">Add</div>\
                      </div></div>",
                     cancel = ring(Focus::Decline, " on-cancel"),
@@ -276,6 +277,7 @@ impl Hosted {
                     } else {
                         String::new()
                     },
+                    leaves = if *after_recovery { "Later" } else { "Cancel" },
                     off = if shut { " shut" } else { "" },
                 );
                 page(theme, contrast, &[CARD_STYLE, NAME_STYLE], &body)
@@ -295,13 +297,8 @@ impl Hosted {
                 } else {
                     ("", "Not reachable now")
                 };
-                let reached = format!("<div class=\"dot{awake}\"></div>{reached}");
-                let host = match kept_by(host) {
-                    Some(host) => format!(
-                        "<div class=\"what\">{host}</div><div class=\"value reach\">{reached}</div>"
-                    ),
-                    None => format!("<div class=\"reach\">{reached}</div>"),
-                };
+                let host = host.as_ref().map(|host| format!("{} · ", shown(host)));
+                let host = host.unwrap_or_default();
                 let held = match holds {
                     DriveHolds::All => "All of it is on this computer",
                     DriveHolds::WhenNeeded => "Opens when needed",
@@ -317,7 +314,7 @@ impl Hosted {
                     (false, _) => String::new(),
                     (true, false) => format!(
                         "<div class=\"box\"><div class=\"row eject\" role=\"button\">\
-                         <div class=\"line-of{}\"><div class=\"what\">Eject</div></div></div></div>",
+                         <div class=\"line-of{}\"><div class=\"what\">Eject from this computer</div></div></div></div>",
                         ring(Focus::Decline, " ring")
                     ),
                     (true, true) => format!(
@@ -334,7 +331,9 @@ impl Hosted {
                     "<div class=\"settings\" role=\"dialog\" aria-label=\"{name}\">\
                      <div class=\"top\"><div class=\"title\"><span>{name}</span></div>\
                      <div class=\"done close{done}\" role=\"button\">Done</div></div>\
-                     <div class=\"box\"><div class=\"row\"><div class=\"line-of\">{host}</div></div>\
+                     <div class=\"box\"><div class=\"row\"><div class=\"line-of\"><div>Host</div>\
+                     <div class=\"value reach\"><div class=\"dot{awake}\"></div>\
+                     <div class=\"host\">{host}{reached}</div></div></div></div>\
                      <div class=\"row\">{held}</div><div class=\"row\">{copies}</div></div>\
                      {eject}</div>",
                     done = ring(Focus::Act, " ring"),
@@ -349,12 +348,13 @@ impl Hosted {
 
 /// Whether the host is reached, and the row that ejects.
 const HOSTED_STYLE: &str = "
-.what { overflow-wrap: anywhere; }
-.reach { flex: none; display: flex; align-items: center; gap: var(--space-2); }
-.dot { box-sizing: border-box; width: var(--space-2); height: var(--space-2);
+/* The host's name wraps where it is long. */
+.reach { flex: 1; min-width: 0; justify-content: flex-end; display: flex; align-items: center; gap: var(--space-2); }
+.host { min-width: 0; overflow-wrap: anywhere; }
+.dot { flex: none; box-sizing: border-box; width: var(--space-2); height: var(--space-2);
   border: 1.5px solid var(--door-text-quiet); border-radius: var(--radius-full); }
 .awake { border-color: var(--door-primary); background: var(--door-primary); }
-.eject { color: var(--door-primary); font-weight: var(--weight-semibold); }
+.eject { text-align: center; color: var(--door-primary); font-weight: var(--weight-semibold); }
 .row .acts { margin-top: var(--space-3); }
 ";
 
@@ -417,7 +417,7 @@ mod tests {
             let mut note = up(add(false, false));
             assert_eq!(
                 all(&note),
-                "LettersKept by StudyKeep all of itOpen when neededCancelAdd"
+                "LettersHosted by StudyKeep all of itOpen when neededCancelAdd"
             );
             assert!(!note.takes_text());
             assert_eq!((count(&note, ".chosen"), count(&note, ".shut")), (0, 1));
@@ -462,8 +462,8 @@ mod tests {
         let mut note = up(add(false, true));
         assert_eq!(
             all(&note),
-            "LettersKept by StudyYour files are back. How should this computer hold Letters?\
-             Keep all of itOpen when neededCancelAdd"
+            "LettersHosted by StudyLast step. How should this computer hold Letters?\
+             Keep all of itOpen when neededLaterAdd"
         );
         assert_eq!(said(&note, ".chosen"), ["Keep all of it"]);
         click(&mut note, ".choose");
@@ -474,7 +474,8 @@ mod tests {
     fn what_is_kept_unsent_is_said_on_the_card_that_adds() {
         let note = up(add(true, false));
         assert_eq!(said(&note, ".unsent"), [UNSENT]);
-        assert!(rect(&note, ".unsent").3 <= rect(&note, ".acts").1);
+        assert!(rect(&note, ".kept").3 <= rect(&note, ".unsent").1);
+        assert!(rect(&note, ".unsent").3 <= rect(&note, ".keepers").1);
     }
 
     /// A host this computer has no name for is not named, and neither card has a line for it.
@@ -488,7 +489,8 @@ mod tests {
         }
         let says = "LettersKeep all of itOpen when neededCancelAdd";
         assert_eq!(all(&up(adds)), says);
-        let says = "LettersDoneOn nowAll of it is on this computer2 copiesEject";
+        let says =
+            "LettersDoneHostOn nowAll of it is on this computer2 copiesEject from this computer";
         assert_eq!(all(&up(shows)), says);
     }
 
@@ -497,7 +499,7 @@ mod tests {
         let says = |card| all(&up(card));
         assert_eq!(
             says(shared(true, true, true)),
-            "LettersDoneKept by StudyOn nowAll of it is on this computer2 copiesEject",
+            "LettersDoneHostStudy · On nowAll of it is on this computer2 copiesEject from this computer",
             "what is unsent is said when Eject is pressed"
         );
         let mut away = shared(false, true, false);
@@ -506,7 +508,7 @@ mod tests {
         }
         assert_eq!(
             says(away),
-            "LettersDoneKept by StudyNot reachable nowOpens when needed1 copyEject"
+            "LettersDoneHostStudy · Not reachable nowOpens when needed1 copyEject from this computer"
         );
         // The computer whose host keeps it.
         let mut here = shared(true, false, false);
@@ -515,7 +517,7 @@ mod tests {
         }
         assert_eq!(
             says(here),
-            "LettersDoneKept by StudyOn nowAll of it is on this computer1 copy, on this computer"
+            "LettersDoneHostStudy · On nowAll of it is on this computer1 copy, on this computer"
         );
     }
 
@@ -639,7 +641,7 @@ mod tests {
         let mut note = up(shared(true, true, false));
         note.drive_is_now(shared(false, false, false));
         lay_out(&mut note, Theme::Light);
-        assert_eq!(said(&note, ".value"), ["Not reachable now"]);
+        assert_eq!(said(&note, ".value"), ["Study · Not reachable now"]);
         assert_eq!(count(&note, ".eject"), 0);
     }
 
@@ -663,7 +665,7 @@ mod tests {
             }
             assert_eq!(count(&note, "b"), 0);
             let on = rect(&note, "[role=dialog]");
-            for inside in [".title", ".heading", ".what", ".value", ".unsent", ".acts"] {
+            for inside in [".title", ".heading", ".host", ".value", ".unsent", ".acts"] {
                 for (x0, x1) in with(&note, inside, |node| {
                     let x = node.absolute_position(0.0, 0.0).x;
                     (x, x + node.final_layout().size.width)

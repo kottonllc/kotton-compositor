@@ -271,16 +271,17 @@ computer keeps it": "This computer's host", with "The only full copy is on this 
 "Only this computer". None is chosen beforehand, and "Make drive" does nothing until one is; Enter in
 the name goes to the list. Where the daemon names nobody there is no list.
 
-The card that adds a drive has its name, who keeps it, "Keep all of it" and "Open when needed", and
-"Cancel" and "Add". Neither way is chosen beforehand, and "Add" does nothing until one is. After a
-recovery "Keep all of it" is chosen, and a line says that the person's files are back. Where this
-computer still keeps something the host has not shown it holds, a line says so.
+The card that adds a drive has its name, "Hosted by" and the host's name, "Keep all of it" and "Open
+when needed", and "Cancel" and "Add". Neither way is chosen beforehand, and "Add" does nothing until
+one is. After a recovery "Keep all of it" is chosen, a line asks "Last step. How should this
+computer hold \<drive>?", and "Cancel" is "Later". Where this computer still keeps something the host
+has not shown it holds, a line above the two ways says so.
 
-The card of a drive a host keeps has its name, "Done", who keeps it and whether that host is reached
-now, whether all of it is on this computer or it opens when needed, how many copies there are, and
-"Eject" where the daemon says it can be ejected. Where something has not reached the host, "Eject"
-opens in place to say so, with the keyboard on "Cancel" and an "Eject" of its own, which acts once
-that has been shown for half a second. Escape there is "Cancel".
+The card of a drive a host keeps has its name, "Done", its "Host" and whether that is reached now,
+whether all of it is on this computer or it opens when needed, how many copies there are, and "Eject
+from this computer" where the daemon says it can be ejected. Where something has not reached the
+host, that opens in place to say so, with the keyboard on "Cancel" and an "Eject" of its own, which
+acts once that has been shown for half a second. Escape there is "Cancel".
 
 Typing goes into a field at once, by an input method and by a paste too. Cancel, "Done" and Escape
 close the card at once. Everything else acts once the card has been shown for half a second. "Done"
@@ -293,7 +294,7 @@ name.
 | `NamedFor` | the same, on a card that lists who can keep the drive: the name, and the one that was chosen |
 | `Add` | "Add", with the way that was chosen: `All` or `WhenNeeded`. The card is down |
 | `Eject` | "Eject". The card is down |
-| `Closed` | "Cancel", "Done" or Escape. The card is down |
+| `Closed` | "Cancel", "Later", "Done" or Escape. The card is down |
 | `NotShown` | the window that asked is not there or is minimised, or went while the card was up; or another card or a file dialog is up |
 
 ## Build
