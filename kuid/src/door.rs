@@ -13,8 +13,8 @@
 use std::borrow::Cow;
 
 use kotton_wire::{
-    Doing, HostStop, Looked, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop,
-    UnlockRefusal, WelcomeRefusal, WhyPassphrase, WordsRefusal,
+    Doing, FoundHost, HostStop, Looked, PassphraseRefusal, PlatformPrompt, PromptAnswer,
+    RecoverStop, UnlockRefusal, WelcomeRefusal, WhyPassphrase, WordsRefusal,
 };
 
 use crate::field::{
@@ -79,6 +79,13 @@ pub(crate) fn is_declined(prompt: &PlatformPrompt) -> bool {
     matches!(prompt, PlatformPrompt::HomeNetwork)
 }
 
+/// The hosts in the order their rows are drawn: the newest, then the others as they were given.
+fn newest_first(hosts: &[FoundHost]) -> Vec<&FoundHost> {
+    let mut rows: Vec<_> = hosts.iter().collect();
+    rows.sort_by_key(|host| !host.newest);
+    rows
+}
+
 /// What `prompt` lists, each of which answers it by itself: what it is, and what more is said of it.
 /// `None` where it has a button that acts instead.
 fn choices(prompt: &PlatformPrompt) -> Option<Vec<(&str, &'static str)>> {
@@ -88,8 +95,8 @@ fn choices(prompt: &PlatformPrompt) -> Option<Vec<(&str, &'static str)>> {
             ("I\u{2019}m somewhere else", ""),
         ]),
         PlatformPrompt::WhichHost { hosts } => Some(
-            hosts
-                .iter()
+            newest_first(hosts)
+                .into_iter()
                 .map(|host| (host.address.as_str(), if host.newest { LATEST } else { "" }))
                 .collect(),
         ),
@@ -191,9 +198,9 @@ pub(crate) fn answer(prompt: &PlatformPrompt, form: &Form, said: Said) -> Option
         | (PlatformPrompt::HostReady { .. }, Said::Escape) => Some(PromptAnswer::Seen),
         (PlatformPrompt::HostWhere, Said::Choice(0)) => Some(PromptAnswer::AtHome),
         (PlatformPrompt::HostWhere, Said::Choice(1)) => Some(PromptAnswer::Elsewhere),
-        (PlatformPrompt::WhichHost { hosts }, Said::Choice(n)) => {
-            hosts.get(n).map(|host| PromptAnswer::Host(host.number))
-        }
+        (PlatformPrompt::WhichHost { hosts }, Said::Choice(n)) => newest_first(hosts)
+            .get(n)
+            .map(|host| PromptAnswer::Host(host.number)),
         (PlatformPrompt::HostWhere | PlatformPrompt::WhichHost { .. }, Said::Escape) => {
             Some(PromptAnswer::Back)
         }
@@ -359,7 +366,7 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
             },
             ..plain("Your recovery words", &[], "Continue")
         },
-        PlatformPrompt::HostWhere => plain("Your host", &[], ""),
+        PlatformPrompt::HostWhere => plain("Where are you?", &[], ""),
         PlatformPrompt::HostLine { looked, .. } => {
             let why = looked.map(|looked| match looked {
                 Looked::NothingAnswered => "No host answered on this network.",
@@ -701,7 +708,7 @@ mod tests {
     use crate::host_line::tests::{host, others};
     use crate::{ime_requests, PromptIme, PromptLayer};
     use kotton_wire::ipc::SecretText;
-    use kotton_wire::{FoundHost, LineRefusal};
+    use kotton_wire::LineRefusal;
 
     /// Made up, and no identity's.
     const WORDS: &str = "amber basket candle dolphin ember forest garden harbor island jacket \
@@ -1138,7 +1145,7 @@ mod tests {
             ),
             (
                 which(2),
-                vec!["192.168.100.231:57710", "192.168.100.232:57710", "Back"],
+                vec!["192.168.100.232:57710", "192.168.100.231:57710", "Back"],
             ),
         ] {
             let page = read(&page(&prompt));
@@ -1163,7 +1170,7 @@ mod tests {
     #[test]
     fn enter_presses_neither_place() {
         let places = [PromptAnswer::AtHome, PromptAnswer::Elsewhere];
-        let hosts = [PromptAnswer::Host(3), PromptAnswer::Host(4)];
+        let hosts = [PromptAnswer::Host(4), PromptAnswer::Host(3)];
         for (prompt, answers) in [(PlatformPrompt::HostWhere, places), (which(2), hosts)] {
             let mut p = laid_out(prompt.clone(), SIZE);
             for key in [PromptKey::Enter, text(" ")] {
@@ -1178,6 +1185,25 @@ mod tests {
                 assert_eq!(p.form.focus(), Focus::Choice(n));
                 assert_eq!(p.key(PromptKey::Enter), Some(Some(answer)));
             }
+        }
+    }
+
+    /// The newest is the first row, the others stay in the order given, and each row answers with its
+    /// own host's number.
+    #[test]
+    fn the_newest_host_is_first_and_answers_its_own_number() {
+        let prompt = which(4);
+        let page = page(&prompt);
+        let rows = [232, 231, 233, 234].map(|n| format!("192.168.100.{n}:57710"));
+        assert_eq!(buttons(&page)[..4], rows);
+        let mut p = laid_out(prompt, SIZE);
+        let mut above = 0.0;
+        for (n, number) in [4, 3, 5, 6].into_iter().enumerate() {
+            let (x0, y0, x1, y1) = rect(&p, &format!("#{PROMPT_CHOICE_ID}{n}"));
+            assert!(y0 > above);
+            above = y0;
+            let pressed = p.press((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0);
+            assert_eq!(pressed, Some(Some(PromptAnswer::Host(number))));
         }
     }
 
