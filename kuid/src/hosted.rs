@@ -286,16 +286,17 @@ impl Hosted {
                 name,
                 kept_by: host,
                 on_now,
+                hold_off,
                 holds,
                 copies,
                 can_eject,
                 ..
             } => {
                 let name = shown(name.expose());
-                let (awake, reached) = if *on_now {
-                    (" awake", "On now")
-                } else {
-                    ("", "Not reachable now")
+                let (awake, reached) = match (on_now, hold_off) {
+                    (true, _) => (" awake", "On now"),
+                    (false, true) => ("", "Connection off on this computer"),
+                    (false, false) => ("", "Not reachable now"),
                 };
                 let host = host.as_ref().map(|host| format!("{} · ", shown(host)));
                 let host = host.unwrap_or_default();
@@ -382,6 +383,7 @@ mod tests {
             name: SecretText::new("Letters"),
             kept_by: Some("Study".into()),
             on_now,
+            hold_off: false,
             holds: DriveHolds::All,
             copies: 2,
             can_eject,
@@ -510,6 +512,17 @@ mod tests {
             says(away),
             "LettersDoneHostStudy · Not reachable nowOpens when needed1 copyEject from this computer"
         );
+        let mut off = shared(false, true, false);
+        if let DriveCard::Shared { hold_off, .. } = &mut off {
+            *hold_off = true;
+        }
+        let off = up(off);
+        assert_eq!(
+            all(&off),
+            "LettersDoneHostStudy · Connection off on this computerAll of it is on this computer\
+             2 copiesEject from this computer"
+        );
+        assert_eq!((count(&off, ".dot"), count(&off, ".awake")), (1, 0));
         // The computer whose host keeps it.
         let mut here = shared(true, false, false);
         if let DriveCard::Shared { copies, .. } = &mut here {

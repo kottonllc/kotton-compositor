@@ -277,9 +277,10 @@ one is. After a recovery "Keep all of it" is chosen, a line asks "Last step. How
 computer hold \<drive>?", and "Cancel" is "Later". Where this computer still keeps something the host
 has not shown it holds, a line above the two ways says so.
 
-The card of a drive a host keeps has its name, "Done", its "Host" and whether that is reached now,
-whether all of it is on this computer or it opens when needed, how many copies there are, and "Eject
-from this computer" where the daemon says it can be ejected. Where something has not reached the
+The card of a drive a host keeps has its name, "Done", its "Host" and whether that is reached now or
+the connection to it is off on this computer, whether all of it is on this computer or it opens when
+needed, how many copies there are, and "Eject from this computer" where the daemon says it can be
+ejected. Where something has not reached the
 host, that opens in place to say so, with the keyboard on "Cancel" and an "Eject" of its own, which
 acts once that has been shown for half a second. Escape there is "Cancel".
 
