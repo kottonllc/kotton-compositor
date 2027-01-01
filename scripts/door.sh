@@ -87,6 +87,17 @@ recover() {
     echo "{\"RecoverWords\":{\"words\":\"$1\",\"refused\":$2}}"
 }
 
+# found <number> <newest>: a host found on the home network.
+found() {
+    echo "{\"number\":$1,\"address\":\"192.168.4.$((30 + $1)):7710\",\"newest\":$2}"
+}
+which="{\"WhichHost\":{\"hosts\":[$(found 1 false),$(found 2 true)]}}"
+most="$(found 1 false),$(found 2 true)"
+for n in $(seq 3 16); do
+    most="$most,$(found "$n" false)"
+done
+most="{\"WhichHost\":{\"hosts\":[$most]}}"
+
 for theme in light dark; do
     picture 01-welcome "$theme" '{"Welcome":{"refused":null}}'
     picture 03-unlock "$theme" '{"Unlock":{"name":"Sam","refused":null}}'
@@ -96,6 +107,13 @@ for theme in light dark; do
     picture 11-wrong-words "$theme" \
         "$(recover "${words/harbor/harbour}" '{"NotAWord":{"number":8}}')"
     picture 11-words-do-not-fit "$theme" "$(recover "$words" '"DoNotFit"')"
+    picture host-where "$theme" '"HostWhere"'
+    picture looking "$theme" '{"Working":{"doing":"LookingForYourHost"}}'
+    picture host-line-nothing-answered "$theme" \
+        '{"HostLine":{"refused":null,"looked":"NothingAnswered"}}'
+    picture host-line-cannot-ask "$theme" '{"HostLine":{"refused":null,"looked":"CannotAsk"}}'
+    picture which-host "$theme" "$which"
+    picture which-host-most "$theme" "$most"
     picture 07-host "$theme" '{"HostLine":{"refused":null}}' "${typing[@]:0:${#typing[@]}-1}"
     picture 07-host-empty "$theme" '{"HostLine":{"refused":null}}'
     picture 07-host-whole "$theme" '{"HostLine":{"refused":null}}' "${typing[@]}"

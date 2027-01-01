@@ -61,6 +61,8 @@ const FIELD_ID: &str = "prompt-field-";
 const LINE_ID: &str = "prompt-line-";
 /// A masked field's control to show what was typed is this and its number.
 const SHOW_ID: &str = "prompt-show-";
+/// One of the choices a card of the front door lists is this and its number.
+pub(crate) const PROMPT_CHOICE_ID: &str = "prompt-choice-";
 /// The control beside a host's line, by the field's number.
 const ASIDE_ID: &str = "prompt-aside-";
 
@@ -725,6 +727,8 @@ pub(crate) struct Form {
     focus: Focus,
     /// Whether there is a button that declines beside the one that acts.
     declines: bool,
+    /// Whether there is a button that acts. Where there is none a choice is the answer.
+    acts: bool,
     /// Whether there is a text button under it.
     way: bool,
     /// The fields are the recovery words.
@@ -749,6 +753,7 @@ impl Form {
             fields,
             choices: 0,
             declines: true,
+            acts: true,
             way: false,
             words: None,
             shown: None,
@@ -762,6 +767,15 @@ impl Form {
         Self {
             declines: false,
             ..self
+        }
+    }
+
+    /// No field, this many choices, each of which answers by itself, and the button that declines.
+    pub(crate) fn of_choices(choices: usize) -> Self {
+        Self {
+            choices,
+            acts: false,
+            ..Self::new(Vec::new())
         }
     }
 
@@ -896,7 +910,7 @@ impl Form {
             .flat_map(stops)
             .chain((0..self.choices).map(Focus::Choice))
             .chain(self.declines.then_some(Focus::Decline))
-            .chain([Focus::Act])
+            .chain(self.acts.then_some(Focus::Act))
             .chain(self.way.then_some(Focus::Way))
             .collect();
         let at = order.iter().position(|f| *f == self.focus);
@@ -990,6 +1004,13 @@ impl Form {
                 return self.act();
             } else if id == PROMPT_WAY_ID {
                 return Said::Way;
+            } else if let Some(n) = id
+                .strip_prefix(PROMPT_CHOICE_ID)
+                .and_then(|n| n.parse().ok())
+                .filter(|n| *n < self.choices)
+            {
+                self.cancel_composing();
+                return Said::Choice(n);
             } else if let Some(n) = number(ASIDE_ID) {
                 return self.aside(n);
             } else if let Some(n) = number(SHOW_ID) {

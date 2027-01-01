@@ -34251,7 +34251,10 @@ mod prompt_in_the_app {
             programs: Box::new(outside::Computer),
             runtime: runtime.handle().clone(),
         });
-        let ask = || PlatformPrompt::HostLine { refused: None };
+        let ask = || PlatformPrompt::HostLine {
+            refused: None,
+            looked: None,
+        };
         desk.raise(5, ask());
         desk.typed(&[KeyCode::Tab, KeyCode::Enter, KeyCode::Enter]);
         let read = queued(&desk);
@@ -34295,7 +34298,13 @@ mod prompt_in_the_app {
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
         let mut desk = Desk::new();
         desk.app.picker.runtime = runtime.handle().clone();
-        desk.raise(5, PlatformPrompt::HostLine { refused: None });
+        desk.raise(
+            5,
+            PlatformPrompt::HostLine {
+                refused: None,
+                looked: None,
+            },
+        );
         desk.typed(&[KeyCode::Tab, KeyCode::Enter]);
         let ended = queued(&desk);
         desk.app.handle_kuid_event(ended, &desk.events);

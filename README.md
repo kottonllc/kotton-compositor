@@ -110,7 +110,9 @@ asked there on a plain ground of `kuid`'s own. The app windows the desk left are
 | The recovery offer | what the words are for, that they work with a host that keeps a sealed copy, and that they are shown once and can be made later | "Show them now" or "Later" |
 | The recovery words | the words, numbered | "I have written them down" |
 | Your recovery words | the twenty-four words, typed in numbered tiles or pasted, and how many are in | "Continue", once all are in, or "Back" |
-| Your host | "Your host's address": the line of the host that keeps a sealed copy, typed, pasted or from a file | "Continue", once the line is whole, or "Back" |
+| Where are you? | "I'm at home" and "I'm somewhere else", neither chosen | a press on one, or "Back" |
+| Your host | "Your host's address", and above it why, where this computer's network was asked for a host and none answered, or could not be asked: the line of the host that keeps a sealed copy, typed, pasted or from a file | "Continue", once the line is whole, or "Back" |
+| Which host | each host that was found at home, by its address, and first the one that has the latest changes, none chosen | a press on one, or "Back" |
 | A new passphrase | a passphrase twice, for this computer | "Get it back", once the two are the same, or "Back" |
 | Getting your identity back | what Kotton is doing, and a track that moves, or is still where less motion is asked for | nothing: the daemon takes it down |
 | Why it stopped | that the host did not answer, keeps no copy for these words or needs an update, or that Kotton could not finish | "Try again" or "Check the line"; where there is no copy, "Check the words" or "Try another host" |
@@ -123,7 +125,8 @@ asked there on a plain ground of `kuid`'s own. The app windows the desk left are
 
 A question that is asked again says why. After a wrong passphrase the card says how
 many tries are left before a wait, or how long the wait is. Escape answers none of these but the three
-about a host on this computer. A passphrase
+about a host on this computer, and the two that ask where a host is and which it is, where it goes
+back. Enter presses nothing on those two until Tab is on a button. A passphrase
 is drawn as dots and is typed with no input method. The words are in no log line, and `kuid` lets
 go of them when they are answered.
 
