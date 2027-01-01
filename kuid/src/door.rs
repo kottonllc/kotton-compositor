@@ -6,19 +6,20 @@
 //! has, the answer it takes, and the card it is drawn on. The dim behind it, the keys and the
 //! presses are the prompt layer's, as for any prompt (`main.rs`).
 //!
-//! A person answers one with its buttons, and Escape does nothing at the front door. It takes down a
-//! card about a host on this computer.
+//! A person answers one with its buttons, and Escape does nothing at the front door, but go back from
+//! the two that ask where a host is and which it is. It takes down a card about a host on this
+//! computer.
 
 use std::borrow::Cow;
 
 use kotton_wire::{
-    Doing, HostStop, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal,
-    WelcomeRefusal, WhyPassphrase, WordsRefusal,
+    Doing, HostStop, Looked, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop,
+    UnlockRefusal, WelcomeRefusal, WhyPassphrase, WordsRefusal,
 };
 
 use crate::field::{
-    Field, Focus, Form, Said, Wrong, FIELD_MAX, FIELD_STYLE, PROMPT_ACT_ID, PROMPT_DECLINE_ID,
-    PROMPT_WAY_ID, WORDS,
+    Field, Focus, Form, Said, Wrong, FIELD_MAX, FIELD_STYLE, PROMPT_ACT_ID, PROMPT_CHOICE_ID,
+    PROMPT_DECLINE_ID, PROMPT_WAY_ID, WORDS,
 };
 use crate::host_line::{rest, Refused};
 use crate::{escaped, Contrast, Motion, Theme, TOKENS_CSS};
@@ -34,6 +35,13 @@ const NEW_AGAIN: usize = 1;
 
 /// What a host's line is labelled, where it is asked for and where it is shown.
 const HOST_ADDRESS: &str = "Your host\u{2019}s address";
+
+/// What is said of the host that has more of the person's log than every other that was found.
+const LATEST: &str = "Has your latest changes";
+
+/// The most hosts whose rows are as high as a button. More are in lower ones, so that as many as the
+/// daemon finds are inside the smallest window.
+const ROOMY: usize = 8;
 
 /// What is said on Windows while a host is set up, since Windows may ask whether it may be reached.
 const FIREWALL: &str = if cfg!(windows) {
@@ -51,7 +59,9 @@ pub(crate) fn asks(prompt: &PlatformPrompt) -> bool {
         | PlatformPrompt::RecoveryWords { .. }
         | PlatformPrompt::NoDesk
         | PlatformPrompt::RecoverWords { .. }
+        | PlatformPrompt::HostWhere
         | PlatformPrompt::HostLine { .. }
+        | PlatformPrompt::WhichHost { .. }
         | PlatformPrompt::NewPassphrase { .. }
         | PlatformPrompt::Working { .. }
         | PlatformPrompt::RecoverStopped { .. }
@@ -69,8 +79,29 @@ pub(crate) fn is_declined(prompt: &PlatformPrompt) -> bool {
     matches!(prompt, PlatformPrompt::HomeNetwork)
 }
 
+/// What `prompt` lists, each of which answers it by itself: what it is, and what more is said of it.
+/// `None` where it has a button that acts instead.
+fn choices(prompt: &PlatformPrompt) -> Option<Vec<(&str, &'static str)>> {
+    match prompt {
+        PlatformPrompt::HostWhere => Some(vec![
+            ("I\u{2019}m at home", ""),
+            ("I\u{2019}m somewhere else", ""),
+        ]),
+        PlatformPrompt::WhichHost { hosts } => Some(
+            hosts
+                .iter()
+                .map(|host| (host.address.as_str(), if host.newest { LATEST } else { "" }))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 /// The fields and the buttons `prompt` has.
 pub(crate) fn form(prompt: &PlatformPrompt) -> Form {
+    if let Some(choices) = choices(prompt) {
+        return Form::of_choices(choices.len());
+    }
     match prompt {
         PlatformPrompt::Welcome { .. } => Form::new(vec![
             Field::plain("Your name", "", FIELD_MAX),
@@ -83,7 +114,7 @@ pub(crate) fn form(prompt: &PlatformPrompt) -> Form {
             .only_acts()
             .with_a_way(),
         PlatformPrompt::RecoverWords { words, refused } => Form::words(words, *refused),
-        PlatformPrompt::HostLine { refused } => Form::new(vec![Field::host_line(
+        PlatformPrompt::HostLine { refused, .. } => Form::new(vec![Field::host_line(
             HOST_ADDRESS,
             refused.map(Refused::Line),
         )]),
@@ -114,7 +145,9 @@ fn ready(prompt: &PlatformPrompt, form: &Form) -> bool {
         PlatformPrompt::NewPassphrase { .. } => {
             !typed(form, NEW).is_empty() && typed(form, NEW) == typed(form, NEW_AGAIN)
         }
-        PlatformPrompt::Working { .. } => false,
+        PlatformPrompt::Working { .. }
+        | PlatformPrompt::HostWhere
+        | PlatformPrompt::WhichHost { .. } => false,
         _ => true,
     }
 }
@@ -124,7 +157,9 @@ fn beside(prompt: &PlatformPrompt) -> Option<&'static str> {
     Some(match prompt {
         PlatformPrompt::RecoveryOffer => "Later",
         PlatformPrompt::RecoverWords { .. }
+        | PlatformPrompt::HostWhere
         | PlatformPrompt::HostLine { .. }
+        | PlatformPrompt::WhichHost { .. }
         | PlatformPrompt::NewPassphrase { .. } => "Back",
         PlatformPrompt::RecoverStopped {
             why: RecoverStop::NothingForTheseWords,
@@ -154,6 +189,14 @@ pub(crate) fn answer(prompt: &PlatformPrompt, form: &Form, said: Said) -> Option
         (PlatformPrompt::HomeNetwork, Said::Decline) => Some(PromptAnswer::No),
         (PlatformPrompt::HostStopped { .. }, Said::Decline | Said::Escape)
         | (PlatformPrompt::HostReady { .. }, Said::Escape) => Some(PromptAnswer::Seen),
+        (PlatformPrompt::HostWhere, Said::Choice(0)) => Some(PromptAnswer::AtHome),
+        (PlatformPrompt::HostWhere, Said::Choice(1)) => Some(PromptAnswer::Elsewhere),
+        (PlatformPrompt::WhichHost { hosts }, Said::Choice(n)) => {
+            hosts.get(n).map(|host| PromptAnswer::Host(host.number))
+        }
+        (PlatformPrompt::HostWhere | PlatformPrompt::WhichHost { .. }, Said::Escape) => {
+            Some(PromptAnswer::Back)
+        }
         (_, Said::Decline) if beside(prompt).is_some() => Some(PromptAnswer::Back),
         (_, Said::Way) if way(prompt).is_some() => Some(PromptAnswer::AnotherWay),
         (_, Said::Act) if ready(prompt, form) => match prompt {
@@ -258,6 +301,7 @@ struct Card {
     note: Cow<'static, str>,
     /// Drawn between the text and the buttons. What is zeroed of it is said where it is built.
     words: String,
+    /// Empty where no button acts.
     act: &'static str,
 }
 
@@ -315,7 +359,15 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
             },
             ..plain("Your recovery words", &[], "Continue")
         },
-        PlatformPrompt::HostLine { .. } => plain("Your host", &[], "Continue"),
+        PlatformPrompt::HostWhere => plain("Your host", &[], ""),
+        PlatformPrompt::HostLine { looked, .. } => {
+            let why = looked.map(|looked| match looked {
+                Looked::NothingAnswered => "No host answered on this network.",
+                Looked::CannotAsk => "This computer can\u{2019}t look on this network.",
+            });
+            plain("Your host", why.as_slice(), "Continue")
+        }
+        PlatformPrompt::WhichHost { .. } => plain("Which host", &[], ""),
         PlatformPrompt::NewPassphrase { why_asked, .. } => match why_asked {
             WhyPassphrase::GetItBack => Card {
                 note: unless_they_differ(
@@ -330,6 +382,7 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
             let back = "Getting your identity back";
             let (title, note) = match doing {
                 Doing::AskingYourHost => (back, "Asking your host"),
+                Doing::LookingForYourHost => (back, "Looking for your host"),
                 Doing::BringingThingsBack => (back, "Bringing your things back"),
                 Doing::SettingUpYourHost => ("Setting up your host\u{2026}", FIREWALL),
             };
@@ -505,14 +558,38 @@ pub(crate) fn html(
         PlatformPrompt::HostLine { .. } => typed(form, 0).is_empty(),
         _ => !ready(prompt, form),
     };
+    let choices = choices(prompt);
     let later = beside(prompt).map_or(String::new(), |says| {
+        // Under choices it is not one of them.
+        let class = if choices.is_some() {
+            "way"
+        } else {
+            "act later"
+        };
         format!(
-            "<div class=\"act later{}\" id=\"{PROMPT_DECLINE_ID}\" role=\"button\">{says}</div>",
+            "<div class=\"{class}{}\" id=\"{PROMPT_DECLINE_ID}\" role=\"button\">{says}</div>",
             ring(Focus::Decline)
         )
     });
     // A card for something Kotton is doing has no button, and its track moves instead.
-    let (track, acts) = if act.is_empty() {
+    let (track, acts) = if let Some(choices) = &choices {
+        let class = match prompt {
+            PlatformPrompt::WhichHost { hosts } if hosts.len() > ROOMY => " hosts low",
+            PlatformPrompt::WhichHost { .. } => " hosts",
+            _ => "",
+        };
+        let choices = choices.iter().enumerate().map(|(n, (says, more))| {
+            format!(
+                "<div class=\"act later{}\" id=\"{PROMPT_CHOICE_ID}{n}\" role=\"button\">{}{}</div>",
+                ring(Focus::Choice(n)),
+                escaped(says),
+                part("more", more),
+            )
+        });
+        let choices = choices.collect::<String>();
+        let acts = format!("<div class=\"acts{class}\">{choices}</div>{later}");
+        (String::new(), acts)
+    } else if act.is_empty() {
         let still = if motion == Motion::Reduced {
             " still"
         } else {
@@ -583,6 +660,12 @@ pub(crate) fn html(
            font-size: var(--text-callout); font-weight: var(--weight-medium); }}\n\
          .go {{ background: var(--door-primary); color: var(--door-primary-text); }}\n\
          .later {{ background: var(--door-quiet); color: var(--door-quiet-text); }}\n\
+         .hosts {{ flex-direction: column; gap: var(--space-2); }}\n\
+         .hosts .act {{ flex: none; justify-content: space-between; gap: var(--space-3);\n\
+           padding: 0 var(--space-3); }}\n\
+         .low {{ gap: var(--space-1); }}\n\
+         .low .act {{ min-height: var(--space-6); }}\n\
+         .more {{ font-size: var(--text-footnote); font-weight: var(--weight-regular); }}\n\
          .shut {{ background: var(--door-shut); color: var(--door-shut-text); }}\n\
          .way {{ align-self: center; margin-top: calc(-1 * var(--space-1));\n\
            padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm);\n\
@@ -618,7 +701,7 @@ mod tests {
     use crate::host_line::tests::{host, others};
     use crate::{ime_requests, PromptIme, PromptLayer};
     use kotton_wire::ipc::SecretText;
-    use kotton_wire::LineRefusal;
+    use kotton_wire::{FoundHost, LineRefusal};
 
     /// Made up, and no identity's.
     const WORDS: &str = "amber basket candle dolphin ember forest garden harbor island jacket \
@@ -651,7 +734,10 @@ mod tests {
 
     const WELCOME: PlatformPrompt = PlatformPrompt::Welcome { refused: None };
 
-    const HOST: PlatformPrompt = PlatformPrompt::HostLine { refused: None };
+    const HOST: PlatformPrompt = PlatformPrompt::HostLine {
+        refused: None,
+        looked: None,
+    };
     const NEW_ONE: PlatformPrompt = PlatformPrompt::NewPassphrase {
         why_asked: WhyPassphrase::GetItBack,
         refused: None,
@@ -703,6 +789,26 @@ mod tests {
         }
     }
 
+    fn looked(looked: Looked) -> PlatformPrompt {
+        PlatformPrompt::HostLine {
+            refused: None,
+            looked: Some(looked),
+        }
+    }
+
+    /// As many hosts as `many`, numbered from 3 so that a number is not its row's place. The second
+    /// is the newest.
+    fn which(many: u32) -> PlatformPrompt {
+        let hosts = (0..many).map(|n| FoundHost {
+            number: n + 3,
+            address: format!("192.168.100.{}:57710", n + 231),
+            newest: n == 1,
+        });
+        PlatformPrompt::WhichHost {
+            hosts: hosts.collect(),
+        }
+    }
+
     fn all() -> Vec<PlatformPrompt> {
         let mut all = vec![
             WELCOME,
@@ -710,7 +816,14 @@ mod tests {
             PlatformPrompt::RecoveryOffer,
             words(WORDS),
             PlatformPrompt::NoDesk,
+            PlatformPrompt::HostWhere,
+            working(Doing::LookingForYourHost),
             HOST,
+            looked(Looked::NothingAnswered),
+            looked(Looked::CannotAsk),
+            which(2),
+            // The most the daemon finds.
+            which(16),
             NEW_ONE,
             working(Doing::AskingYourHost),
             working(Doing::BringingThingsBack),
@@ -755,8 +868,11 @@ mod tests {
 
     /// The words the screens do not say, on any card, whatever refused it.
     #[test]
-    fn no_card_says_a_word_the_screens_do_not() {
-        let line = |why| PlatformPrompt::HostLine { refused: Some(why) };
+    fn no_banned_word_on_any_card() {
+        let line = |why| PlatformPrompt::HostLine {
+            refused: Some(why),
+            looked: None,
+        };
         let refused = [
             line(LineRefusal::NotWhole),
             line(LineRefusal::AnotherKind),
@@ -786,7 +902,12 @@ mod tests {
             assert!(pages.last().unwrap().contains(">You pasted 25 words") != paste.contains("xx"));
         }
         for page in pages.iter().map(|page| read(page)) {
-            for word in ["vault", "mailbox", "storage", "keeper"] {
+            // Said of the paper the words are written on, and not of a host.
+            let page = page.replace("keep them somewhere safe, in this order.", "");
+            for word in [
+                "vault", "mailbox", "storage", "keeper", "backup", "safe", "synced", "cloud",
+                "scan", "discover",
+            ] {
                 assert!(!page.contains(word), "{word}: {page}");
             }
         }
@@ -1004,6 +1125,94 @@ mod tests {
             assert_eq!(says(Said::Act), Some(PromptAnswer::Again));
             assert_eq!(says(Said::Decline), Some(PromptAnswer::Back));
         }
+    }
+
+    /// **Nothing is chosen for a person who is asked where they are, or which host**: every choice
+    /// looks like the others, none has the focus, and none says that it is chosen.
+    #[test]
+    fn nothing_is_chosen_beforehand_on_where_or_which() {
+        for (prompt, says) in [
+            (
+                PlatformPrompt::HostWhere,
+                vec!["I\u{2019}m at home", "I\u{2019}m somewhere else", "Back"],
+            ),
+            (
+                which(2),
+                vec!["192.168.100.231:57710", "192.168.100.232:57710", "Back"],
+            ),
+        ] {
+            let page = read(&page(&prompt));
+            let says = says.iter().map(|says| says.to_ascii_lowercase());
+            assert_eq!(buttons(&page), says.collect::<Vec<_>>());
+            assert_eq!(page.matches("class=\"act later\"").count(), 2);
+            for chosen in ["act go", "focused", "aria-checked", PROMPT_ACT_ID, "track"] {
+                assert!(!page.contains(chosen), "{chosen}: {page}");
+            }
+            assert!(!page.contains("class=\"lede\"") && !page.contains("class=\"note\""));
+            assert_eq!(form(&prompt).focus(), Focus::Nowhere);
+        }
+        // What is said of the newest is in its row, and is not said where none is.
+        let latest = format!("232:57710<div class=\"more\">{LATEST}</div>");
+        let page = page(&which(2));
+        assert!(page.contains(&latest) && page.matches(LATEST).count() == 1);
+        assert!(!self::page(&which(1)).contains(LATEST));
+    }
+
+    /// Enter and a space answer neither as the card comes up. A place is chosen by a press on it, or
+    /// by Tab to it and a key, as any button is, and a host is answered with its own number.
+    #[test]
+    fn enter_presses_neither_place() {
+        let places = [PromptAnswer::AtHome, PromptAnswer::Elsewhere];
+        let hosts = [PromptAnswer::Host(3), PromptAnswer::Host(4)];
+        for (prompt, answers) in [(PlatformPrompt::HostWhere, places), (which(2), hosts)] {
+            let mut p = laid_out(prompt.clone(), SIZE);
+            for key in [PromptKey::Enter, text(" ")] {
+                assert_eq!(p.key(key), None);
+            }
+            for (n, answer) in answers.into_iter().enumerate() {
+                assert!(prompt.takes(&answer));
+                let (x0, y0, x1, y1) = rect(&p, &format!("#{PROMPT_CHOICE_ID}{n}"));
+                let pressed = p.press((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0);
+                assert_eq!(pressed, Some(Some(answer.clone())));
+                p.key(TAB);
+                assert_eq!(p.form.focus(), Focus::Choice(n));
+                assert_eq!(p.key(PromptKey::Enter), Some(Some(answer)));
+            }
+        }
+    }
+
+    #[test]
+    fn escape_and_back_send_back() {
+        let back = Some(Some(PromptAnswer::Back));
+        for prompt in [PlatformPrompt::HostWhere, which(2), which(0)] {
+            assert_eq!(answers(&prompt), [None, back.clone(), back.clone()]);
+            let mut p = laid_out(prompt, SIZE);
+            let (x0, y0, x1, y1) = rect(&p, &format!("#{PROMPT_DECLINE_ID}"));
+            assert_eq!(p.press((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0), back);
+            assert_eq!(p.key(PromptKey::Escape), back);
+            p.key(BACK);
+            assert_eq!(p.form.focus(), Focus::Decline);
+            assert_eq!(p.key(PromptKey::Enter), back);
+        }
+    }
+
+    /// Why the line is asked for is one line above its box, and is not there where nobody looked.
+    #[test]
+    fn a_host_that_was_not_found_is_said_above_the_line() {
+        for (why, says) in [
+            (Looked::NothingAnswered, "No host answered on this network."),
+            (
+                Looked::CannotAsk,
+                "This computer can\u{2019}t look on this network.",
+            ),
+        ] {
+            let card = laid_out(looked(why), SIZE);
+            assert!(drawn(&card).contains(&format!("<div class=\"lede\">{says}</div>")));
+            assert!(rect(&card, ".lede").3 <= rect(&card, ".well").1);
+        }
+        assert!(!page(&HOST).contains("class=\"lede\""));
+        let looking = page(&working(Doing::LookingForYourHost));
+        assert!(looking.contains(">Looking for your host<") && buttons(&looking).is_empty());
     }
 
     /// What a prompt's two buttons and Escape answer it with, each of which it takes.
@@ -1531,9 +1740,9 @@ mod tests {
     }
 
     /// Every answer is of a kind its prompt takes, and Escape gives none at the front door: it takes
-    /// down the cards about a host on this computer, and no others.
+    /// down the cards about a host on this computer, and goes back from where a host is and which.
     #[test]
-    fn escape_answers_nothing_at_the_front_door_and_every_answer_is_one_the_prompt_takes() {
+    fn escape_answers_only_where_it_may_and_every_answer_is_one_the_prompt_takes() {
         for prompt in all() {
             assert!(asks(&prompt));
             let mut p = PromptLayer::new(1, prompt.clone());
@@ -1543,8 +1752,12 @@ mod tests {
                     | PlatformPrompt::HostReady { .. }
                     | PlatformPrompt::HostStopped { .. }
             );
+            let goes_back = matches!(
+                prompt,
+                PlatformPrompt::HostWhere | PlatformPrompt::WhichHost { .. }
+            );
             let ends = p.key(PromptKey::Escape).is_some();
-            assert_eq!(ends, about_a_host, "{prompt:?}");
+            assert_eq!(ends, about_a_host || goes_back, "{prompt:?}");
             for field in ["Ana", "one", "one"] {
                 p.key(text(field));
                 p.key(TAB);
