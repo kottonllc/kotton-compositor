@@ -33042,6 +33042,7 @@ mod a_pick_in_the_app {
             name: name.clone(),
             kept_by: kept_by.clone(),
             on_now: true,
+            hold_off: false,
             holds: DriveHolds::All,
             copies: 2,
             can_eject: true,

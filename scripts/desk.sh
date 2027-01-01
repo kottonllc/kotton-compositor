@@ -9,7 +9,8 @@
 # dark. Then the cards about a host on this computer: host-home-, host-working-, host-ready- and
 # host-stopped-, in both. The host's line is made up.
 # Then the cards about a drive a host keeps, in both: shared-add-, shared-add-recovery-,
-# shared-add-unsent-, shared-card-, shared-card-unreachable- and shared-eject-unsent-.
+# shared-add-unsent-, shared-card-, shared-card-unreachable-, shared-card-hold-off- and
+# shared-eject-unsent-.
 # Then, over the desk in the smallest window, the card that asks before it closes, which the window
 # is asked to do: close-asks-light.png and close-asks-dark.png.
 # The CPU build of kuid is sent the frames the daemon would send it, with the pages the desk
@@ -183,6 +184,7 @@ drives() {
     drive 10 "shared-card-$theme" "{\"Shared\":{$kept,\"on_now\":true,$held}}"
     drive 11 "shared-card-unreachable-$theme" \
         "{\"Shared\":{$kept,\"on_now\":false,\"holds\":\"WhenNeeded\",\"copies\":1,\"can_eject\":true}}"
+    drive 13 "shared-card-hold-off-$theme" "{\"Shared\":{$kept,\"on_now\":false,\"hold_off\":true,$held}}"
     ask "{\"DriveCardRaise\":{\"id\":12,$app,\"card\":{\"Shared\":{$kept,\"on_now\":false,$held,\"unsent\":true}}}}"
     sleep 3
     drawn="$(grep -c 'raster:.* note' "$work/err")"
