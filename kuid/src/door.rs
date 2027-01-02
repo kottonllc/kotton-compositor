@@ -709,7 +709,9 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
             let words = match words {
                 EarlierWords::NoneMade => None,
                 EarlierWords::StillWork => Some("Your recovery words will still work."),
-                EarlierWords::SomeLost => Some("Some of your recovery words will stop working."),
+                EarlierWords::SomeLost => {
+                    Some("Some of your recovery words will stop working. Make new ones after.")
+                }
                 EarlierWords::AllLost => {
                     Some("Your recovery words will stop working. Make new ones after.")
                 }
@@ -2031,7 +2033,7 @@ mod tests {
                 ),
                 (
                     EarlierWords::SomeLost,
-                    Some("Some of your recovery words will stop working."),
+                    Some("Some of your recovery words will stop working. Make new ones after."),
                 ),
                 (
                     EarlierWords::AllLost,
