@@ -68,6 +68,8 @@ mod fonts;
 #[cfg(feature = "kuid-desktop")]
 mod handed;
 #[cfg(feature = "kuid-desktop")]
+mod host_file_save;
+#[cfg(feature = "kuid-desktop")]
 mod host_line;
 #[cfg(feature = "kuid-desktop")]
 mod hosted;
@@ -626,6 +628,12 @@ enum KuidEvent {
     LineChosen {
         id: u64,
         chosen: line_file::Chosen,
+    },
+    /// The dialog for the folder a host file is saved in has ended, and the file was written. It was
+    /// opened from the prompt `id`.
+    HostFileSaved {
+        id: u64,
+        saved: host_file_save::Ended,
     },
     /// The surface channel is of no more use, so nothing more can be asked of this process:
     /// [`leave`], for this reason.
@@ -15535,7 +15543,8 @@ struct PromptLayer {
     raster: SurfaceBuffer,
 }
 
-/// The dialog for the file that holds a host's line, of the prompt that asks for the line.
+/// The dialog for the file that holds a host's line, of the prompt that asks for the line, or the
+/// one for the folder a host file is saved in, of the prompt that offers to save it.
 #[cfg(feature = "kuid-desktop")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LineFile {
@@ -15780,7 +15789,8 @@ impl PromptLayer {
     /// What a key or a press asked for, as an answer. The act is nothing until the form is
     /// whole.
     fn end(&mut self, said: Said) -> PromptEnd {
-        if said == Said::File && self.file == LineFile::None {
+        let saves = said == Said::Decline && door::saves(&self.prompt).is_some();
+        if (said == Said::File || saves) && self.file == LineFile::None {
             self.file = LineFile::Asked;
         }
         if door::asks(&self.prompt) {
@@ -19997,6 +20007,7 @@ impl KuidApp {
             } => self.open_dialog(id, handle, pick, saving),
             KuidEvent::PickEnded(picked) => self.end_pick(picked),
             KuidEvent::LineChosen { id, chosen } => self.line_chosen(id, chosen),
+            KuidEvent::HostFileSaved { id, saved } => self.host_file_saved(id, saved),
             KuidEvent::Outside { id, handle, name } => self.ask_to_open_outside(id, handle, &name),
             KuidEvent::OutsideStart { id, path } => self.open_outside(id, path),
             KuidEvent::DriveCard { id, handle, card } => self.raise_drive_card(id, handle, card),
@@ -20219,6 +20230,8 @@ impl KuidApp {
 
     /// Open the computer's dialog for the file that holds a host's line, if the prompt that is up
     /// asked for one, and go on: a task awaits what the person picks, reads it and queues the line.
+    /// Where the prompt offers to save a host file it is the dialog for a folder, and the task writes
+    /// the file there.
     fn open_line_file(&mut self) {
         let asked = |p: &&mut PromptLayer| p.file == LineFile::Asked;
         let Some(prompt) = self.prompt.as_mut().filter(asked) else {
@@ -20227,9 +20240,15 @@ impl KuidApp {
         if self.picking.is_some() || self.line_dialog {
             // One dialog is open at a time.
             prompt.file = LineFile::None;
-            prompt.form.take_line(Err(host_line::Refused::NoDialog));
+            if door::saves(&prompt.prompt).is_some() {
+                let no_dialog = Err(host_file_save::NotSaved::NoDialog);
+                prompt.form.host_file_saved(no_dialog);
+            } else {
+                prompt.form.take_line(Err(host_line::Refused::NoDialog));
+            }
             return;
         }
+        let saves = door::saves(&prompt.prompt).map(str::to_owned);
         prompt.file = LineFile::Open;
         self.line_dialog = true;
         let id = prompt.id;
@@ -20237,17 +20256,30 @@ impl KuidApp {
             .desktop_window()
             .and_then(|w| self.inner.windows.get(&w));
         let window = view.map(|v| &*v.window);
-        let files = kotton_wire::kuid_ipc::ComputerPick::Files;
-        let dialog = self.picker.dialogs.open(files, "Choose a file", window);
+        let (pick, title) = match saves {
+            Some(_) => (
+                kotton_wire::kuid_ipc::ComputerPick::SaveInto,
+                "Save host file",
+            ),
+            None => (kotton_wire::kuid_ipc::ComputerPick::Files, "Choose a file"),
+        };
+        let dialog = self.picker.dialogs.open(pick, title, window);
         let (queue, proxy) = (self.queue.clone(), self.proxy.clone());
         self.picker.runtime.spawn(async move {
             let picks = match dialog {
                 Some(answer) => answer.await,
                 None => None,
             };
-            let read = tokio::task::spawn_blocking(move || line_file::chosen(picks)).await;
-            let chosen = read.unwrap_or(Some(Err(host_line::Refused::FileNotRead)));
-            let event = KuidEvent::LineChosen { id, chosen };
+            let event = if let Some(line) = saves {
+                let save = move || host_file_save::save(&line, picks);
+                let saved = tokio::task::spawn_blocking(save).await;
+                let saved = saved.unwrap_or(Some(Err(host_file_save::NotSaved::NotWritten)));
+                KuidEvent::HostFileSaved { id, saved }
+            } else {
+                let read = tokio::task::spawn_blocking(move || line_file::chosen(picks)).await;
+                let chosen = read.unwrap_or(Some(Err(host_line::Refused::FileNotRead)));
+                KuidEvent::LineChosen { id, chosen }
+            };
             queue.lock().unwrap().push_back(event);
             proxy.send_event(blitz_shell::BlitzShellEvent::Embedder(std::sync::Arc::new(
                 (),
@@ -20265,6 +20297,20 @@ impl KuidApp {
         prompt.file = LineFile::None;
         if let Some(read) = chosen {
             prompt.form.take_line(read);
+        }
+        self.request_desktop_redraw();
+    }
+
+    /// The dialog for the folder a host file is saved in has ended. The card it was opened from says
+    /// what became of it, if it is still up.
+    fn host_file_saved(&mut self, id: u64, saved: host_file_save::Ended) {
+        self.line_dialog = false;
+        let Some(prompt) = self.prompt.as_mut().filter(|p| p.id == id) else {
+            return;
+        };
+        prompt.file = LineFile::None;
+        if let Some(saved) = saved {
+            prompt.form.host_file_saved(saved);
         }
         self.request_desktop_redraw();
     }
@@ -34290,6 +34336,69 @@ mod prompt_in_the_app {
         desk.typed(&[KeyCode::Enter]);
         assert!(desk.says_nothing(), "it was not this one's");
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// **A host file is saved by the window alone**: the dialog for a folder opens once, over the card,
+    /// the file is written off the event loop, and the daemon is told nothing until the person is done.
+    #[test]
+    fn a_host_file_is_saved_and_the_daemon_is_told_nothing() {
+        use std::sync::{Arc, Mutex};
+        type Opened = Arc<Mutex<Vec<(kotton_wire::kuid_ipc::ComputerPick, String)>>>;
+        struct Folder(Arc<Mutex<Option<Vec<std::path::PathBuf>>>>, Opened);
+        impl pick::Dialogs for Folder {
+            fn open(
+                &self,
+                pick: kotton_wire::kuid_ipc::ComputerPick,
+                title: &str,
+                _: Option<&dyn winit::window::Window>,
+            ) -> Option<pick::Answer> {
+                self.1.lock().unwrap().push((pick, title.to_owned()));
+                let picked = self.0.lock().unwrap().clone();
+                Some(Box::pin(async move { picked }))
+            }
+        }
+        let line = host_line::tests::host();
+        let folder = std::env::temp_dir().join(format!("kuid-host-file-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (picks, opened) = (Arc::new(Mutex::new(Some(Vec::new()))), Opened::default());
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let mut desk = Desk::with(pick::Picker {
+            dialogs: Box::new(Folder(Arc::clone(&picks), Arc::clone(&opened))),
+            programs: Box::new(outside::Computer),
+            runtime: runtime.handle().clone(),
+        });
+        let saved = |desk: &Desk| desk.app.prompt.as_ref().unwrap().form.saved().cloned();
+        desk.raise(
+            5,
+            PlatformPrompt::HostChanged {
+                kept_by: Some("Harbor".into()),
+                line: Some(line.clone()),
+                moved: true,
+            },
+        );
+        // The dialog is closed, and then a folder is picked. A second press opens no second dialog.
+        desk.typed(&[KeyCode::Tab, KeyCode::Enter, KeyCode::Enter]);
+        let ended = queued(&desk);
+        desk.app.handle_kuid_event(ended, &desk.events);
+        assert_eq!(saved(&desk), None);
+        assert!(std::fs::read_dir(&folder).unwrap().next().is_none());
+        *picks.lock().unwrap() = Some(vec![folder.clone()]);
+        desk.typed(&[KeyCode::Enter]);
+        let ended = queued(&desk);
+        desk.app.handle_kuid_event(ended, &desk.events);
+        let name = folder.file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(saved(&desk), Some(Ok(name)));
+        let file = std::fs::read(folder.join("host-c4c4c4c4.kotton-host")).unwrap();
+        assert_eq!(file, format!("{line}\n").into_bytes());
+        let asked = (
+            kotton_wire::kuid_ipc::ComputerPick::SaveInto,
+            "Save host file".to_owned(),
+        );
+        assert_eq!(*opened.lock().unwrap(), [asked.clone(), asked]);
+        assert!(desk.says_nothing() && desk.card_is_up());
+        desk.typed(&[KeyCode::Tab, KeyCode::Enter]);
+        assert_eq!(desk.answered(), Some((5, Some(PromptAnswer::Seen))));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// Where the computer shows no dialog the card says so.

@@ -15,6 +15,7 @@ use parley::Cluster;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
 
+use crate::host_file_save::NotSaved;
 use crate::host_line::{self, Refused, LINE_MAX};
 use kotton_wire::LineRefusal;
 
@@ -72,6 +73,8 @@ const LINE_DRAWN: usize = 22;
 /// drawn, so that there is room to say that there is more.
 const WORD_LONGEST: usize = 8;
 const WORD_DRAWN: usize = 6;
+/// The most characters of what a host gave. A host file is no longer.
+const GIVEN_MAX: usize = kotton_wire::host_file::MAX_BYTES;
 /// Drawn where there is more of it.
 const MORE: &str = "\u{2026}";
 
@@ -186,6 +189,11 @@ struct Line {
     colon_owed: bool,
 }
 
+/// What a field that takes what a host gave knows of it: why what was given before was not taken.
+struct Given {
+    refused: Option<Refused>,
+}
+
 /// **One line of text a person types.** The caret moves by whole characters; what is
 /// between it and the anchor is selected, and nothing is copied out.
 pub(crate) struct Field {
@@ -203,6 +211,8 @@ pub(crate) struct Field {
     anchor: usize,
     composing: Option<Composing>,
     line: Option<Line>,
+    /// It takes what a host gave ([`Self::given`]).
+    given: Option<Given>,
     /// It is one of the recovery words ([`Form::words`]).
     word: bool,
 }
@@ -220,7 +230,19 @@ impl Field {
             anchor: 0,
             composing: None,
             line: None,
+            given: None,
             word: false,
+        }
+    }
+
+    /// A field that takes what a host gave its person, with why what was given before was not taken.
+    /// It may be an invite, which lets its holder in: a dot is drawn for each character of it, as for
+    /// a passphrase, with no control that shows it. `hint` is drawn while it is empty.
+    pub(crate) fn given(hint: impl Into<String>, refused: Option<Refused>) -> Self {
+        Self {
+            masked: true,
+            given: Some(Given { refused }),
+            ..Self::plain("", hint, GIVEN_MAX)
         }
     }
 
@@ -337,6 +359,9 @@ impl Field {
     /// all that was there, and so does any text over a line that is whole. Why it is no host's line
     /// is said at once.
     fn paste(&mut self, text: &str) {
+        if self.given.is_some() {
+            return self.paste_given(text);
+        }
         let Some(line) = &mut self.line else {
             self.insert(text);
             return;
@@ -354,6 +379,19 @@ impl Field {
             self.say_what_is_wrong();
         } else if let Some(line) = &mut self.line {
             line.refused = Some(Refused::TooLong);
+        }
+    }
+
+    /// Put the clipboard's text in a field that takes what a host gave, in the place of all that was
+    /// there: it is all of one thing.
+    fn paste_given(&mut self, text: &str) {
+        if printable(text).as_str().is_empty() {
+            return;
+        }
+        self.select_all();
+        let fits = self.insert(text);
+        if let Some(given) = &mut self.given {
+            given.refused = (!fits).then_some(Refused::TooLong);
         }
     }
 
@@ -421,9 +459,17 @@ impl Field {
         Some(host_line::whole(self.value.as_str()))
     }
 
-    /// Why no line was taken.
+    /// Why no line was taken, or what a host gave was not.
     pub(crate) fn refused(&self) -> Option<Refused> {
-        self.line.as_ref()?.refused
+        match &self.given {
+            Some(given) => given.refused,
+            None => self.line.as_ref()?.refused,
+        }
+    }
+
+    /// Whether a file can be chosen beside it.
+    fn takes_a_file(&self) -> bool {
+        self.line.is_some() || self.given.is_some()
     }
 
     /// What of the value is drawn: all of it, or of a long line or word the part with the caret.
@@ -431,6 +477,7 @@ impl Field {
         let stops: Vec<usize> = self.stops().collect();
         let count = stops.len() - 1;
         let drawn = match self.line {
+            _ if self.given.is_some() => LINE_DRAWN,
             Some(_) => LINE_DRAWN,
             None if self.word && count > WORD_LONGEST => WORD_DRAWN,
             None => count,
@@ -510,12 +557,19 @@ impl Field {
         }
         if edits {
             self.read_line();
+            if let Some(given) = &mut self.given {
+                given.refused = None;
+            }
         }
     }
 
     /// Put the caret at `drawn`, a byte offset into the line as it is drawn with the value
     /// hidden or not as `shown` says.
     fn click(&mut self, drawn: usize, shown: bool) {
+        if self.given.is_some() {
+            // Only some of its dots are drawn, and which they are is not to be seen.
+            return self.put_caret(self.value.as_str().len());
+        }
         let at = if self.masked && !shown {
             self.stops().nth(drawn / DOT.len())
         } else {
@@ -610,9 +664,7 @@ impl Field {
         } else {
             String::new()
         };
-        let show = if self.masked {
-            format!("<div class=\"show\" id=\"{SHOW_ID}{number}\" role=\"button\">Show</div>")
-        } else if self.line.is_some() {
+        let show = if self.takes_a_file() {
             format!(
                 "<div class=\"show{on}\" id=\"{ASIDE_ID}{number}\" role=\"button\">{says}</div>",
                 on = if focus == Focus::Aside(number) {
@@ -626,6 +678,8 @@ impl Field {
                     "Choose a file"
                 },
             )
+        } else if self.masked {
+            format!("<div class=\"show\" id=\"{SHOW_ID}{number}\" role=\"button\">Show</div>")
         } else {
             String::new()
         };
@@ -650,13 +704,16 @@ impl Field {
                 n = number + 1,
             );
         }
+        let label = match crate::escaped(&self.label) {
+            label if label.is_empty() => label,
+            label => format!("<p class=\"label\">{label}</p>"),
+        };
         format!(
-            "<div class=\"field\"><p class=\"label\">{label}</p>\
+            "<div class=\"field\">{label}\
              <div class=\"well{on}\" id=\"{FIELD_ID}{number}\">\
              <div class=\"line\" id=\"{LINE_ID}{number}\">{line}</div>\
              {show}</div></div>",
             on = if focused { " on" } else { "" },
-            label = crate::escaped(&self.label),
         )
     }
 }
@@ -667,7 +724,7 @@ pub(crate) enum Focus {
     /// Nothing, until Tab: where a prompt with no field starts.
     Nowhere,
     Field(usize),
-    /// The control beside a host's line, by the field's number.
+    /// The control beside a host's line, or what a host gave, by the field's number.
     Aside(usize),
     /// One of the choices under the fields, by its number.
     Choice(usize),
@@ -737,6 +794,8 @@ pub(crate) struct Form {
     shown: Option<usize>,
     /// The last press that put a caret in a field, until another makes it a double click.
     clicked: Option<Click>,
+    /// What became of the last ask to save the host file ([`crate::host_file_save`]).
+    saved: Option<Result<String, NotSaved>>,
     revision: u64,
 }
 
@@ -758,6 +817,7 @@ impl Form {
             words: None,
             shown: None,
             clicked: None,
+            saved: None,
             revision: 0,
         }
     }
@@ -861,10 +921,10 @@ impl Form {
     /// is none a file is asked for.
     fn aside(&mut self, n: usize) -> Said {
         self.revision += 1;
-        let Some(line) = self.fields.get_mut(n).and_then(|f| f.line.as_mut()) else {
+        let Some(field) = self.fields.get(n).filter(|f| f.takes_a_file()) else {
             return Said::Nothing;
         };
-        if line.shown.is_none() {
+        if field.line.as_ref().is_none_or(|line| line.shown.is_none()) {
             return Said::File;
         }
         self.empty_line(n, None);
@@ -879,12 +939,37 @@ impl Form {
         self.set_focus(Focus::Field(n));
     }
 
+    /// The host file was saved in the folder of this name, or why it was not.
+    pub(crate) fn host_file_saved(&mut self, saved: Result<String, NotSaved>) {
+        self.revision += 1;
+        self.saved = Some(saved);
+    }
+
+    /// What became of the last ask to save the host file.
+    pub(crate) fn saved(&self) -> Option<&Result<String, NotSaved>> {
+        self.saved.as_ref()
+    }
+
     /// The host's line from a file, or why there is none, in the place of what was typed.
     pub(crate) fn take_line(&mut self, read: Result<Held, Refused>) {
         self.revision += 1;
-        let Some(n) = self.fields.iter().position(|f| f.line.is_some()) else {
+        let Some(n) = self.fields.iter().position(Field::takes_a_file) else {
             return;
         };
+        if let Some(given) = &mut self.fields[n].given {
+            match read {
+                Ok(line) => {
+                    self.fields[n].paste(line.as_str());
+                    self.set_focus(Focus::Field(n));
+                }
+                // An invite is taken here, and is read from no file.
+                Err(Refused::Line(LineRefusal::AnotherKind)) => {
+                    given.refused = Some(Refused::NotAHostFile);
+                }
+                Err(why) => given.refused = Some(why),
+            }
+            return;
+        }
         match read {
             Ok(line) => {
                 self.empty_line(n, None);
@@ -900,7 +985,7 @@ impl Form {
 
     fn step(&self, back: bool) -> Focus {
         let stops = |(n, field): (usize, &Field)| {
-            let aside = field.line.is_some().then_some(Focus::Aside(n));
+            let aside = field.takes_a_file().then_some(Focus::Aside(n));
             std::iter::once(Focus::Field(n)).chain(aside)
         };
         let order: Vec<Focus> = self

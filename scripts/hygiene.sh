@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Refuses a Rust file or script with no licence line, a second revision of kottonllc/kotton, a
 # call in `kuid/src/pick.rs`, `kuid/src/drive.rs` or `kuid/src/outside.rs` that would open or read a
-# file, or log, a call that would log in `kuid/src/line_file.rs` or in the modules that hold what a
+# file, or log, a call that saves a host file anywhere but in `kuid/src/host_file_save.rs`, a call that
+# would log in that, in `kuid/src/line_file.rs` or in the modules that hold what a
 # person types, `kuid/src/field.rs` and `kuid/src/field/words.rs`, and, in this repository's own prose, record and tracker ids, sprint numbers, dates and two history phrases. `kuid/` and `ui/` came from the reference tree and keep its references, so
 # the prose rules do not read them. It matches words, not meaning.
 #
@@ -79,8 +80,30 @@ leaves_unread kuid/src/drive.rs "$unread"'|\bCommand\b'
 leaves_unread kuid/src/hosted.rs "$unread"'|\bCommand\b'
 leaves_unread kuid/src/outside.rs "$unread"
 leaves_unread kuid/src/line_file.rs "$logs"
+leaves_unread kuid/src/host_file_save.rs "$logs"
 leaves_unread kuid/src/field.rs "$logs"
 leaves_unread kuid/src/field/words.rs "$logs"
+
+# One module writes a file where a person picked the place for it. Any other names no call that
+# writes one, but in its tests.
+writes='\bhost_file::(write|name)\b|\bfs::(write|copy|rename)\b|\bFile::(create|create_new|options)\b|\bOpenOptions\b'
+mapfile -d '' -t modules < <(git ls-files -z --cached --others --exclude-standard \
+    -- 'kuid/src/*.rs' ':!kuid/src/host_file_save.rs')
+for module in "${modules[@]}"; do
+    # Each line outside the tests, by its number.
+    found="$(awk '
+        /^#\[cfg\((all\()?test[,)]/ { test = 1; next }
+        test && /^(pub(\(crate\))? )?mod .*\{$/ { inside = 1 }
+        !/^#\[/ { test = 0 }
+        !inside { print FNR ":" $0 }
+        /^}/ { inside = 0 }
+    ' "$module" | grep -E -e "$writes" || true)"
+    if [ -n "$found" ]; then
+        echo "$found" >&2
+        echo "hygiene: $module names a call that writes a file" >&2
+        failed=1
+    fi
+done
 
 if [ "$failed" -eq 0 ]; then
     echo "hygiene: ${#files[@]} files clean"

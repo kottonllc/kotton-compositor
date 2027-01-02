@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Draws the front door's questions in kuid on a virtual X display and saves a picture of each:
 # the welcome, the unlock and the questions that get an identity back in both themes, and the
-# recovery offer, the recovery words and the missing desk in light. The CPU build of kuid is
+# recovery offer, the recovery words and the missing desk in light. Then the cards that give a drive
+# another host, in both: change-host-*. The first two are the drive's own card, over an app's
+# window on the desk. The one after a host file was saved is drawn once kuid has written it, in a folder
+# that a script in place of `zenity` picks. The CPU build of kuid is
 # sent the frames the daemon would send it. For a dark picture that is a dark desk that opens
 # and closes, which leaves kuid's own ground dark.
 # The name, the words and the host's line are made up. It needs what `scripts/desk.sh` needs.
@@ -82,6 +85,43 @@ words="amber basket candle dolphin ember forest garden harbor island jacket kett
 words="$words marble needle orange pencil quiver ribbon saddle timber umbrella velvet window yellow"
 mapfile -t nine < <(printf '%s' "${words%%ket kettle*}" | fold -w 1 | sed 's/^ $/space/')
 
+# The app's window the cards about a drive are raised over.
+app='"handle":"00000000-0000-4000-8000-000000000003"'
+
+# drive <name> <theme> <card>: the same for a card about a drive, over a window on a desk.
+drive() {
+    local name="$1" theme="$2" card="$3" page window
+    rm -f "$work/in"
+    mkfifo "$work/in"
+    WAYLAND_DISPLAY='' KUID_RASTER_LOG=1 "$kuid" < "$work/in" > "$work/out" 2> "$work/err" &
+    pid=$!
+    exec 3> "$work/in"
+    cargo run --quiet --locked --manifest-path desk/Cargo.toml --example frames -- \
+        "$theme" 1280 800 Marisol >&3
+    drawn guest
+    ask "{\"SurfaceOpen\":{$app,\"role\":\"Window\",\"title\":\"Files\",\"edge\":null,\"width\":860,\"height\":520}}"
+    page='<html><head><style>body{margin:0;padding:24px;font:16px sans-serif;background:#fbfaf6;color:#1b1b18}
+        @media (prefers-color-scheme:dark){body{background:#16201d;color:#e8e6df}}</style></head>
+        <body>Letters</body></html>'
+    ask "{\"SurfaceCommit\":{$app,\"patch\":\"$({ printf '\x01'; printf '%s' "$page"; } | base64 -w0)\"}}"
+    ask "{\"DriveCardRaise\":{\"id\":1,$app,\"card\":$card}}"
+    drawn note
+    sleep 3
+    window="$(xdotool search --name '^Kotton$')"
+    timeout 10 import -silent -window "$window" "$pictures/$name-$theme.png"
+    echo "door: $pictures/$name-$theme.png"
+    exec 3>&-
+    wait "$pid" || true
+    pid=""
+}
+
+# change <name> <theme> <prompt> <key>...: a question's picture, by the name alone.
+change() {
+    local name="$1" theme="$2"
+    picture "$@"
+    mv "$pictures/prompt-$name-$theme.png" "$pictures/$name-$theme.png"
+}
+
 # recover <words> <refused>: the question that asks for the words.
 recover() {
     echo "{\"RecoverWords\":{\"words\":\"$1\",\"refused\":$2}}"
@@ -139,3 +179,54 @@ done
 picture recovery-offer light '"RecoveryOffer"'
 picture recovery-words light "{\"RecoveryWords\":{\"words\":\"$words\"}}"
 picture no-desk light '"NoDesk"'
+
+# What picks the folder a host file is saved in. kuid asks for it where no desktop shows a dialog.
+folder="$work/Documents"
+mkdir -p "$work/bin" "$folder"
+printf '#!/bin/sh\necho "%s"\n' "$folder" > "$work/bin/zenity"
+chmod +x "$work/bin/zenity"
+export PATH="$work/bin:$PATH"
+unset DBUS_SESSION_BUS_ADDRESS
+
+mapfile -t given < <(printf 'mine' | fold -w 1)
+held='"holds":"All","copies":2'
+host_line="kotton-instance:vault:$line"
+changed="{\"HostChanged\":{\"kept_by\":\"Harbor\",\"line\":\"$host_line\",\"moved\":true}}"
+for theme in light dark; do
+    drive change-host-drive "$theme" \
+        "{\"Shared\":{\"name\":\"Letters\",\"kept_by\":\"Study\",\"on_now\":true,$held,\"can_eject\":true}}"
+    drive change-host-drive-no-host "$theme" \
+        "{\"Shared\":{\"name\":\"Letters\",\"kept_by\":null,\"on_now\":false,\"holds\":\"WhenNeeded\",\"copies\":0,\"can_eject\":false}}"
+    change change-host-ask "$theme" '{"ChangeHost":{"kept_by":"Study","refused":null}}'
+    change change-host-ask-given "$theme" '{"ChangeHost":{"kept_by":"Study","refused":null}}' \
+        "${given[@]}" "${given[@]}"
+    for why in NotRead OnlySaysWhere; do
+        change "change-host-ask-$why" "$theme" "{\"ChangeHost\":{\"kept_by\":\"Study\",\"refused\":\"$why\"}}"
+    done
+    change change-host-address "$theme" '{"HostAt":{"host":"Harbor","address":"203.0.113.9:7710"}}'
+    change change-host-digits "$theme" '{"HostDigits":{"digits":"798095"}}'
+    for doing in ReachingYourHost MovingYourDrive; do
+        change "change-host-$doing" "$theme" "{\"Working\":{\"doing\":\"$doing\"}}"
+    done
+    for holds in All WhenNeeded; do
+        for earlier in NoneMade StillWork SomeLost AllLost; do
+            change "change-host-gone-$holds-$earlier" "$theme" \
+                "{\"HostGone\":{\"host\":\"Study\",\"holds\":\"$holds\",\"words\":\"$earlier\"}}"
+        done
+    done
+    change change-host-changed "$theme" "$changed"
+    change change-host-changed-saved "$theme" "$changed" Tab Return
+    [ "$(cat "$folder"/host-c4c4c4c4.kotton-host)" = "$host_line" ] \
+        || fail "the $theme host file is not the host's line"
+    rm "$folder"/host-c4c4c4c4.kotton-host
+    for why in RunItElsewhere NotHeld NotThatHost NoAnswer NotAdmitted DigitsDiffer NotTaken \
+        OldHostSilent CopyNotKept NotChanged BothHold NotThereYet Failed; do
+        case "$why" in
+            OldHostSilent | NotChanged | BothHold) about='"Study"' ;;
+            CopyNotKept | NotThereYet) about='"Harbor"' ;;
+            *) about=null ;;
+        esac
+        change "change-host-stopped-$why" "$theme" \
+            "{\"HostChangeStopped\":{\"why\":\"$why\",\"host\":$about}}"
+    done
+done

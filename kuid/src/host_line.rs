@@ -8,7 +8,7 @@
 
 use kotton_wire::ipc::OperatedService;
 use kotton_wire::line::{Code, InstanceLine, INVITE_PREFIX, LINE_PREFIX};
-use kotton_wire::LineRefusal;
+use kotton_wire::{GivenRefusal, LineRefusal};
 use zeroize::Zeroizing;
 
 /// The most characters the field takes. A line that names a relay is longer than other text.
@@ -32,6 +32,10 @@ pub(crate) enum Refused {
     ManyFiles,
     /// The computer could not show its file dialog.
     NoDialog,
+    /// What a host gave, which the daemon did not take.
+    Given(GivenRefusal),
+    /// The file's line is whole and is not one that says where a host is.
+    NotAHostFile,
 }
 
 impl Refused {
@@ -54,6 +58,11 @@ impl Refused {
             Self::FileNotRead => "That file could not be read.",
             Self::ManyFiles => "Choose one file.",
             Self::NoDialog => "Kotton could not show your files. Paste the line instead.",
+            Self::Given(GivenRefusal::NotRead) => "That is not something a host gives.",
+            Self::Given(GivenRefusal::OnlySaysWhere) => {
+                "That says where a host is. Paste its invite to use it."
+            }
+            Self::NotAHostFile => "That is not a host file. An invite is pasted here.",
         }
     }
 }
