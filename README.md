@@ -116,17 +116,24 @@ asked there on a plain ground of `kuid`'s own. The app windows the desk left are
 | A new passphrase | a passphrase twice, for this computer | "Get it back", once the two are the same, or "Back" |
 | Getting your identity back | what Kotton is doing, and a track that moves, or is still where less motion is asked for | nothing: the daemon takes it down |
 | Why it stopped | that the host did not answer, keeps no copy for these words or needs an update, or that Kotton could not finish | "Try again" or "Check the line"; where there is no copy, "Check the words" or "Try another host" |
-| Welcome back | how many things came back, or that they are still coming, and whether other sets of words stopped working | "Continue" |
+| Welcome back | how many things came back, or that they are still coming, whether they came from this computer alone, and whether other sets of words stopped working | "Continue" |
 | Setting up your host… | the same track, and on Windows to choose Allow if Windows asks about Kotton Host | nothing: the daemon takes it down |
 | Is this your home network? | that the host runs only at home | "Yes" or "No"; Escape declines, which is neither |
 | Your host is ready | that this computer keeps the drive, and the host's line, under "Your host's address" | "Done", or Escape |
 | No drive was made | why, in a line | "Close", or Escape; and "Try again", but where the network is not the home one or another host answered |
+| Change host | the host that keeps the drive, where it has a name here, and one field for what the new host gave, pasted or from a host file | "Continue", once something is in it, or "Cancel" |
+| Connect to \<address>? | that it is the address the person was given for the host, and that the drive moves there if it is not there yet | "Connect" or "Back" |
+| Do these match? | six digits, and that the new host shows six too and will see this computer's network address | "Yes" or "No" |
+| Changing host… | "Reaching your host" or "Moving your drive", and the track | nothing: the daemon takes it down |
+| Replace \<host>? | whether this computer holds all of the drive or only the files it opened, and then that the rest will be lost; and whether the recovery words made earlier, where there are any, will still work, or some or all will stop working | "Replace" or "Cancel" |
+| Kept by \<host> | that the person's other computers need the host file to find the host, and once it is saved, in which folder | "Done"; "Save host file" answers nothing |
+| Not changed, Almost done or Not finished | why, in a line | "Close"; "Try again" and "It's gone", each where the stop offers it |
 | No desk | that Kotton could not open, and to start it again | "Close", which closes the window |
 
 A question that is asked again says why. After a wrong passphrase the card says how
 many tries are left before a wait, or how long the wait is. Escape answers none of these but the three
-about a host on this computer, and the two that ask where a host is and which it is, where it goes
-back. Enter presses nothing on those two until Tab is on a button. A passphrase
+about a host on this computer, the two that ask where a host is and which it is, where it goes
+back, and those about another host, where it is the button that changes nothing. Enter presses nothing on "Where are you?" and "Which host" until Tab is on a button. A passphrase
 is drawn as dots and is typed with no input method. The words are in no log line, and `kuid` lets
 go of them when they are answered.
 
@@ -145,6 +152,13 @@ all of it. The card that says a host is ready draws the whole line but its openi
 draws can be typed on the card that asks for a host. A line of another kind, a damaged one, and one over 1,024 characters are refused on the
 card.
 
+What a host gave may be an invite, which lets its holder in. It is drawn as dots, at most 22 of them,
+with no control that shows it, is typed with no input method, and goes to the daemon whole, which
+says what it is. It is in no log line, and the card that says it was refused has none of it. On the
+cards that connect to a host, compare digits and replace a host the two buttons look alike, and
+Enter presses neither until Tab is on one. The daemon names no drive on these cards, so they say "this
+drive".
+
 `kuid` can draw two more, dropping a pool and removing an operator, and nothing in the daemon
 asks them.
 
@@ -159,7 +173,13 @@ the daemon and is in no log, and `kuid` opens none of it, but for the file with 
 reads that one itself, 4 KB of it at most, and takes the first line that is not blank. The daemon is
 sent the line once the person chooses "Continue", and neither the file's name nor its place. A file
 that is larger, or that does not start with a host's line, is refused on the card, and so is more
-than one file.
+than one file. On the card that asks what a new host gave, an invite in a file is refused, and the
+card says to paste it.
+
+"Save host file" opens the dialog for one folder, also without the daemon, which is told nothing of
+it. `kuid` writes one file there, called `host-`, the first eight digits of the host's key and
+`.kotton-host`, which holds the host's line and a line end. Over an earlier file of the same host,
+with nothing added to it, it writes the new one. Anything else that has the name is left as it is, and the card says so.
 
 The dialog to pick files opens at once. Before the one to save copies, `kuid` draws a card in the
 middle of its window and dims the rest, as it does for a question. Its title says which app wants
@@ -256,7 +276,7 @@ starts.
 
 When the daemon asks, `kuid` draws a card about a drive over the window that asked: one to make a
 drive on, one that shows a drive only this computer has and renames it, one that adds a drive a host
-keeps, or one that shows such a drive and ejects it. The requests and answers
+keeps, or one that shows such a drive, gives it another host and ejects it. The requests and answers
 are `DriveCardRaise`, `DriveCardNow`, `DriveCardWithdraw` and `DriveCardAnswered` in `kotton-wire`.
 Each is a card as those above are: one at a time, over the window that asked and gone with it, with
 every key and every use of the pointer its own, the release of the key that ends it included. None
@@ -282,8 +302,10 @@ has not shown it holds, a line above the two ways says so.
 
 The card of a drive a host keeps has its name, "Done", its "Host" and whether that is reached now or
 the connection to it is off on this computer, whether all of it is on this computer or it opens when
-needed, how many copies there are, and "Eject from this computer" where the daemon says it can be
-ejected. Where something has not reached the
+needed, how many copies there are, "Change host", and "Eject from this computer" where the daemon
+says it can be ejected. Where no host is known here to keep the drive, "Host" is "None on this
+computer yet", and where not all of it is here the card says "Only some of it is on this computer".
+"Change host" ends the card, and what follows is asked on the cards above. Where something has not reached the
 host, that opens in place to say so, with the keyboard on "Cancel" and an "Eject" of its own, which
 acts once that has been shown for half a second. Escape there is "Cancel".
 
@@ -298,6 +320,7 @@ name.
 | `NamedFor` | the same, on a card that lists who can keep the drive: the name, and the one that was chosen |
 | `Add` | "Add", with the way that was chosen: `All` or `WhenNeeded`. The card is down |
 | `Eject` | "Eject". The card is down |
+| `ChangeHost` | "Change host". The card is down |
 | `Closed` | "Cancel", "Later", "Done" or Escape. The card is down |
 | `NotShown` | the window that asked is not there or is minimised, or went while the card was up; or another card or a file dialog is up |
 
@@ -383,7 +406,9 @@ table above, the tests with and without the graphics-card renderer, and `just wi
   `close-asks-dark.png`, the card that asks before the smallest window closes. It needs what
   `just window` needs, and ImageMagick.
 - `just door-pictures <folder>` draws the front door's questions the same way and saves a
-  picture of each, the dark ones over the ground a dark desk leaves when it closes.
+  picture of each, the dark ones over the ground a dark desk leaves when it closes. Then it draws
+  the cards that give a drive another host, `change-host-`, each in light and dark, and holds that the
+  host file `kuid` saved is the host's line.
 - No test in the gate needs a graphics card. The one that follows a frame from a document to
   pixels is
   `chrome_tests::a_translucent_panel_composites_over_the_base_rather_than_replacing_it`.

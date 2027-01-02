@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! **The two cards about a drive a host keeps**: the one that adds it on this computer, and the one
-//! that shows it once it is added and ejects it.
+//! that shows it once it is added, gives it another host and ejects it.
 //!
 //! Each is held by [`crate::pick::Note`], as the cards of `drive.rs` are. Nothing is typed on either.
 
@@ -22,6 +22,9 @@ const HOLDS: [(DriveHolds, &str); 2] = [
 /// Cancel where the drive's own card asks before it ejects. It is the one choice of the form there.
 const BACK: Focus = Focus::Choice(0);
 
+/// The row that gives the drive another host. It is the one choice of the form while nothing is asked.
+const CHANGE: Focus = Focus::Choice(0);
+
 /// What of a card a point is on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -33,6 +36,8 @@ enum Part {
     Act,
     /// The row that ejects.
     Eject,
+    /// The row that gives the drive another host.
+    Change,
     /// A way to hold the drive, by its place in [`HOLDS`].
     Holds(usize),
 }
@@ -65,8 +70,12 @@ impl Hosted {
                 form.set_choices(HOLDS.len());
                 chosen = after_recovery.then_some(DriveHolds::All);
             }
-            DriveCard::Shared { can_eject, .. } if !can_eject => form = form.only_acts(),
-            DriveCard::Shared { .. } => {}
+            DriveCard::Shared { can_eject, .. } => {
+                if !can_eject {
+                    form = form.only_acts();
+                }
+                form.set_choices(1);
+            }
             DriveCard::New { .. } | DriveCard::OneComputer { .. } => return None,
         }
         Some(Self {
@@ -138,7 +147,6 @@ impl Hosted {
                 ..
             } if !self.asking => {
                 self.asking = true;
-                self.form.set_choices(1);
                 self.form.focus_on(BACK);
             }
             DriveCard::Shared {
@@ -148,10 +156,14 @@ impl Hosted {
         }
     }
 
+    /// Change host. What follows is asked on cards of its own ([`crate::door`]).
+    fn change_host(&mut self) {
+        self.said = Some(DriveCardAnswer::ChangeHost);
+    }
+
     /// Cancel, where Eject asks: the card is as it was.
     fn go_back(&mut self) {
         self.asking = false;
-        self.form.set_choices(0);
         self.form.focus_on(Focus::Nowhere);
     }
 
@@ -167,6 +179,8 @@ impl Hosted {
             Said::Escape if self.asking => self.go_back(),
             Said::Escape => self.said = Some(DriveCardAnswer::Closed),
             Said::Choice(_) if self.asking && settled => self.go_back(),
+            Said::Choice(_) if !self.adds() && settled => self.change_host(),
+            Said::Choice(_) if !self.adds() => {}
             Said::Choice(n) if settled => self.chosen = HOLDS.get(n).map(|(holds, _)| *holds),
             Said::Decline if self.adds() => self.said = Some(DriveCardAnswer::Closed),
             Said::Decline if settled => self.eject(),
@@ -183,6 +197,7 @@ impl Hosted {
             (".back", Part::Back),
             (".choose", Part::Act),
             (".eject", Part::Eject),
+            (".change", Part::Change),
             ("#keeper-0", Part::Holds(0)),
             ("#keeper-1", Part::Holds(1)),
         ]
@@ -209,6 +224,7 @@ impl Hosted {
             Some(Part::Back) => self.go_back(),
             Some(Part::Act) if self.adds() => self.add(),
             Some(Part::Act | Part::Eject) => self.eject(),
+            Some(Part::Change) => self.change_host(),
             Some(Part::Holds(n)) => self.chosen = Some(HOLDS[n].0),
             None => {}
         }
@@ -293,32 +309,63 @@ impl Hosted {
                 ..
             } => {
                 let name = shown(name.expose());
+                // A host with no name is reached, or is not with its connection off here, or the drive
+                // can be ejected. Where it is none of those, no host is known here to keep the drive.
+                let none = host.is_none() && !on_now && !hold_off && !can_eject;
                 let (awake, reached) = match (on_now, hold_off) {
+                    _ if none => ("", "None on this computer yet"),
                     (true, _) => (" awake", "On now"),
                     (false, true) => ("", "Connection off on this computer"),
                     (false, false) => ("", "Not reachable now"),
                 };
+                let dot = if none {
+                    String::new()
+                } else {
+                    format!("<div class=\"dot{awake}\"></div>")
+                };
                 let host = host.as_ref().map(|host| format!("{} · ", shown(host)));
                 let host = host.unwrap_or_default();
                 let held = match holds {
+                    // With no host there is none to open the rest from, and where no place holds all
+                    // of it this computer does not.
+                    _ if none && (*copies == 0 || *holds == DriveHolds::WhenNeeded) => {
+                        "Only some of it is on this computer"
+                    }
                     DriveHolds::All => "All of it is on this computer",
                     DriveHolds::WhenNeeded => "Opens when needed",
                 };
                 // One place holds all of it only where that is the host, which is this computer
                 // where the drive cannot be ejected from it.
                 let copies = match (copies, can_eject) {
+                    (0, _) if none => String::new(),
+                    (1, false) if none => "1 copy".to_owned(),
                     (1, false) => "1 copy, on this computer".to_owned(),
                     (1, true) => "1 copy".to_owned(),
                     (n, _) => format!("{n} copies"),
                 };
-                let eject = match (can_eject, self.asking) {
-                    (false, _) => String::new(),
-                    (true, false) => format!(
-                        "<div class=\"box\"><div class=\"row eject\" role=\"button\">\
-                         <div class=\"line-of{}\"><div class=\"what\">Eject from this computer</div></div></div></div>",
-                        ring(Focus::Decline, " ring")
+                let copies = if copies.is_empty() {
+                    copies
+                } else {
+                    format!("<div class=\"row\">{copies}</div>")
+                };
+                let row = |class, says, focus| {
+                    format!(
+                        "<div class=\"row {class}\" role=\"button\"><div class=\"line-of{}\">\
+                         <div class=\"what\">{says}</div></div></div>",
+                        ring(focus, " ring")
+                    )
+                };
+                let acts = match (can_eject, self.asking) {
+                    (_, false) => format!(
+                        "<div class=\"box\">{}{}</div>",
+                        row("change", "Change host", CHANGE),
+                        if *can_eject {
+                            row("eject", "Eject from this computer", Focus::Decline)
+                        } else {
+                            String::new()
+                        },
                     ),
-                    (true, true) => format!(
+                    (_, true) => format!(
                         "<div class=\"box\"><div class=\"row\">{line}\
                          <div class=\"acts{back}{eject}\">\
                          <div class=\"act cancel back\" role=\"button\">Cancel</div>\
@@ -333,10 +380,10 @@ impl Hosted {
                      <div class=\"top\"><div class=\"title\"><span>{name}</span></div>\
                      <div class=\"done close{done}\" role=\"button\">Done</div></div>\
                      <div class=\"box\"><div class=\"row\"><div class=\"line-of\"><div>Host</div>\
-                     <div class=\"value reach\"><div class=\"dot{awake}\"></div>\
+                     <div class=\"value reach\">{dot}\
                      <div class=\"host\">{host}{reached}</div></div></div></div>\
-                     <div class=\"row\">{held}</div><div class=\"row\">{copies}</div></div>\
-                     {eject}</div>",
+                     <div class=\"row\">{held}</div>{copies}</div>\
+                     {acts}</div>",
                     done = ring(Focus::Act, " ring"),
                 );
                 let styles = [CARD_STYLE, SETTINGS_STYLE, NAME_STYLE, HOSTED_STYLE];
@@ -347,7 +394,7 @@ impl Hosted {
     }
 }
 
-/// Whether the host is reached, and the row that ejects.
+/// Whether the host is reached, and the rows that act.
 const HOSTED_STYLE: &str = "
 /* The host's name wraps where it is long. */
 .reach { flex: 1; min-width: 0; justify-content: flex-end; display: flex; align-items: center; gap: var(--space-2); }
@@ -355,7 +402,7 @@ const HOSTED_STYLE: &str = "
 .dot { flex: none; box-sizing: border-box; width: var(--space-2); height: var(--space-2);
   border: 1.5px solid var(--door-text-quiet); border-radius: var(--radius-full); }
 .awake { border-color: var(--door-primary); background: var(--door-primary); }
-.eject { text-align: center; color: var(--door-primary); font-weight: var(--weight-semibold); }
+.change, .eject { text-align: center; color: var(--door-primary); font-weight: var(--weight-semibold); }
 .row .acts { margin-top: var(--space-3); }
 ";
 
@@ -492,7 +539,7 @@ mod tests {
         let says = "LettersKeep all of itOpen when neededCancelAdd";
         assert_eq!(all(&up(adds)), says);
         let says =
-            "LettersDoneHostOn nowAll of it is on this computer2 copiesEject from this computer";
+            "LettersDoneHostOn nowAll of it is on this computer2 copiesChange hostEject from this computer";
         assert_eq!(all(&up(shows)), says);
     }
 
@@ -501,7 +548,7 @@ mod tests {
         let says = |card| all(&up(card));
         assert_eq!(
             says(shared(true, true, true)),
-            "LettersDoneHostStudy · On nowAll of it is on this computer2 copiesEject from this computer",
+            "LettersDoneHostStudy · On nowAll of it is on this computer2 copiesChange hostEject from this computer",
             "what is unsent is said when Eject is pressed"
         );
         let mut away = shared(false, true, false);
@@ -510,7 +557,7 @@ mod tests {
         }
         assert_eq!(
             says(away),
-            "LettersDoneHostStudy · Not reachable nowOpens when needed1 copyEject from this computer"
+            "LettersDoneHostStudy · Not reachable nowOpens when needed1 copyChange hostEject from this computer"
         );
         let mut off = shared(false, true, false);
         if let DriveCard::Shared { hold_off, .. } = &mut off {
@@ -520,7 +567,7 @@ mod tests {
         assert_eq!(
             all(&off),
             "LettersDoneHostStudy · Connection off on this computerAll of it is on this computer\
-             2 copiesEject from this computer"
+             2 copiesChange hostEject from this computer"
         );
         assert_eq!((count(&off, ".dot"), count(&off, ".awake")), (1, 0));
         // The computer whose host keeps it.
@@ -530,7 +577,7 @@ mod tests {
         }
         assert_eq!(
             says(here),
-            "LettersDoneHostStudy · On nowAll of it is on this computer1 copy, on this computer"
+            "LettersDoneHostStudy · On nowAll of it is on this computer1 copy, on this computerChange host"
         );
     }
 
@@ -541,7 +588,13 @@ mod tests {
         assert_eq!(count(&note, ".eject"), 0);
         for _ in 0..3 {
             tab(&mut note);
-            assert_eq!(count(&note, ".done.ring"), 1, "Done is all there is");
+            assert_eq!(count(&note, ".change .ring"), 1);
+            tab(&mut note);
+            assert_eq!(
+                count(&note, ".done.ring"),
+                1,
+                "Change host and Done are all there is"
+            );
         }
         key(&mut note, PromptKey::Enter);
         assert_eq!(told(&mut note).as_deref(), Some(r#""Closed""#));
@@ -555,9 +608,90 @@ mod tests {
 
         let mut note = up(shared(false, true, false));
         tab(&mut note);
+        tab(&mut note);
         assert_eq!(count(&note, ".eject .ring"), 1);
         key(&mut note, PromptKey::Enter);
         assert_eq!(told(&mut note).as_deref(), Some(r#""Eject""#));
+    }
+
+    /// **Every computer that has the drive can give it another host**: one that its host keeps it on,
+    /// one whose own host keeps it, one that does not reach the host, and one where no host is known to.
+    #[test]
+    fn a_hosted_drive_offers_change_host_on_every_computer() {
+        for card in [
+            shared(true, true, false),
+            shared(true, false, false),
+            shared(false, true, true),
+            no_host(1),
+        ] {
+            let mut note = up(card.clone());
+            assert_eq!(said(&note, ".change"), ["Change host"]);
+            click(&mut note, ".change");
+            assert_eq!(told(&mut note).as_deref(), Some(r#""ChangeHost""#));
+
+            let mut note = up(card);
+            tab(&mut note);
+            assert_eq!(count(&note, ".change .ring"), 1);
+            note.typed(&PromptKey::Enter, None, true, 9.0);
+            assert_eq!(told(&mut note), None, "it is held down");
+            key(&mut note, PromptKey::Enter);
+            assert_eq!(told(&mut note).as_deref(), Some(r#""ChangeHost""#));
+        }
+        // It is not beside the Eject that asks first.
+        let mut note = up(shared(true, true, true));
+        click(&mut note, ".eject");
+        assert_eq!(count(&note, ".change"), 0);
+        // A drive that is not on this computer yet has nothing to change.
+        assert_eq!(count(&up(add(false, false)), ".change"), 0);
+    }
+
+    /// As the daemon says a drive that no host is known here to keep.
+    fn no_host(copies: u32) -> DriveCard {
+        let mut card = shared(false, false, true);
+        if let DriveCard::Shared {
+            kept_by, copies: n, ..
+        } = &mut card
+        {
+            (*kept_by, *n) = (None, copies);
+        }
+        card
+    }
+
+    /// **A drive no host is known here to keep still has its card**, which says so, offers Change host
+    /// and ejects nothing.
+    #[test]
+    fn a_drive_no_host_keeps_here_says_so_and_offers_change_host() {
+        let (all_of_it, some) = (
+            "All of it is on this computer",
+            "Only some of it is on this computer",
+        );
+        for (holds, copies, says) in [
+            (DriveHolds::All, 0, some.to_owned()),
+            (DriveHolds::All, 1, format!("{all_of_it}1 copy")),
+            (DriveHolds::All, 2, format!("{all_of_it}2 copies")),
+            (DriveHolds::WhenNeeded, 0, some.to_owned()),
+            (DriveHolds::WhenNeeded, 1, format!("{some}1 copy")),
+        ] {
+            let mut card = no_host(copies);
+            if let DriveCard::Shared { holds: held, .. } = &mut card {
+                *held = holds;
+            }
+            let note = up(card);
+            assert_eq!(
+                all(&note),
+                format!("LettersDoneHostNone on this computer yet{says}Change host")
+            );
+            assert_eq!((count(&note, ".eject"), count(&note, ".dot")), (0, 0));
+        }
+        // One whose connection is off here is not that.
+        let mut off = no_host(1);
+        if let DriveCard::Shared { hold_off, .. } = &mut off {
+            *hold_off = true;
+        }
+        assert_eq!(
+            said(&up(off), ".value"),
+            ["Connection off on this computer"]
+        );
     }
 
     /// **Where something was not sent, Eject says so first**, and the second press ejects once what it
@@ -629,6 +763,7 @@ mod tests {
         for (card, selector) in [
             (add(false, true), ".choose"),
             (shared(true, true, false), ".eject"),
+            (shared(true, true, false), ".change"),
         ] {
             let mut note = Note::drive(card);
             lay_out(&mut note, Theme::Light);

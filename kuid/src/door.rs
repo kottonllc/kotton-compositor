@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! **The front door**: what a person meets in Kotton's window before their desk. The cards about a
-//! host on this computer, which come over it, are drawn here too.
+//! host on this computer and about giving a drive another host, which come over it, are drawn here
+//! too.
 //!
 //! The daemon asks one question at a time, and this is what each one is here: the fields it
 //! has, the answer it takes, and the card it is drawn on. The dim behind it, the keys and the
@@ -8,13 +9,14 @@
 //!
 //! A person answers one with its buttons, and Escape does nothing at the front door, but go back from
 //! the two that ask where a host is and which it is. It takes down a card about a host on this
-//! computer.
+//! computer, and on one about another host it is the button that changes nothing.
 
 use std::borrow::Cow;
 
 use kotton_wire::{
-    Doing, FoundHost, HostStop, Looked, PassphraseRefusal, PlatformPrompt, PromptAnswer,
-    RecoverStop, UnlockRefusal, WelcomeRefusal, WhyPassphrase, WordsRefusal,
+    Doing, DriveHolds, EarlierWords, FoundHost, HostChangeStop, HostStop, Looked,
+    PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal, WelcomeRefusal,
+    WhyPassphrase, WordsRefusal,
 };
 
 use crate::field::{
@@ -22,6 +24,7 @@ use crate::field::{
     PROMPT_DECLINE_ID, PROMPT_WAY_ID, WORDS,
 };
 use crate::host_line::{rest, Refused};
+use crate::pick::drawn_name;
 use crate::{escaped, Contrast, Motion, Theme, TOKENS_CSS};
 
 /// The fields of [`PlatformPrompt::Welcome`], in the order they are drawn.
@@ -68,7 +71,13 @@ pub(crate) fn asks(prompt: &PlatformPrompt) -> bool {
         | PlatformPrompt::Recovered { .. }
         | PlatformPrompt::HomeNetwork
         | PlatformPrompt::HostReady { .. }
-        | PlatformPrompt::HostStopped { .. } => true,
+        | PlatformPrompt::HostStopped { .. }
+        | PlatformPrompt::ChangeHost { .. }
+        | PlatformPrompt::HostAt { .. }
+        | PlatformPrompt::HostDigits { .. }
+        | PlatformPrompt::HostGone { .. }
+        | PlatformPrompt::HostChanged { .. }
+        | PlatformPrompt::HostChangeStopped { .. } => true,
         PlatformPrompt::DropTenant { .. } | PlatformPrompt::RemoveOperator { .. } => false,
     }
 }
@@ -77,6 +86,26 @@ pub(crate) fn asks(prompt: &PlatformPrompt) -> bool {
 /// its button answers it ([`answer`]).
 pub(crate) fn is_declined(prompt: &PlatformPrompt) -> bool {
     matches!(prompt, PlatformPrompt::HomeNetwork)
+}
+
+/// The line of the host file that `prompt`'s button beside the one that acts saves. Saving is the
+/// window's own ([`crate::host_file_save`]): the daemon is told nothing, and the card stays up.
+pub(crate) fn saves(prompt: &PlatformPrompt) -> Option<&str> {
+    match prompt {
+        PlatformPrompt::HostChanged { line, .. } => line.as_deref(),
+        _ => None,
+    }
+}
+
+/// Whether `prompt` asks for a yes or a no that is not to look like either is the one to press: its
+/// two buttons are drawn alike.
+fn is_even(prompt: &PlatformPrompt) -> bool {
+    matches!(
+        prompt,
+        PlatformPrompt::HostAt { .. }
+            | PlatformPrompt::HostDigits { .. }
+            | PlatformPrompt::HostGone { .. }
+    )
 }
 
 /// The hosts in the order their rows are drawn: the newest, then the others as they were given.
@@ -129,6 +158,13 @@ pub(crate) fn form(prompt: &PlatformPrompt) -> Form {
             Field::masked("Passphrase", FIELD_MAX),
             Field::masked("Passphrase again", FIELD_MAX),
         ]),
+        PlatformPrompt::ChangeHost { refused, .. } => Form::new(vec![Field::given(
+            "Paste what your new host gave you",
+            refused.map(Refused::Given),
+        )]),
+        PlatformPrompt::HostChangeStopped { why, .. } if why.gone() => {
+            Form::new(Vec::new()).with_a_way()
+        }
         _ if beside(prompt).is_some() => Form::new(Vec::new()),
         _ => Form::new(Vec::new()).only_acts(),
     }
@@ -149,6 +185,7 @@ fn ready(prompt: &PlatformPrompt, form: &Form) -> bool {
         PlatformPrompt::Unlock { .. } => !typed(form, 0).is_empty(),
         PlatformPrompt::RecoverWords { .. } => form.words_ready(),
         PlatformPrompt::HostLine { .. } => form.field(0).is_some_and(|f| f.whole_line().is_some()),
+        PlatformPrompt::ChangeHost { .. } => !typed(form, 0).trim().is_empty(),
         PlatformPrompt::NewPassphrase { .. } => {
             !typed(form, NEW).is_empty() && typed(form, NEW) == typed(form, NEW_AGAIN)
         }
@@ -171,19 +208,24 @@ fn beside(prompt: &PlatformPrompt) -> Option<&'static str> {
         PlatformPrompt::RecoverStopped {
             why: RecoverStop::NothingForTheseWords,
         } => "Try another host",
-        PlatformPrompt::HomeNetwork => "No",
+        PlatformPrompt::HomeNetwork | PlatformPrompt::HostDigits { .. } => "No",
         PlatformPrompt::HostStopped { why } if why.again() => "Close",
+        PlatformPrompt::ChangeHost { .. } | PlatformPrompt::HostGone { .. } => "Cancel",
+        PlatformPrompt::HostAt { .. } => "Back",
+        PlatformPrompt::HostChanged { line: Some(_), .. } => "Save host file",
+        PlatformPrompt::HostChangeStopped { why, .. } if why.again() => "Close",
         PlatformPrompt::RecoverStopped { .. } => "Check the line",
         _ => return None,
     })
 }
 
 /// What the text button under the others says: the way in for somebody whom the card's own question
-/// does not let in.
+/// does not let in, or that the host that did not answer is gone.
 fn way(prompt: &PlatformPrompt) -> Option<&'static str> {
     match prompt {
         PlatformPrompt::Welcome { .. } => Some("I already have an identity"),
         PlatformPrompt::Unlock { .. } => Some("Forgot your passphrase?"),
+        PlatformPrompt::HostChangeStopped { why, .. } if why.gone() => Some("It\u{2019}s gone"),
         _ => None,
     }
 }
@@ -195,7 +237,22 @@ pub(crate) fn answer(prompt: &PlatformPrompt, form: &Form, said: Said) -> Option
         (PlatformPrompt::RecoveryOffer, Said::Decline) => Some(PromptAnswer::Later),
         (PlatformPrompt::HomeNetwork, Said::Decline) => Some(PromptAnswer::No),
         (PlatformPrompt::HostStopped { .. }, Said::Decline | Said::Escape)
-        | (PlatformPrompt::HostReady { .. }, Said::Escape) => Some(PromptAnswer::Seen),
+        | (PlatformPrompt::HostChangeStopped { .. }, Said::Decline | Said::Escape)
+        | (PlatformPrompt::HostReady { .. } | PlatformPrompt::HostChanged { .. }, Said::Escape) => {
+            Some(PromptAnswer::Seen)
+        }
+        (PlatformPrompt::ChangeHost { .. }, Said::Escape) => Some(PromptAnswer::Back),
+        (
+            PlatformPrompt::HostAt { .. }
+            | PlatformPrompt::HostDigits { .. }
+            | PlatformPrompt::HostGone { .. },
+            Said::Decline | Said::Escape,
+        ) => Some(PromptAnswer::No),
+        // It saves, which answers nothing.
+        (PlatformPrompt::HostChanged { .. }, Said::Decline) => None,
+        (PlatformPrompt::HostChangeStopped { .. }, Said::Way) if way(prompt).is_some() => {
+            Some(PromptAnswer::Gone)
+        }
         (PlatformPrompt::HostWhere, Said::Choice(0)) => Some(PromptAnswer::AtHome),
         (PlatformPrompt::HostWhere, Said::Choice(1)) => Some(PromptAnswer::Elsewhere),
         (PlatformPrompt::WhichHost { hosts }, Said::Choice(n)) => newest_first(hosts)
@@ -220,8 +277,16 @@ pub(crate) fn answer(prompt: &PlatformPrompt, form: &Form, said: Said) -> Option
             }
             PlatformPrompt::RecoverStopped { .. } => Some(PromptAnswer::Again),
             PlatformPrompt::RecoveryOffer => Some(PromptAnswer::Now),
-            PlatformPrompt::HomeNetwork => Some(PromptAnswer::Yes),
+            PlatformPrompt::HomeNetwork
+            | PlatformPrompt::HostAt { .. }
+            | PlatformPrompt::HostDigits { .. }
+            | PlatformPrompt::HostGone { .. } => Some(PromptAnswer::Yes),
+            // As it was given: what reads it is the daemon.
+            PlatformPrompt::ChangeHost { .. } => secret(0).map(PromptAnswer::HostGiven),
             PlatformPrompt::HostStopped { why } if why.again() => Some(PromptAnswer::Again),
+            PlatformPrompt::HostChangeStopped { why, .. } if why.again() => {
+                Some(PromptAnswer::Again)
+            }
             _ => Some(PromptAnswer::Seen),
         },
         _ => None,
@@ -291,7 +356,11 @@ fn refusal(prompt: &PlatformPrompt, form: &Form) -> Option<String> {
             }
             Wrong::NotWords => "What you pasted is not a set of recovery words.".to_owned(),
         }),
-        PlatformPrompt::HostLine { .. } => {
+        PlatformPrompt::HostChanged { .. } => {
+            let saved = form.saved()?.as_ref();
+            saved.err().map(|why| why.words().to_owned())
+        }
+        PlatformPrompt::HostLine { .. } | PlatformPrompt::ChangeHost { .. } => {
             let refused = form.field(0).and_then(Field::refused);
             refused.map(|why| why.words().to_owned())
         }
@@ -304,6 +373,8 @@ struct Card {
     title: String,
     /// A paragraph each.
     lede: Vec<String>,
+    /// Six digits to compare, drawn large between the title and the note.
+    digits: String,
     /// Drawn under the fields.
     note: Cow<'static, str>,
     /// Drawn between the text and the buttons. What is zeroed of it is said where it is built.
@@ -336,10 +407,80 @@ fn welcome_back(name: &str) -> String {
     }
 }
 
+/// The most characters drawn of a host's name, or of a folder's: a card does not scroll.
+const CALLED_CHARS: usize = 64;
+
+/// What this computer calls a host, escaped, or `unnamed` where it has no name for it.
+fn called(host: &Option<String>, unnamed: &str) -> String {
+    match host {
+        Some(host) => escaped(&drawn_name(host, CALLED_CHARS)),
+        None => unnamed.to_owned(),
+    }
+}
+
+/// What is said where a host was not changed, or not wholly: the title and a line. `host` is the one
+/// that `why` is about.
+fn not_changed(why: HostChangeStop, host: &Option<String>) -> (&'static str, String) {
+    let title = match why {
+        HostChangeStop::BothHold => "Almost done",
+        HostChangeStop::NotThereYet => "Not finished",
+        _ => "Not changed",
+    };
+    let old = called(host, "Your old host");
+    let new = called(host, "Your new host");
+    let says = match why {
+        HostChangeStop::RunItElsewhere => {
+            "Change host from the computer where you made your identity, or last used your recovery \
+             words."
+        }
+        HostChangeStop::NotHeld => {
+            "This computer doesn\u{2019}t have that host. Add this computer again from one that uses \
+             it."
+        }
+        HostChangeStop::NotThatHost => "What answered there is not that host. Nothing was changed.",
+        // It may be another of their hosts than the new one.
+        HostChangeStop::NoAnswer => match host {
+            Some(_) => return (title, format!("{new} did not answer. Nothing was changed.")),
+            None => "Nothing answered there. Nothing was changed.",
+        },
+        HostChangeStop::NotAdmitted => {
+            "That host doesn\u{2019}t know this computer yet. Add this computer again from one that \
+             uses it."
+        }
+        HostChangeStop::DigitsDiffer => {
+            "The digits did not match. Nothing was given to that host."
+        }
+        HostChangeStop::NotTaken => "That host could not be added. Nothing was changed.",
+        // The change may have been made before, all but the copy this host still holds.
+        HostChangeStop::OldHostSilent => {
+            return (title, format!("{old} did not answer."))
+        }
+        HostChangeStop::CopyNotKept => {
+            let says = format!("{new} could not keep what gets you back in. Nothing was changed.");
+            return (title, says);
+        }
+        // With no name for a host, it may be that none is known here to keep the drive.
+        HostChangeStop::NotChanged => match host {
+            Some(_) => return (title, format!("This drive is still kept by {old}.")),
+            None => "This drive is where it was.",
+        },
+        HostChangeStop::BothHold => {
+            let says = format!("Your new host keeps this drive now. {old} still holds its copy.");
+            return (title, says);
+        }
+        HostChangeStop::NotThereYet => {
+            return (title, format!("{new} doesn\u{2019}t have all of this drive yet."))
+        }
+        HostChangeStop::Failed => "Kotton could not finish. What this computer has is still here.",
+    };
+    (title, says.to_owned())
+}
+
 fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
     let plain = |title: &str, lede: &[&str], act| Card {
         title: title.to_owned(),
         lede: lede.iter().map(|p| (*p).to_owned()).collect(),
+        digits: String::new(),
         note: "".into(),
         words: String::new(),
         act,
@@ -392,6 +533,8 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
                 Doing::LookingForYourHost => (back, "Looking for your host"),
                 Doing::BringingThingsBack => (back, "Bringing your things back"),
                 Doing::SettingUpYourHost => ("Setting up your host\u{2026}", FIREWALL),
+                Doing::ReachingYourHost => ("Changing host\u{2026}", "Reaching your host"),
+                Doing::MovingYourDrive => ("Changing host\u{2026}", "Moving your drive"),
             };
             Card {
                 note: note.into(),
@@ -466,6 +609,7 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
             things,
             words_retired,
             still_coming,
+            alone,
         } => {
             let more = match things {
                 _ if *still_coming => " Your things are still coming.".to_owned(),
@@ -476,6 +620,10 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
                 ),
             };
             let mut lede = vec![format!("Your identity is on this computer again.{more}")];
+            if *alone {
+                let host = "It came from this computer alone, and not from your host.";
+                lede.push(host.to_owned());
+            }
             if *words_retired > 0 {
                 let only = "The words you used are now the only set that brings it back.";
                 lede.push(only.to_owned());
@@ -520,7 +668,96 @@ fn card(prompt: &PlatformPrompt, form: &Form) -> Card {
                 "I have written them down",
             )
         },
-        _ => plain(
+        PlatformPrompt::ChangeHost { kept_by, .. } => {
+            let kept = kept_by
+                .is_some()
+                .then(|| format!("Kept by {}.", called(kept_by, "")));
+            Card {
+                lede: kept.into_iter().collect(),
+                ..plain("Change host", &[], "Continue")
+            }
+        }
+        // A yes moves the drive too, where that host does not keep it, and the card is not told which.
+        PlatformPrompt::HostAt { host, address } => Card {
+            lede: vec![format!(
+                "This is the address you were given for {}. If this drive isn\u{2019}t there yet, it moves \
+                 there.",
+                called(host, "your host")
+            )],
+            ..plain(&format!("Connect to {}?", escaped(address)), &[], "Connect")
+        },
+        PlatformPrompt::HostDigits { digits } => Card {
+            digits: escaped(&match digits.split_at_checked(3) {
+                Some((a, b)) if digits.len() == 6 => format!("{a} {b}"),
+                _ => digits.clone(),
+            }),
+            note: "Your new host shows six digits too. It will see your network address while \
+                   Kotton is open."
+                .into(),
+            ..plain("Do these match?", &[], "Yes")
+        },
+        PlatformPrompt::HostGone { host, holds, words } => {
+            let left = match holds {
+                DriveHolds::All => {
+                    "This computer has all of this drive and will put it on the new host.".to_owned()
+                }
+                DriveHolds::WhenNeeded => format!(
+                    "This computer has only the files it opened. The rest was on {} and will be lost.",
+                    called(host, "your old host")
+                ),
+            };
+            let words = match words {
+                EarlierWords::NoneMade => None,
+                EarlierWords::StillWork => Some("Your recovery words will still work."),
+                EarlierWords::SomeLost => Some("Some of your recovery words will stop working."),
+                EarlierWords::AllLost => {
+                    Some("Your recovery words will stop working. Make new ones after.")
+                }
+            };
+            Card {
+                lede: std::iter::once(left)
+                    .chain(words.map(str::to_owned))
+                    .collect(),
+                ..plain(
+                    &format!("Replace {}?", called(host, "your old host")),
+                    &[],
+                    "Replace",
+                )
+            }
+        }
+        PlatformPrompt::HostChanged {
+            kept_by,
+            line,
+            moved,
+        } => {
+            let says = match form.saved() {
+                Some(Ok(folder)) => Some(format!(
+                    "Saved in {}. Keep it with your files, not with your words.",
+                    called(&Some(folder.clone()), "")
+                )),
+                _ if *moved && line.is_some() => Some(format!(
+                    "Your other computers need this file to find {}.",
+                    called(kept_by, "your new host")
+                )),
+                _ => None,
+            };
+            let new = if *moved { "your new host" } else { "your host" };
+            Card {
+                lede: says.into_iter().collect(),
+                ..plain(&format!("Kept by {}", called(kept_by, new)), &[], "Done")
+            }
+        }
+        PlatformPrompt::HostChangeStopped { why, host } => {
+            let (title, says) = not_changed(*why, host);
+            Card {
+                lede: vec![says],
+                ..plain(title, &[], if why.again() { "Try again" } else { "Close" })
+            }
+        }
+        // The last two are drawn by `prompt_html`.
+        PlatformPrompt::NoDesk
+        | PlatformPrompt::DropTenant { .. }
+        | PlatformPrompt::RemoveOperator { .. } => plain(
             "Kotton could not open",
             &["Close it and start it again."],
             "Close",
@@ -542,6 +779,7 @@ pub(crate) fn html(
     let Card {
         title,
         lede,
+        digits,
         note,
         words,
         act,
@@ -607,8 +845,9 @@ pub(crate) fn html(
     } else {
         let acts = format!(
             "<div class=\"acts\">{later}\
-             <div class=\"act go{shut}{on_act}\" id=\"{PROMPT_ACT_ID}\" role=\"button\" \
+             <div class=\"act {go}{shut}{on_act}\" id=\"{PROMPT_ACT_ID}\" role=\"button\" \
              aria-disabled=\"{disabled}\">{act}</div></div>",
+            go = if is_even(prompt) { "later" } else { "go" },
             shut = if shut { " shut" } else { "" },
             disabled = shut,
             on_act = ring(Focus::Act),
@@ -621,6 +860,9 @@ pub(crate) fn html(
             ring(Focus::Way)
         )
     });
+    let refused = part("refused", &refusal(prompt, form).unwrap_or_default());
+    // The one field is the whole card, and what is wrong with it is said under it.
+    let under = matches!(prompt, PlatformPrompt::ChangeHost { .. });
     format!(
         "<html data-theme=\"{theme}\" data-contrast=\"{contrast}\"><head><style>{TOKENS_CSS}\n\
          html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; }}\n\
@@ -637,7 +879,11 @@ pub(crate) fn html(
            line-height: var(--leading-title); letter-spacing: var(--tracking-tight);\n\
            overflow-wrap: anywhere; }}\n\
          .lede {{ margin-top: var(--space-2); font-size: var(--text-callout);\n\
-           line-height: var(--leading-callout); color: var(--color-text-secondary); }}\n\
+           line-height: var(--leading-callout); color: var(--color-text-secondary);\n\
+           overflow-wrap: anywhere; }}\n\
+         .digits {{ text-align: center; font-size: var(--text-display);\n\
+           line-height: var(--leading-display); font-weight: var(--weight-medium);\n\
+           letter-spacing: var(--tracking-wide); }}\n\
          .refused {{ font-size: var(--text-callout); line-height: var(--leading-callout);\n\
            color: var(--door-danger); }}\n\
          .note {{ font-size: var(--text-footnote); line-height: var(--leading-footnote);\n\
@@ -689,12 +935,14 @@ pub(crate) fn html(
          </style></head><body>\n\
          <div class=\"card\" role=\"dialog\" aria-label=\"{title}\">\
          <div><div class=\"title\" role=\"heading\">{title}</div>{lede}</div>\
-         {refused}{fields}{track}{note}{words}{acts}{way}</div>\n\
+         {refused}{fields}{under}{track}{digits}{note}{words}{acts}{way}</div>\n\
          </body></html>",
         theme = theme.attr(),
         contrast = contrast.attr(),
         lede = lede.iter().map(|p| part("lede", p)).collect::<String>(),
-        refused = part("refused", &refusal(prompt, form).unwrap_or_default()),
+        refused = if under { "" } else { &refused },
+        under = if under { &refused } else { "" },
+        digits = part("digits", &digits),
         fields = form.html(),
         note = part("note", &note),
         words = part("words", &words),
@@ -705,10 +953,11 @@ pub(crate) fn html(
 mod tests {
     use super::*;
     use crate::field::PromptKey;
+    use crate::host_file_save::NotSaved;
     use crate::host_line::tests::{host, others};
     use crate::{ime_requests, PromptIme, PromptLayer};
     use kotton_wire::ipc::SecretText;
-    use kotton_wire::LineRefusal;
+    use kotton_wire::{GivenRefusal, LineRefusal};
 
     /// Made up, and no identity's.
     const WORDS: &str = "amber basket candle dolphin ember forest garden harbor island jacket \
@@ -793,7 +1042,159 @@ mod tests {
             things,
             words_retired,
             still_coming,
+            alone: false,
         }
+    }
+
+    fn study() -> Option<String> {
+        Some("Study".into())
+    }
+
+    fn change(kept_by: Option<String>, refused: Option<GivenRefusal>) -> PlatformPrompt {
+        PlatformPrompt::ChangeHost { kept_by, refused }
+    }
+
+    fn host_at(host: Option<String>) -> PlatformPrompt {
+        PlatformPrompt::HostAt {
+            host,
+            address: "203.0.113.9:7710".into(),
+        }
+    }
+
+    fn digits() -> PlatformPrompt {
+        PlatformPrompt::HostDigits {
+            digits: "798095".into(),
+        }
+    }
+
+    fn gone(host: Option<String>, holds: DriveHolds, words: EarlierWords) -> PlatformPrompt {
+        PlatformPrompt::HostGone { host, holds, words }
+    }
+
+    fn changed(kept_by: Option<String>, line: Option<String>, moved: bool) -> PlatformPrompt {
+        PlatformPrompt::HostChanged {
+            kept_by,
+            line,
+            moved,
+        }
+    }
+
+    fn stopped(why: HostChangeStop, host: Option<String>) -> PlatformPrompt {
+        PlatformPrompt::HostChangeStopped { why, host }
+    }
+
+    const EARLIER: [EarlierWords; 4] = [
+        EarlierWords::NoneMade,
+        EarlierWords::StillWork,
+        EarlierWords::SomeLost,
+        EarlierWords::AllLost,
+    ];
+
+    /// Each reason a host was not changed: the title, and the line where the host it is about has a
+    /// name and where it has none.
+    const CHANGE_STOPS: [(HostChangeStop, &str, &str, &str); 13] = [
+        (
+            HostChangeStop::RunItElsewhere,
+            "Not changed",
+            "Change host from the computer where you made your identity, or last used your recovery words.",
+            "Change host from the computer where you made your identity, or last used your recovery words.",
+        ),
+        (
+            HostChangeStop::NotHeld,
+            "Not changed",
+            "This computer doesn\u{2019}t have that host. Add this computer again from one that uses it.",
+            "This computer doesn\u{2019}t have that host. Add this computer again from one that uses it.",
+        ),
+        (
+            HostChangeStop::NotThatHost,
+            "Not changed",
+            "What answered there is not that host. Nothing was changed.",
+            "What answered there is not that host. Nothing was changed.",
+        ),
+        (
+            HostChangeStop::NoAnswer,
+            "Not changed",
+            "Study did not answer. Nothing was changed.",
+            "Nothing answered there. Nothing was changed.",
+        ),
+        (
+            HostChangeStop::NotAdmitted,
+            "Not changed",
+            "That host doesn\u{2019}t know this computer yet. Add this computer again from one that uses it.",
+            "That host doesn\u{2019}t know this computer yet. Add this computer again from one that uses it.",
+        ),
+        (
+            HostChangeStop::DigitsDiffer,
+            "Not changed",
+            "The digits did not match. Nothing was given to that host.",
+            "The digits did not match. Nothing was given to that host.",
+        ),
+        (
+            HostChangeStop::NotTaken,
+            "Not changed",
+            "That host could not be added. Nothing was changed.",
+            "That host could not be added. Nothing was changed.",
+        ),
+        (
+            HostChangeStop::OldHostSilent,
+            "Not changed",
+            "Study did not answer.",
+            "Your old host did not answer.",
+        ),
+        (
+            HostChangeStop::CopyNotKept,
+            "Not changed",
+            "Study could not keep what gets you back in. Nothing was changed.",
+            "Your new host could not keep what gets you back in. Nothing was changed.",
+        ),
+        (
+            HostChangeStop::NotChanged,
+            "Not changed",
+            "This drive is still kept by Study.",
+            "This drive is where it was.",
+        ),
+        (
+            HostChangeStop::BothHold,
+            "Almost done",
+            "Your new host keeps this drive now. Study still holds its copy.",
+            "Your new host keeps this drive now. Your old host still holds its copy.",
+        ),
+        (
+            HostChangeStop::NotThereYet,
+            "Not finished",
+            "Study doesn\u{2019}t have all of this drive yet.",
+            "Your new host doesn\u{2019}t have all of this drive yet.",
+        ),
+        (
+            HostChangeStop::Failed,
+            "Not changed",
+            "Kotton could not finish. What this computer has is still here.",
+            "Kotton could not finish. What this computer has is still here.",
+        ),
+    ];
+
+    /// Every card about giving a drive another host, with a name for each host and with none.
+    fn changes() -> Vec<PlatformPrompt> {
+        let mut all = vec![
+            working(Doing::ReachingYourHost),
+            working(Doing::MovingYourDrive),
+            digits(),
+        ];
+        for host in [study(), None] {
+            let refusals = [GivenRefusal::NotRead, GivenRefusal::OnlySaysWhere];
+            for refused in [None].into_iter().chain(refusals.map(Some)) {
+                all.push(change(host.clone(), refused));
+            }
+            all.push(host_at(host.clone()));
+            for holds in [DriveHolds::All, DriveHolds::WhenNeeded] {
+                all.extend(EARLIER.map(|words| gone(host.clone(), holds, words)));
+            }
+            for line in [Some(self::host()), None] {
+                all.extend([true, false].map(|moved| changed(host.clone(), line.clone(), moved)));
+            }
+            all.extend(CHANGE_STOPS.map(|(why, ..)| stopped(why, host.clone())));
+        }
+        all
     }
 
     fn looked(looked: Looked) -> PlatformPrompt {
@@ -848,6 +1249,7 @@ mod tests {
             PlatformPrompt::HostReady { line: host() },
         ]);
         all.extend(HOST_STOPS.map(|(why, ..)| PlatformPrompt::HostStopped { why }));
+        all.extend(changes());
         all
     }
 
@@ -898,6 +1300,32 @@ mod tests {
             p.form.take_line(Err(why));
             pages.push(drawn(&p));
             assert!(pages.last().unwrap().contains(why.words()));
+        }
+        for why in [
+            Refused::TooLong,
+            Refused::FileTooLarge,
+            Refused::FileNotALine,
+            Refused::FileNotRead,
+            Refused::ManyFiles,
+            Refused::NoDialog,
+            Refused::NotAHostFile,
+        ] {
+            let mut p = PromptLayer::new(1, change(study(), None));
+            p.form.take_line(Err(why));
+            pages.push(drawn(&p));
+            assert!(pages.last().unwrap().contains(why.words()));
+        }
+        for saved in [
+            Ok("Documents".to_owned()),
+            Err(NotSaved::NoDialog),
+            Err(NotSaved::NotWritten),
+            Err(NotSaved::NameTaken),
+        ] {
+            let mut p = PromptLayer::new(1, changed(study(), Some(host()), true));
+            p.form.host_file_saved(saved.clone());
+            pages.push(drawn(&p));
+            let says = saved.map_or_else(|why| why.words().to_owned(), |folder| folder + ". Keep");
+            assert!(pages.last().unwrap().contains(&says));
         }
         for paste in [
             [WORDS, "extra"].join(" "),
@@ -1388,6 +1816,319 @@ mod tests {
         assert!(page.contains(">Bringing your things back<") && !page.contains("role=\"button\""));
     }
 
+    /// What a card says under its title, a paragraph each.
+    fn ledes(page: &str) -> Vec<&str> {
+        let after = page.split("<div class=\"lede\">").skip(1);
+        after.map(|p| p.split('<').next().unwrap()).collect()
+    }
+
+    /// A press in the middle of what `id` names.
+    fn press_on(p: &mut PromptLayer, id: &str) -> crate::PromptEnd {
+        p.lay_out(SIZE, 1.0, Theme::Light, Contrast::Standard, 0.0);
+        let (x0, y0, x1, y1) = rect(p, &format!("#{id}"));
+        p.press((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0)
+    }
+
+    /// **Nothing is chosen for the person where a host is connected to, compared or replaced**: the
+    /// two buttons look alike, neither has the focus, Enter and a space press neither, and Escape is
+    /// the one that changes nothing.
+    #[test]
+    fn the_digits_and_the_replace_cards_preselect_nothing_and_escape_is_no() {
+        let (yes, no) = (Some(Some(PromptAnswer::Yes)), Some(Some(PromptAnswer::No)));
+        let lost = gone(study(), DriveHolds::WhenNeeded, EarlierWords::AllLost);
+        for (prompt, title, says) in [
+            (digits(), ">Do these match?<", ["No", "Yes"]),
+            (lost, ">Replace Study?<", ["Cancel", "Replace"]),
+            (
+                host_at(study()),
+                ">Connect to 203.0.113.9:7710?<",
+                ["Back", "Connect"],
+            ),
+        ] {
+            let page = read(&page(&prompt));
+            assert!(page.contains(&title.to_ascii_lowercase()), "{page}");
+            assert_eq!(buttons(&page), says.map(str::to_ascii_lowercase));
+            assert_eq!(page.matches("class=\"act later\"").count(), 2);
+            for chosen in ["act go", "focused", "aria-checked"] {
+                assert!(!page.contains(chosen), "{chosen}: {page}");
+            }
+            let mut p = laid_out(prompt.clone(), SIZE);
+            assert_eq!(p.form.focus(), Focus::Nowhere);
+            for key in [PromptKey::Enter, text(" ")] {
+                assert_eq!(p.key(key), None);
+            }
+            assert_eq!(answers(&prompt), [yes.clone(), no.clone(), no.clone()]);
+            assert_eq!(press_on(&mut p, PROMPT_ACT_ID), yes);
+            assert_eq!(press_on(&mut p, PROMPT_DECLINE_ID), no);
+            p.key(TAB);
+            assert_eq!(
+                p.key(PromptKey::Enter),
+                no,
+                "the first is the one that changes nothing"
+            );
+        }
+        let page = page(&digits());
+        assert!(page.contains("<div class=\"digits\">798 095</div>"));
+        assert!(page.contains(
+            ">Your new host shows six digits too. It will see your network address while Kotton \
+             is open.<"
+        ));
+    }
+
+    /// **A yes that moves the drive says so**, and the card does not say that it will where it may
+    /// not.
+    #[test]
+    fn the_address_card_says_that_the_drive_may_move() {
+        for (host, called) in [(study(), "Study"), (None, "your host")] {
+            let says = format!(
+                "This is the address you were given for {called}. If this drive isn\u{2019}t there yet, it \
+                 moves there."
+            );
+            assert_eq!(ledes(&page(&host_at(host))), [says]);
+        }
+    }
+
+    #[test]
+    fn its_gone_is_drawn_only_where_the_stop_offers_it() {
+        for (why, title, named, unnamed) in CHANGE_STOPS {
+            for (host, says) in [(study(), named), (None, unnamed)] {
+                let prompt = stopped(why, host);
+                let page = page(&prompt);
+                assert!(page.contains(&format!(">{title}<")), "{why:?}");
+                assert_eq!(ledes(&page), [says], "{why:?}");
+                let mut drawn = vec!["Close"];
+                drawn.extend(why.again().then_some("Try again"));
+                drawn.extend(why.gone().then_some("It\u{2019}s gone"));
+                assert_eq!(buttons(&page), drawn, "{why:?}");
+                let seen = Some(Some(PromptAnswer::Seen));
+                let [act, decline, escape] = answers(&prompt);
+                assert_eq!((&decline, &escape), (&seen, &seen));
+                let again = Some(Some(PromptAnswer::Again));
+                assert_eq!(act, if why.again() { again } else { seen });
+                let mut p = PromptLayer::new(1, prompt);
+                let gone = why.gone().then_some(Some(PromptAnswer::Gone));
+                assert_eq!(p.end(Said::Way), gone, "{why:?}");
+                if why.gone() {
+                    assert_eq!(press_on(&mut p, PROMPT_WAY_ID), gone);
+                }
+            }
+        }
+        assert_eq!(
+            CHANGE_STOPS.iter().filter(|(why, ..)| why.gone()).count(),
+            1
+        );
+    }
+
+    /// **What a host gave goes to the daemon as it was given, and is nowhere on the card**, typed,
+    /// pasted or from a file, and in nothing that is printed. The card that comes back has none of it.
+    #[test]
+    fn what_a_host_gave_is_sent_whole_and_not_drawn_back() {
+        let [.., invite] = others();
+        for given in [invite.as_str(), &host(), "<b>nothing a host gives</b>"] {
+            let sent = Some(Some(PromptAnswer::HostGiven(SecretText::new(given))));
+            let mut typed = PromptLayer::new(1, change(study(), None));
+            let mut pasted = PromptLayer::new(1, change(study(), None));
+            let mut over = PromptLayer::new(1, change(study(), Some(GivenRefusal::NotRead)));
+            let mut from_a_file = PromptLayer::new(1, change(None, None));
+            for key in given.chars() {
+                typed.key(text(&key.to_string()));
+            }
+            pasted.form.paste(&format!("{given}\r\n"));
+            over.key(text("something else"));
+            over.form.paste(given);
+            from_a_file.form.take_line(Ok(given.into()));
+            for p in [&mut typed, &mut pasted, &mut over, &mut from_a_file] {
+                let page = read(&drawn(p));
+                // The title, the line and the buttons aside, what is drawn is dots.
+                let field = page.split("id=\"prompt-line-0\">").nth(1).unwrap();
+                let field = field.split("</div>").next().unwrap();
+                let mut drawn = String::new();
+                for part in field.split('<') {
+                    drawn += part.split_once('>').map_or(part, |(_, text)| text);
+                }
+                assert_eq!(drawn.replace('\u{2022}', ""), "\u{2026}", "{given}");
+                assert!(!page.contains("class=\"refused\"") && !page.contains(">show<"));
+                let end = p.key(PromptKey::Enter);
+                assert!(!format!("{end:?}").contains(given));
+                assert_eq!(end, sent);
+            }
+            // A press in the field, or two, show none of it, and what is pasted next is all there is.
+            pasted.lay_out(SIZE, 1.0, Theme::Light, Contrast::Standard, 0.0);
+            assert_eq!(press_on(&mut pasted, "prompt-line-0"), None);
+            assert_eq!(press_on(&mut pasted, "prompt-line-0"), None);
+            pasted.form.paste("another");
+            let another = PromptAnswer::HostGiven(SecretText::new("another"));
+            assert_eq!(pasted.key(PromptKey::Enter), Some(Some(another)));
+        }
+    }
+
+    #[test]
+    fn what_a_host_gave_is_asked_for_in_one_field_with_a_file_beside_it() {
+        let empty = page(&change(study(), None));
+        assert!(empty.contains(">Change host<") && empty.contains(">Choose a file<"));
+        assert!(empty.contains(">Paste what your new host gave you<"));
+        assert!(!empty.contains("class=\"label\"") && !empty.contains("Use this computer"));
+        assert_eq!(ledes(&empty), ["Kept by Study."]);
+        // With no name the host may have none here, or there may be no host.
+        assert!(ledes(&page(&change(None, None))).is_empty());
+
+        let back = Some(Some(PromptAnswer::Back));
+        let prompt = change(study(), None);
+        assert_eq!(answers(&prompt), [None, back.clone(), back.clone()]);
+        let mut p = laid_out(prompt, SIZE);
+        assert_eq!(p.form.focus(), Focus::Field(0));
+        assert_eq!(p.key(PromptKey::Enter), None, "nothing was given");
+        p.key(text(" "));
+        assert_eq!(p.key(PromptKey::Enter), None, "a space is nothing");
+        assert_eq!(p.ime(kurbo::Point::ZERO), PromptIme::Off);
+        assert_eq!(press_aside(&mut p), None);
+        assert!(p.file == crate::LineFile::Asked);
+
+        for (why, says) in [
+            (GivenRefusal::NotRead, "That is not something a host gives."),
+            (
+                GivenRefusal::OnlySaysWhere,
+                "That says where a host is. Paste its invite to use it.",
+            ),
+        ] {
+            let mut p = laid_out(change(study(), Some(why)), SIZE);
+            assert!(drawn(&p).contains(&format!("<div class=\"refused\">{says}</div>")));
+            assert!(
+                rect(&p, ".refused").1 >= rect(&p, ".well").3,
+                "under the field"
+            );
+            p.key(text("k"));
+            assert!(!drawn(&p).contains("class=\"refused\""));
+        }
+        // An invite is not read from a file, and the card says where it goes.
+        let mut p = PromptLayer::new(1, change(study(), None));
+        let invite = Refused::Line(LineRefusal::AnotherKind);
+        p.form.take_line(Err(invite));
+        assert!(drawn(&p).contains(Refused::NotAHostFile.words()));
+        p.form.paste(&"x".repeat(5000));
+        assert!(drawn(&p).contains(Refused::TooLong.words()));
+        assert_eq!(p.key(PromptKey::Enter), None);
+    }
+
+    /// **The card that replaces a host says what is lost before the person says yes**: what of the
+    /// drive, and which of the recovery words they made.
+    #[test]
+    fn the_replace_card_says_what_becomes_of_each_answer_about_earlier_words() {
+        let all = "This computer has all of this drive and will put it on the new host.";
+        let some = "This computer has only the files it opened. The rest was on Study and will be \
+                    lost.";
+        let old = some.replace("Study", "your old host");
+        for (holds, host, files) in [
+            (DriveHolds::All, study(), all),
+            (DriveHolds::WhenNeeded, study(), some),
+            (DriveHolds::WhenNeeded, None, old.as_str()),
+        ] {
+            for (words, says) in [
+                (EarlierWords::NoneMade, None),
+                (
+                    EarlierWords::StillWork,
+                    Some("Your recovery words will still work."),
+                ),
+                (
+                    EarlierWords::SomeLost,
+                    Some("Some of your recovery words will stop working."),
+                ),
+                (
+                    EarlierWords::AllLost,
+                    Some("Your recovery words will stop working. Make new ones after."),
+                ),
+            ] {
+                let page = page(&gone(host.clone(), holds, words));
+                let lines: Vec<&str> = std::iter::once(files).chain(says).collect();
+                assert_eq!(ledes(&page), lines, "{holds:?} {words:?}");
+            }
+        }
+        let unnamed = page(&gone(None, DriveHolds::All, EarlierWords::NoneMade));
+        assert!(unnamed.contains(">Replace your old host?<"));
+    }
+
+    /// **Save host file answers nothing and leaves the card up**, and the line is then where the file
+    /// is. There is no file to save where the daemon gave no line.
+    #[test]
+    fn save_host_file_is_the_windows_own_and_the_card_stays() {
+        let prompt = changed(study(), Some(host()), true);
+        let mut p = laid_out(prompt.clone(), SIZE);
+        let page = drawn(&p);
+        assert!(page.contains(">Kept by Study<"));
+        assert_eq!(buttons(&page), ["Save host file", "Done"]);
+        let find = "Your other computers need this file to find Study.";
+        assert_eq!(ledes(&page), [find]);
+        assert!(!read(&page).contains("9f3a"), "the line is not drawn");
+        let seen = Some(Some(PromptAnswer::Seen));
+        assert_eq!(answers(&prompt), [seen.clone(), None, seen.clone()]);
+        assert_eq!(press_on(&mut p, PROMPT_DECLINE_ID), None);
+        assert!(p.file == crate::LineFile::Asked);
+        p.form.host_file_saved(Ok("<b>Documents".into()));
+        let saved = "Saved in &lt;b&gt;Documents. Keep it with your files, not with your words.";
+        assert_eq!(ledes(&drawn(&p)), [saved]);
+        assert_eq!(buttons(&drawn(&p)), ["Save host file", "Done"]);
+        p.form.host_file_saved(Err(NotSaved::NotWritten));
+        assert_eq!(ledes(&drawn(&p)), [find]);
+        assert!(drawn(&p).contains(NotSaved::NotWritten.words()));
+        assert_eq!(press_on(&mut p, PROMPT_ACT_ID), seen);
+
+        let none = changed(None, None, true);
+        let mut p = PromptLayer::new(1, none.clone());
+        assert_eq!(p.end(Said::Decline), None);
+        assert!(p.file == crate::LineFile::None);
+        let page = self::page(&none);
+        assert!(page.contains(">Kept by your new host<") && ledes(&page).is_empty());
+        assert_eq!(buttons(&page), ["Done"]);
+        let there = self::page(&changed(None, Some(host()), false));
+        assert!(there.contains(">Kept by your host<") && ledes(&there).is_empty());
+    }
+
+    #[test]
+    fn a_change_of_host_says_what_is_being_done() {
+        for (doing, says) in [
+            (Doing::ReachingYourHost, ">Reaching your host<"),
+            (Doing::MovingYourDrive, ">Moving your drive<"),
+        ] {
+            let page = page(&working(doing));
+            assert!(page.contains(">Changing host\u{2026}<") && page.contains(says));
+            assert!(buttons(&page).is_empty());
+        }
+    }
+
+    #[test]
+    fn who_is_back_without_their_host_is_told_so() {
+        let mut prompt = recovered(3, 0, false);
+        let alone = "It came from this computer alone, and not from your host.";
+        assert!(!page(&prompt).contains(alone));
+        if let PlatformPrompt::Recovered { alone, .. } = &mut prompt {
+            *alone = true;
+        }
+        assert!(page(&prompt).contains(&format!(">{alone}<")));
+    }
+
+    /// A host's name is text, and a long one stays on the card.
+    #[test]
+    fn a_hosts_name_is_text_and_stays_on_the_card() {
+        let long = Some(format!("<b>{}", "W".repeat(400)));
+        let stop = HostChangeStop::BothHold;
+        for prompt in [
+            change(long.clone(), None),
+            host_at(long.clone()),
+            gone(long.clone(), DriveHolds::WhenNeeded, EarlierWords::AllLost),
+            changed(long.clone(), Some(host()), true),
+            stopped(stop, long),
+        ] {
+            assert!(!page(&prompt).contains("<b>"));
+            let layer = laid_out(prompt.clone(), crate::MIN_WINDOW);
+            let on = rect(&layer, ".card");
+            assert!(on.1 >= 20.0 && on.3 <= crate::MIN_WINDOW.1 as f32 - 20.0);
+            for part in [".title", ".lede"] {
+                let (x0, _, x1, _) = rect(&layer, part);
+                assert!(on.0 < x0 && x1 < on.2, "{prompt:?}: {part}");
+            }
+        }
+    }
+
     fn text(t: &str) -> PromptKey {
         PromptKey::Text(t.into())
     }
@@ -1509,7 +2250,7 @@ mod tests {
         }
         let ways = all()
             .iter()
-            .filter(|p| page(p).contains(PROMPT_WAY_ID))
+            .filter(|p| page(p).contains(PROMPT_WAY_ID) && p.takes(&PromptAnswer::AnotherWay))
             .count();
         assert_eq!(ways, 2);
     }
@@ -1766,7 +2507,8 @@ mod tests {
     }
 
     /// Every answer is of a kind its prompt takes, and Escape gives none at the front door: it takes
-    /// down the cards about a host on this computer, and goes back from where a host is and which.
+    /// down the cards about a host on this computer and those about another host, and goes back from
+    /// where a host is and which.
     #[test]
     fn escape_answers_only_where_it_may_and_every_answer_is_one_the_prompt_takes() {
         for prompt in all() {
@@ -1777,6 +2519,12 @@ mod tests {
                 PlatformPrompt::HomeNetwork
                     | PlatformPrompt::HostReady { .. }
                     | PlatformPrompt::HostStopped { .. }
+                    | PlatformPrompt::ChangeHost { .. }
+                    | PlatformPrompt::HostAt { .. }
+                    | PlatformPrompt::HostDigits { .. }
+                    | PlatformPrompt::HostGone { .. }
+                    | PlatformPrompt::HostChanged { .. }
+                    | PlatformPrompt::HostChangeStopped { .. }
             );
             let goes_back = matches!(
                 prompt,
